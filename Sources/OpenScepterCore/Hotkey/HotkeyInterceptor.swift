@@ -1,0 +1,244 @@
+import ApplicationServices
+import Cocoa
+import Foundation
+
+/// Tag stamped onto synthetic CGEvent instances produced by OpenScepter (e.g., ⌘A / ⌘C / ⌘V)
+/// so the global event tap never confuses our own synthetic shortcuts with hardware input.
+public enum OpenScepterEventTag {
+    public static let userDataValue: Int64 = 0x4F53_4350 // "OSCP"
+}
+
+public enum AccessibilityStatus: Equatable, Sendable {
+    case granted
+    case denied
+}
+
+/// Global macOS HID CGEventTap wrapper driving `HotkeyStateMachine`.
+/// Gracefully degrades without crashing when Accessibility permission is not yet granted.
+public final class HotkeyInterceptor: ObservableObject {
+    @Published public private(set) var accessibilityStatus: AccessibilityStatus = .denied
+    @Published public private(set) var isTapRunning: Bool = false
+    @Published public private(set) var isRecordingHotkey: Bool = false
+
+    public var isEnabled: Bool = true
+    public var onAction: ((HotkeyAction) -> Void)?
+
+    public let stateMachine: HotkeyStateMachine
+
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var keyRecordingCompletion: ((UInt16) -> Void)?
+
+    public init(
+        triggerKeyCode: UInt16 = KeyCodeNames.f17,
+        holdThresholdMs: Int = 240,
+        doubleTapAvoidanceMs: Int = 180
+    ) {
+        self.stateMachine = HotkeyStateMachine(
+            triggerKeyCode: triggerKeyCode,
+            holdThresholdMs: holdThresholdMs,
+            doubleTapAvoidanceMs: doubleTapAvoidanceMs
+        )
+        self.stateMachine.onAsyncAction = { [weak self] action in
+            self?.onAction?(action)
+        }
+        refreshAccessibilityStatus()
+    }
+
+    deinit {
+        stop()
+    }
+
+    @discardableResult
+    public func refreshAccessibilityStatus() -> AccessibilityStatus {
+        let trusted = AXIsProcessTrusted()
+        let status: AccessibilityStatus = trusted ? .granted : .denied
+        if DispatchQueue.isMain {
+            self.accessibilityStatus = status
+        } else {
+            DispatchQueue.main.async {
+                self.accessibilityStatus = status
+            }
+        }
+        return status
+    }
+
+    /// Prompts macOS to show the Accessibility permission sheet if not yet trusted.
+    @discardableResult
+    public func requestAccessibilityPermission(prompt: Bool = true) -> Bool {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
+        let trusted = AXIsProcessTrustedWithOptions(options)
+        let status: AccessibilityStatus = trusted ? .granted : .denied
+        DispatchQueue.main.async {
+            self.accessibilityStatus = status
+        }
+        return trusted
+    }
+
+    public func updateConfiguration(
+        triggerKeyCode: UInt16,
+        holdThresholdMs: Int,
+        doubleTapAvoidanceMs: Int,
+        isEnabled: Bool
+    ) {
+        self.isEnabled = isEnabled
+        stateMachine.triggerKeyCode = triggerKeyCode
+        stateMachine.holdThresholdMs = holdThresholdMs
+        stateMachine.doubleTapAvoidanceMs = doubleTapAvoidanceMs
+        if !isEnabled {
+            stateMachine.reset()
+        }
+    }
+
+    public func notifySessionEndedExternally() {
+        stateMachine.notifySessionEndedExternally()
+    }
+
+    /// Starts one-shot key recording in the Settings panel.
+    public func beginKeyRecording(completion: @escaping (UInt16) -> Void) {
+        keyRecordingCompletion = completion
+        DispatchQueue.main.async {
+            self.isRecordingHotkey = true
+        }
+    }
+
+    public func cancelKeyRecording() {
+        keyRecordingCompletion = nil
+        DispatchQueue.main.async {
+            self.isRecordingHotkey = false
+        }
+    }
+
+    /// Attempts to install and enable the global HID event tap.
+    /// Returns `true` if the tap is active; returns `false` cleanly without crashing if permissions are missing.
+    @discardableResult
+    public func start() -> Bool {
+        if isTapRunning, let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            return true
+        }
+
+        let trusted = refreshAccessibilityStatus() == .granted
+        guard trusted else {
+            isTapRunning = false
+            return false
+        }
+
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue)
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { proxy, type, event, userInfo in
+                guard let userInfo else {
+                    return Unmanaged.passUnretained(event)
+                }
+                let interceptor = Unmanaged<HotkeyInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
+                return interceptor.handleCGEvent(proxy: proxy, type: type, event: event)
+            },
+            userInfo: refcon
+        ) else {
+            DispatchQueue.main.async {
+                self.isTapRunning = false
+            }
+            return false
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+
+        self.eventTap = tap
+        self.runLoopSource = source
+        DispatchQueue.main.async {
+            self.isTapRunning = true
+        }
+        return true
+    }
+
+    public func stop() {
+        stateMachine.reset()
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        eventTap = nil
+        runLoopSource = nil
+        DispatchQueue.main.async {
+            self.isTapRunning = false
+        }
+    }
+
+    private func handleCGEvent(
+        proxy: CGEventTapProxy,
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        // Re-enable automatically if macOS temporarily disabled the tap due to timeout.
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard type == .keyDown || type == .keyUp else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Ignore synthetic events created by OpenScepter itself.
+        if event.getIntegerValueField(.eventSourceUserData) == OpenScepterEventTag.userDataValue {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+        // Handle Settings hotkey recorder mode first.
+        if let completion = keyRecordingCompletion {
+            if type == .keyDown && !isAutorepeat {
+                if keyCode == KeyCodeNames.escape {
+                    cancelKeyRecording()
+                } else {
+                    keyRecordingCompletion = nil
+                    DispatchQueue.main.async {
+                        self.isRecordingHotkey = false
+                        completion(keyCode)
+                    }
+                }
+            }
+            return nil
+        }
+
+        guard isEnabled else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let input = KeyEventInput(
+            keyCode: keyCode,
+            isKeyDown: type == .keyDown,
+            isAutorepeat: isAutorepeat,
+            hasCommandModifier: event.flags.contains(.maskCommand)
+        )
+
+        let outcome = stateMachine.handle(input)
+        for action in outcome.actions {
+            onAction?(action)
+        }
+
+        return outcome.consumeEvent ? nil : Unmanaged.passUnretained(event)
+    }
+}
+
+private extension DispatchQueue {
+    static var isMain: Bool {
+        Thread.isMainThread
+    }
+}

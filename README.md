@@ -1,0 +1,120 @@
+# OpenScepter
+
+> 开源原生 macOS 菜单栏应用（纯 Swift 5.10+ / SwiftPM，支持 macOS 14+ Apple Silicon）  
+> 专为接管 **WhisPrompt USB 语音硬件** 打造，接入 **火山引擎 · 豆包流式语音大模型 2.0（V3 SAUC）** 与 **DeepSeek-Flash 非思考智能嘴替**。
+
+---
+
+## 核心特性
+
+- **零依赖原生性能**：纯 Swift / AppKit / SwiftUI / CoreAudio / AVFoundation，直接链接系统 `libz`，无 Electron、无重型运行时。
+- **硬件按键三态精确拦截（`HotkeyStateMachine`）**：
+  - 默认接管 `F17`（keyCode `64`，支持设置页一键录制改键），自动忽略系统长按 `autorepeat`；
+  - **按住说话 → 语音直输（Dictation）**：按下瞬间启动预录音环形缓冲（防吞开头第一个字），按住满 `240ms`（可调）进入实时语音直输，松开自动上屏；
+  - **单击说话 → 智能嘴替（Mouthpiece）**：短按 `< 240ms` 松开后进入 `180ms` 双击避让窗口，**自动识别并静默避让硬件双击发出的 `⌘A` 全选**；若无 `⌘A` 则提取当前选区/草稿，开启口述修改或空框生成，再次单击 `F17` 改写上屏，`Esc` 随时取消。
+- **专属 USB 麦克风锁定 + 热插拔监听**：
+  - 基于 CoreAudio 自动优先锁定名称包含 `WhisPrompt Microphone` 的 USB 声卡；
+  - 拔出时自动无缝回退至系统默认输入设备，插入后自动切回，并支持设置页手动指定任意麦克风；
+  - `AVAudioEngine` + `AVAudioConverter` 实时重采样输出 **`16000 Hz / 16-bit PCM Int16 / Mono`**，每 `100ms`（`3200 bytes`）一帧并计算归一化 RMS 驱动 HUD 声波。
+- **火山引擎豆包流式语音大模型 2.0 + 免 Key 兜底**：
+  - 严格实现火山 V3 SAUC 二进制 WebSocket 协议（标准 RFC 1952 Gzip 首包、音频分片、结束尾包、服务端带/不带 `sequence` 响应帧与错误帧解析），支持个人热词注入（`corpus.context`）与一键连接鉴权测试；
+  - 内置 `AppleNativeASR`（`SFSpeechRecognizer`），无 Key 也可零门槛体验。
+- **DeepSeek-Flash 非思考智能嘴替**：
+  - OpenAI Chat Completions 兼容流式客户端，默认 `deepseek-flash` 并顶层注入 `"thinking": {"type": "disabled"}`（同时忽略 `reasoning_content`），极速低延迟吐字；
+  - 内置**有原文修改（Modify）**与**空框生成（Generate）**双模式保真 System Prompt（均可在设置页自定义与一键重置）。
+- **Antigravity 等 Chromium 输入框无选区增强 + 无损写回**：
+  - 读取 `AXSelectedTextAttribute`；当选区为空且前景应用命中列表（默认包含 `com.google.antigravity`）时，自动完整备份多 UTI 剪贴板 → 合成 `⌘A` → `40ms` → `⌘C` → 捕获整框草稿 → 还原剪贴板；
+  - 写回时备份原剪贴板 → 写入结果 → 合成 `⌘V` → `180ms` 后恢复原剪贴板；若权限不足或焦点丢失，顶部胶囊 HUD 保持悬停并提供「复制结果」按钮，绝不丢字。
+- **不抢焦点的顶部胶囊 HUD**：
+  - `NSPanel`（`.borderless`, `.nonactivatingPanel`, `.statusBar`），跨桌面与全屏应用悬浮显示，全程绝不抢夺当前输入框焦点。
+
+---
+
+## 环境要求
+
+- macOS 14.0 (Sonoma) 或更高版本（推荐 Apple Silicon）
+- Xcode Command Line Tools / Swift 5.10+
+
+---
+
+## 快速构建与打包
+
+```bash
+git clone https://github.com/Devilsparta/OpenScepter.git
+cd OpenScepter
+
+# 1. 运行单元测试（按键状态机、火山 V3 协议、DeepSeek 请求构造、安全存储）
+# 注：若系统 xcode-select 指向 CommandLineTools，可显式指定 Xcode 路径：
+# DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
+swift test
+
+# 2. 编译 Release 并打包标准 macOS 菜单栏应用 dist/OpenScepter.app
+./scripts/bundle-app.sh
+
+# 3. 启动应用
+open dist/OpenScepter.app
+```
+
+---
+
+## 首次使用配置指南
+
+1. **授予系统权限**：
+   - **辅助功能（Accessibility）**：用于全局拦截 `F17` 硬件按键、读取选区及合成 `⌘V` 无损上屏（可在菜单栏图标 → `前往授予辅助功能权限…` 一键跳转）。
+   - **麦克风（Microphone）**：用于采集 WhisPrompt USB 声卡或系统麦克风的 16kHz 音频流。
+2. **配置语音识别（ASR）**：
+   - 打开菜单栏图标 → **偏好设置… → 语音识别**；
+   - 选择 **火山引擎 · 豆包流式语音 2.0**，填入你在火山引擎控制台申请的 `AppID`（`X-Api-App-Key`）、`Access Token`（`X-Api-Access-Key`）以及对应 `Resource ID`（默认 `volc.seedasr.sauc.duration`），点击 **测试 ASR 连接** 验证；
+   - 或者切换为 **macOS 原生语音识别（免 Key 兜底）** 直接体验。
+3. **配置智能嘴替（DeepSeek-Flash）**：
+   - 切换至 **智能嘴替** 标签页，填入你的 API Key（默认 `https://api.deepseek.com`，模型 `deepseek-flash`，默认关闭深度思考 `thinking: disabled`）；
+   - 点击 **测试嘴替模型连接** 查看响应延迟（ms）。
+
+> **安全与本地凭证说明**：为避免 ad-hoc 本地签名重编译后频繁弹出 macOS 钥匙串授权窗口，OpenScepter 将敏感 API Key/Token 以严格的 `0600`（仅当前用户可读写）权限保存在 `~/Library/Application Support/OpenScepter/credentials.json`，非敏感配置保存在同目录 `config.json`。代码仓库中不包含任何真实密钥。
+
+---
+
+## 工程结构
+
+```text
+OpenScepter/
+├── Package.swift
+├── scripts/
+│   └── bundle-app.sh                    # Release 构建 + Info.plist 生成 + ad-hoc 签名打包
+├── Sources/
+│   ├── OpenScepterCore/                 # 核心库（可独立单测）
+│   │   ├── Config/AppConfig.swift       # 配置模型与 0600 凭证持久化
+│   │   ├── Hotkey/
+│   │   │   ├── KeyCodeNames.swift
+│   │   │   ├── HotkeyStateMachine.swift # 长按/单击/双击 ⌘A 避让状态机
+│   │   │   └── HotkeyInterceptor.swift  # CGEventTap 全局拦截与优雅降级
+│   │   ├── Audio/
+│   │   │   ├── AudioDeviceManager.swift # CoreAudio 设备枚举与热插拔监听
+│   │   │   └── AudioCaptureService.swift# 16kHz Int16 Mono PCM + 预缓冲 + RMS
+│   │   ├── ASR/
+│   │   │   ├── GzipCodec.swift          # libz RFC 1952 Gzip 编解码
+│   │   │   ├── ASRProvider.swift        # ASR 抽象协议
+│   │   │   ├── VolcengineProtocol.swift # 火山 V3 二进制帧编解码
+│   │   │   ├── VolcengineBigModelASR.swift
+│   │   │   └── AppleNativeASR.swift     # SFSpeechRecognizer 免 Key 兜底
+│   │   ├── LLM/MouthpieceService.swift  # DeepSeek-Flash 非思考流式嘴替引擎
+│   │   └── Bridge/FocusTextBridge.swift # AX 选区读取、Antigravity 自动全选与无损写回
+│   └── OpenScepter/                     # 菜单栏主程序
+│       ├── main.swift
+│       ├── AppCoordinator.swift
+│       └── UI/
+│           ├── FloatingCapsulePanel.swift # 无焦点悬浮胶囊 HUD
+│           ├── StatusBarController.swift  # 菜单栏图标与快捷菜单
+│           └── SettingsWindow.swift       # 原生 SwiftUI 偏好设置窗口
+└── Tests/OpenScepterTests/
+    ├── HotkeyStateMachineTests.swift
+    ├── VolcengineProtocolTests.swift
+    ├── MouthpieceServiceTests.swift
+    └── ConfigStoreTests.swift
+```
+
+---
+
+## 开源协议
+
+基于 [MIT License](LICENSE) 开源。

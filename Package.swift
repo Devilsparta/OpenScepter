@@ -1,0 +1,48 @@
+// swift-tools-version: 5.10
+import PackageDescription
+
+let package = Package(
+    name: "OpenScepter",
+    platforms: [
+        .macOS(.v14)
+    ],
+    products: [
+        .library(
+            name: "OpenScepterCore",
+            targets: ["OpenScepterCore"]
+        ),
+        .executable(
+            name: "OpenScepter",
+            targets: ["OpenScepter"]
+        )
+    ],
+    targets: [
+        .target(
+            name: "OpenScepterCore",
+            path: "Sources/OpenScepterCore",
+            linkerSettings: [
+                .linkedLibrary("z"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("Speech")
+            ]
+        ),
+        .executableTarget(
+            name: "OpenScepter",
+            dependencies: ["OpenScepterCore"],
+            path: "Sources/OpenScepter",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("SwiftUI")
+            ]
+        ),
+        .testTarget(
+            name: "OpenScepterTests",
+            dependencies: ["OpenScepterCore"],
+            path: "Tests/OpenScepterTests"
+        )
+    ]
+)

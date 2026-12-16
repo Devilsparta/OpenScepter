@@ -1,0 +1,244 @@
+import Cocoa
+import Combine
+import OpenScepterCore
+
+public enum MenuBarVisualState: Equatable {
+    case idle
+    case paused
+    case needsPermission
+    case dictation
+    case mouthpiece
+    case processing
+}
+
+@MainActor
+public final class StatusBarController: NSObject {
+    private let statusItem: NSStatusItem
+    private weak var coordinator: AppCoordinator?
+    private var cancellables = Set<AnyCancellable>()
+
+    public init(coordinator: AppCoordinator) {
+        self.coordinator = coordinator
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        super.init()
+
+        updateIcon(for: coordinator.menuBarState)
+        rebuildMenu()
+
+        coordinator.$menuBarState
+            .receive(on: RunLoop.main)
+            .sink { [weak self] state in
+                self?.updateIcon(for: state)
+                self?.rebuildMenu()
+            }
+            .store(in: &cancellables)
+
+        coordinator.deviceManager.$activeDevice
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.rebuildMenu()
+            }
+            .store(in: &cancellables)
+
+        coordinator.deviceManager.$inputDevices
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.rebuildMenu()
+            }
+            .store(in: &cancellables)
+
+        coordinator.configStore.$config
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.rebuildMenu()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func updateIcon(for state: MenuBarVisualState) {
+        guard let button = statusItem.button else { return }
+
+        let symbolName: String
+        var tintColor: NSColor? = nil
+        switch state {
+        case .idle:
+            symbolName = "waveform.and.mic"
+        case .paused:
+            symbolName = "mic.slash"
+        case .needsPermission:
+            symbolName = "exclamationmark.triangle"
+            tintColor = .systemOrange
+        case .dictation:
+            symbolName = "waveform.circle.fill"
+            tintColor = .systemOrange
+        case .mouthpiece:
+            symbolName = "sparkles"
+            tintColor = .systemIndigo
+        case .processing:
+            symbolName = "ellipsis.circle.fill"
+            tintColor = .systemIndigo
+        }
+
+        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "OpenScepter") {
+            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+            let configured = image.withSymbolConfiguration(config) ?? image
+            configured.isTemplate = (tintColor == nil)
+            button.image = configured
+            button.contentTintColor = tintColor
+        } else {
+            button.title = "OS"
+        }
+    }
+
+    public func rebuildMenu() {
+        guard let coordinator else { return }
+        let config = coordinator.configStore.config
+        let menu = NSMenu()
+
+        // 1. Header status
+        let keyName = KeyCodeNames.name(for: config.triggerKeyCode)
+        let statusTitle: String
+        switch coordinator.menuBarState {
+        case .needsPermission:
+            statusTitle = "⚠️ 需要辅助功能权限以拦截 \(keyName)"
+        case .paused:
+            statusTitle = "已暂停监听（触发键 \(keyName)）"
+        case .dictation:
+            statusTitle = "正在语音直输…"
+        case .mouthpiece:
+            statusTitle = "正在录制智能嘴替指令…"
+        case .processing:
+            statusTitle = "DeepSeek-Flash 正在改写…"
+        case .idle:
+            statusTitle = "就绪 · 按住 \(keyName) 直输 / 单击嘴替"
+        }
+
+        let statusLine = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusLine.isEnabled = false
+        menu.addItem(statusLine)
+
+        if coordinator.hotkeyInterceptor.accessibilityStatus != .granted {
+            let grantItem = NSMenuItem(
+                title: "前往授予辅助功能权限…",
+                action: #selector(openAccessibilitySettings),
+                keyEquivalent: ""
+            )
+            grantItem.target = self
+            menu.addItem(grantItem)
+        }
+
+        menu.addItem(.separator())
+
+        // 2. Enable toggle
+        let toggleItem = NSMenuItem(
+            title: config.isEnabled ? "暂停按键拦截" : "启用按键拦截",
+            action: #selector(toggleEnabled),
+            keyEquivalent: ""
+        )
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        // 3. Microphone submenu
+        let activeMicName = coordinator.deviceManager.activeDevice?.name ?? "未检测到输入设备"
+        let micMenuItem = NSMenuItem(title: "麦克风：\(activeMicName)", action: nil, keyEquivalent: "")
+        let micSubmenu = NSMenu()
+
+        let autoMicItem = NSMenuItem(
+            title: "自动优先 WhisPrompt（默认）",
+            action: #selector(selectAutoMicrophone),
+            keyEquivalent: ""
+        )
+        autoMicItem.target = self
+        autoMicItem.state = (config.selectedMicrophoneUID == nil || config.selectedMicrophoneUID?.isEmpty == true) ? .on : .off
+        micSubmenu.addItem(autoMicItem)
+        micSubmenu.addItem(.separator())
+
+        for device in coordinator.deviceManager.inputDevices {
+            let badge = device.isWhisPrompt ? " ★" : (device.isDefault ? " (系统默认)" : "")
+            let item = NSMenuItem(
+                title: "\(device.name)\(badge)",
+                action: #selector(selectSpecificMicrophone(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = device.uid
+            item.state = (config.selectedMicrophoneUID == device.uid) ? .on : .off
+            micSubmenu.addItem(item)
+        }
+        micMenuItem.submenu = micSubmenu
+        menu.addItem(micMenuItem)
+
+        // 4. ASR Engine submenu
+        let asrMenuItem = NSMenuItem(
+            title: "识别引擎：\(config.asrProvider == .volcengine ? "豆包流式 2.0" : "macOS 原生")",
+            action: nil,
+            keyEquivalent: ""
+        )
+        let asrSubmenu = NSMenu()
+        for provider in ASRProviderType.allCases {
+            let item = NSMenuItem(
+                title: provider.displayName,
+                action: #selector(selectASRProvider(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = provider.rawValue
+            item.state = (config.asrProvider == provider) ? .on : .off
+            asrSubmenu.addItem(item)
+        }
+        asrMenuItem.submenu = asrSubmenu
+        menu.addItem(asrMenuItem)
+
+        menu.addItem(.separator())
+
+        // 5. Settings & Quit
+        let settingsItem = NSMenuItem(
+            title: "偏好设置…",
+            action: #selector(openSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        let quitItem = NSMenuItem(
+            title: "退出 OpenScepter",
+            action: #selector(quitApp),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    @objc private func toggleEnabled() {
+        coordinator?.toggleEnabled()
+    }
+
+    @objc private func selectAutoMicrophone() {
+        coordinator?.selectMicrophone(uid: nil)
+    }
+
+    @objc private func selectSpecificMicrophone(_ sender: NSMenuItem) {
+        guard let uid = sender.representedObject as? String else { return }
+        coordinator?.selectMicrophone(uid: uid)
+    }
+
+    @objc private func selectASRProvider(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let provider = ASRProviderType(rawValue: raw) else { return }
+        coordinator?.selectASRProvider(provider)
+    }
+
+    @objc private func openAccessibilitySettings() {
+        coordinator?.requestAndOpenAccessibilitySettings()
+    }
+
+    @objc private func openSettings() {
+        coordinator?.showSettingsWindow()
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+}
