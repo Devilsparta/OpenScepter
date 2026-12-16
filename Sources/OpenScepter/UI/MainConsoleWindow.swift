@@ -211,6 +211,7 @@ struct MainConsoleRootView: View {
         let isWhisPromptOnline = deviceManager.activeDevice?.isWhisPrompt == true
         let micName = deviceManager.activeDevice?.name ?? "无输入设备"
         let axGranted = coordinator.isAccessibilityAuthorized
+        let inputReady = coordinator.isInputMonitoringAuthorized && !telemetryMonitor.isHIDPermissionDenied && !telemetryMonitor.hidOpenNeedsRestart
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -242,13 +243,40 @@ struct MainConsoleRootView: View {
                 Image(systemName: axGranted ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 10.5))
                     .foregroundStyle(axGranted ? OSTheme.statusGreenText : OSTheme.brandOrange)
-                Text(axGranted ? "按键拦截就绪" : "待授辅助功能")
-                    .font(.system(size: 11, weight: .medium))
+                Text(axGranted ? "辅助功能就绪" : "待授辅助功能")
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(axGranted ? OSTheme.inkSecondary : OSTheme.brandOrangeDeep)
                 Spacer()
                 if !axGranted {
                     Button("授权") {
                         coordinator.requestAndOpenAccessibilitySettings()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(OSTheme.brandOrange)
+                }
+            }
+
+            HStack(spacing: 5) {
+                Image(systemName: inputReady ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(inputReady ? OSTheme.statusGreenText : OSTheme.brandOrange)
+                Text(
+                    inputReady
+                        ? "输入监控就绪"
+                        : (telemetryMonitor.hidOpenNeedsRestart ? "重启生效监控" : "待授输入监控")
+                )
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(inputReady ? OSTheme.inkSecondary : OSTheme.brandOrangeDeep)
+                .lineLimit(1)
+                Spacer()
+                if !inputReady {
+                    Button(telemetryMonitor.hidOpenNeedsRestart ? "重启" : "授权") {
+                        if telemetryMonitor.hidOpenNeedsRestart {
+                            coordinator.relaunchApp()
+                        } else {
+                            coordinator.requestInputMonitoringAuthorization()
+                        }
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 10.5, weight: .bold))

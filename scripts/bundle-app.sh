@@ -128,9 +128,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.4.0</string>
+    <string>0.4.1</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -151,8 +151,12 @@ ensure_persistent_local_signer() {
     local CERT_SHA1=""
     if [[ -f "${SIGNING_KEYCHAIN}" ]]; then
         security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN}" >/dev/null 2>&1 || true
-        CERT_SHA1="$(security find-identity -v -p codesigning "${SIGNING_KEYCHAIN}" 2>/dev/null \
+        CERT_SHA1="$(security find-identity -p codesigning "${SIGNING_KEYCHAIN}" 2>/dev/null \
             | awk -v name="${SIGNER_NAME}" '$0 ~ name { print $2; exit }')"
+        if [[ -z "${CERT_SHA1}" ]]; then
+            CERT_SHA1="$(security find-certificate -c "${SIGNER_NAME}" -Z "${SIGNING_KEYCHAIN}" 2>/dev/null \
+                | awk '/SHA-1 hash:/ { print $3; exit }')"
+        fi
     fi
 
     if [[ -n "${CERT_SHA1}" ]]; then

@@ -29,6 +29,11 @@
 - **Antigravity 等 Chromium 输入框无选区增强 + 无损写回**：
   - 读取 `AXSelectedTextAttribute`；当选区为空且前景应用命中列表（默认包含 `com.google.antigravity`）时，自动完整备份多 UTI 剪贴板 → 合成 `⌘A` → `40ms` → `⌘C` → 捕获整框草稿 → 还原剪贴板；
   - 写回时备份原剪贴板 → 写入结果 → 合成 `⌘V` → `180ms` 后恢复原剪贴板；若权限不足或焦点丢失，顶部胶囊 HUD 保持悬停并提供「复制结果」按钮，绝不丢字。
+- **v0.4.1 原生 Protocol v2 `Report ID 0x04` 实体按键手势驱动 + Host Keepalive 保活**：
+  - 完整直连真机 Protocol v2 实体按键流（`Report ID 0x04` 13B/19B 手势帧，支持按键 A / B / C / 滚轮的 `single` / `double` / `longStart` / `longEnd` / `trigger`），彻底解决 `app-0.5.13` 固件 `KEYMAP` 全零不发键盘事件的问题；
+  - 内置 HID + CDC 双通道 25 秒定时 `KEEPALIVE` 保活（持续续期 90 秒主机模式租约）；
+  - 保留原版副键习惯（按键 B 单击回车 / 双击 `Option+Return`，按键 C 单击退格 / 双击 `⌘Z`，按键 A 双击 `⌘A` 全选）；
+  - 将「输入监控（Input Monitoring）」提升为核心必选授权引导，并支持一键重启进程使新授权立即生效，且 3D 机身舞台实时回显真机按键物理按压与信号胶囊！
 - **v0.4 持久化本地代码签名 + 原生权限向导 + 3D SceneKit 机身舞台**：
   - `scripts/generate-icon.swift` 自动绘制橙色像素小机器人 `AppIcon.icns`；`scripts/bundle-app.sh` 自动签发 10 年期本地代码签名证书（`OpenScepter Local Signer`），Designated Requirement 固定为 `identifier "com.openscepter.app" and certificate root`，后续无限次重编升级不再导致 macOS TCC 辅助功能权限失效（同时支持无 Xcode / CLT beta SDK 自动回退编译）；
   - 提供 `scripts/install-local.sh` 一键编译、自动清理旧 `cdhash` 权限缓存、安装到 `/Applications/OpenScepter.app` 并启动；

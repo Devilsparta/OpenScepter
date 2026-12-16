@@ -5,6 +5,7 @@ struct KeyBindingPageView: View {
     @ObservedObject var coordinator: AppCoordinator
     @ObservedObject var configStore: ConfigStore
     @ObservedObject var hotkeyInterceptor: HotkeyInterceptor
+    @ObservedObject var telemetryMonitor: DeviceTelemetryMonitor
 
     @State private var selectedControl: ScepterControlID = .keyA
     @State private var swapRotation: Double = 0
@@ -14,6 +15,7 @@ struct KeyBindingPageView: View {
         self.coordinator = coordinator
         self.configStore = coordinator.configStore
         self.hotkeyInterceptor = coordinator.hotkeyInterceptor
+        self.telemetryMonitor = coordinator.telemetryMonitor
     }
 
     var body: some View {
@@ -30,6 +32,8 @@ struct KeyBindingPageView: View {
                         selectedControl: $selectedControl,
                         activeTriggerKeyCode: configStore.config.triggerKeyCode,
                         hardwarePulse: coordinator.lastHardwareKeyPulse,
+                        lastGestureEvent: telemetryMonitor.lastGestureEvent,
+                        lastGestureToken: telemetryMonitor.lastGestureToken,
                         simulatedPressToken: simulatedPressToken,
                         onBindKeyCode: { newCode in
                             configStore.config.triggerKeyCode = newCode
@@ -305,10 +309,10 @@ struct KeyBindingPageView: View {
 
                 Toggle(isOn: $configStore.config.doubleTapAvoidanceEnabled) {
                     VStack(alignment: .leading, spacing: 1.5) {
-                        Text("双击 ⌘A 全选避让窗口（\(configStore.config.doubleTapAvoidanceMs)ms）")
+                        Text("双击 ⌘A 全选支持与避让（\(configStore.config.doubleTapAvoidanceMs)ms）")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(OSTheme.inkPrimary)
-                        Text("硬件双击发出 ⌘A 全选时静默取消单击录音，防止误触发嘴替")
+                        Text("按键 A 双击自动发送 ⌘A 全选，并在键盘模式中静默避让误触")
                             .font(.system(size: 11))
                             .foregroundStyle(OSTheme.inkSecondary)
                     }
@@ -316,6 +320,24 @@ struct KeyBindingPageView: View {
                 .toggleStyle(.switch)
                 .tint(OSTheme.brandOrange)
                 .onChange(of: configStore.config.doubleTapAvoidanceEnabled) { _, _ in
+                    coordinator.saveConfiguration()
+                }
+
+                Divider().overlay(OSTheme.cardBorder)
+
+                Toggle(isOn: $configStore.config.enableCompanionButtons) {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("启用机身副键快捷动作：按键 B 回车 / 按键 C 退格与撤销")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(OSTheme.inkPrimary)
+                        Text("按键 B 单击回车、双击 Option+回车；按键 C 单击退格、双击 ⌘Z 撤销")
+                            .font(.system(size: 11))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .tint(OSTheme.brandOrange)
+                .onChange(of: configStore.config.enableCompanionButtons) { _, _ in
                     coordinator.saveConfiguration()
                 }
             }

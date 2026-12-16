@@ -248,21 +248,29 @@ public final class FocusTextBridge {
         return selected
     }
 
+    /// Synthesizes a single tagged keyboard shortcut (e.g. ⌘A, Return, Option+Return, Delete, ⌘Z)
+    /// into the foreground application. Tagged with `OpenScepterEventTag` so `HotkeyInterceptor` ignores it.
     @discardableResult
-    private func postCommandKey(keyCode: UInt16) -> Bool {
-        guard let source = CGEventSource(stateID: .hidSystemState),
+    public func postKeyPress(keyCode: UInt16, flags: CGEventFlags = []) -> Bool {
+        guard AXIsProcessTrusted(),
+              let source = CGEventSource(stateID: .hidSystemState),
               let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             return false
         }
 
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
+        keyDown.flags = flags
+        keyUp.flags = flags
         keyDown.setIntegerValueField(.eventSourceUserData, value: OpenScepterEventTag.userDataValue)
         keyUp.setIntegerValueField(.eventSourceUserData, value: OpenScepterEventTag.userDataValue)
 
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
         return true
+    }
+
+    @discardableResult
+    private func postCommandKey(keyCode: UInt16) -> Bool {
+        postKeyPress(keyCode: keyCode, flags: .maskCommand)
     }
 }

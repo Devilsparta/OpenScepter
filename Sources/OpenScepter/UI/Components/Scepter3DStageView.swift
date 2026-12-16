@@ -103,6 +103,8 @@ public struct Scepter3DStageView: View {
     @Binding public var selectedControl: ScepterControlID
     public let activeTriggerKeyCode: UInt16
     public let hardwarePulse: HardwareKeyPulse?
+    public let lastGestureEvent: ScepterKeyGestureEvent?
+    public let lastGestureToken: UUID
     public let simulatedPressToken: UUID?
     public let onBindKeyCode: (UInt16) -> Void
 
@@ -111,17 +113,23 @@ public struct Scepter3DStageView: View {
     @State private var projectedAnchors: [ScepterControlID: ProjectedAnchorState] = [:]
     @State private var resetCameraToken = UUID()
     @State private var pulseWave = false
+    @State private var liveSignalText: String?
+    @State private var liveSignalClearWorkItem: DispatchWorkItem?
 
     public init(
         selectedControl: Binding<ScepterControlID>,
         activeTriggerKeyCode: UInt16,
         hardwarePulse: HardwareKeyPulse?,
+        lastGestureEvent: ScepterKeyGestureEvent?,
+        lastGestureToken: UUID,
         simulatedPressToken: UUID?,
         onBindKeyCode: @escaping (UInt16) -> Void
     ) {
         self._selectedControl = selectedControl
         self.activeTriggerKeyCode = activeTriggerKeyCode
         self.hardwarePulse = hardwarePulse
+        self.lastGestureEvent = lastGestureEvent
+        self.lastGestureToken = lastGestureToken
         self.simulatedPressToken = simulatedPressToken
         self.onBindKeyCode = onBindKeyCode
     }
@@ -282,16 +290,33 @@ public struct Scepter3DStageView: View {
                 }
             }
 
-            // Bottom subtle drag hint
-            HStack(spacing: 6) {
-                Image(systemName: "hand.draw")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(OSTheme.inkMuted)
-                Text("拖拽旋转 3D 机身 · 点击按键聚焦或设为触发键")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(OSTheme.inkMuted)
+            // Bottom subtle drag hint OR live hardware gesture confirmation pill
+            Group {
+                if let liveSignalText {
+                    HStack(spacing: 5) {
+                        Text(liveSignalText)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(OSTheme.brandOrangeDeep)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 4)
+                    .background(OSTheme.brandOrangeSoftBg, in: Capsule())
+                    .overlay(Capsule().strokeBorder(OSTheme.coralButtonBorder, lineWidth: 1))
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "hand.draw")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(OSTheme.inkMuted)
+                        Text("拖拽旋转 3D 机身 · 点击按键聚焦或设为触发键")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(OSTheme.inkMuted)
+                    }
+                }
             }
-            .padding(.bottom, 10)
+            .frame(height: 24)
+            .padding(.bottom, 8)
+            .animation(.easeOut(duration: 0.18), value: liveSignalText)
         }
         .frame(width: 332, height: 454)
         .background(
@@ -306,6 +331,19 @@ public struct Scepter3DStageView: View {
             withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                 pulseWave = true
             }
+        }
+        .onChange(of: lastGestureToken) { _, _ in
+            guard let evt = lastGestureEvent else { return }
+            if let ctrl = ScepterControlID.from(keyCode: evt.button.virtualKeyCode) {
+                selectedControl = ctrl
+            }
+            liveSignalClearWorkItem?.cancel()
+            liveSignalText = "⚡ 收到真机信号：\(evt.button.displayName) · \(evt.gesture.displayName)"
+            let item = DispatchWorkItem {
+                liveSignalText = nil
+            }
+            liveSignalClearWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: item)
         }
     }
 

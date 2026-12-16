@@ -26,7 +26,7 @@ struct HomePageView: View {
             VStack(alignment: .leading, spacing: 18) {
                 heroStageCard
 
-                if !coordinator.allPermissionsReady {
+                if !coordinator.allPermissionsReady || telemetryMonitor.hidOpenNeedsRestart || telemetryMonitor.isHIDPermissionDenied {
                     nativePermissionWizardCard
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
@@ -67,7 +67,7 @@ struct HomePageView: View {
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(OSTheme.inkPrimary)
 
-                        Text("v0.4")
+                        Text("v0.4.1")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(OSTheme.brandOrangeDeep)
                             .padding(.horizontal, 8)
@@ -79,7 +79,7 @@ struct HomePageView: View {
                     // Hardware connection status capsule
                     hardwareStatusPill
 
-                    // Live reactive permission status badges (zero manual refresh needed)
+                    // Live reactive permission status badges (Input Monitoring is required for 0x04 keys & 0x03 battery)
                     HStack(spacing: 8) {
                         permissionPill(
                             title: "麦克风",
@@ -95,11 +95,17 @@ struct HomePageView: View {
                             coordinator.requestAndOpenAccessibilitySettings()
                         }
 
+                        let inputOK = coordinator.isInputMonitoringAuthorized && !telemetryMonitor.isHIDPermissionDenied && !telemetryMonitor.hidOpenNeedsRestart
                         permissionPill(
-                            title: "输入监控",
-                            granted: coordinator.isInputMonitoringAuthorized
+                            title: inputOK ? "输入监控" : "授权输入监控（实体按键与电量必需）",
+                            granted: inputOK,
+                            useRawLabelWhenDenied: true
                         ) {
-                            coordinator.requestInputMonitoringAuthorization()
+                            if telemetryMonitor.hidOpenNeedsRestart {
+                                coordinator.relaunchApp()
+                            } else {
+                                coordinator.requestInputMonitoringAuthorization()
+                            }
                         }
                     }
                 }
@@ -142,7 +148,12 @@ struct HomePageView: View {
     }
 
     @ViewBuilder
-    private func permissionPill(title: String, granted: Bool, action: @escaping () -> Void) -> some View {
+    private func permissionPill(
+        title: String,
+        granted: Bool,
+        useRawLabelWhenDenied: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button {
             if !granted { action() }
         } label: {
@@ -150,9 +161,10 @@ struct HomePageView: View {
                 Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                     .font(.system(size: 11.5))
                     .foregroundStyle(granted ? OSTheme.statusGreenText : OSTheme.brandOrange)
-                Text(granted ? "\(title)已就绪" : "授权\(title)")
+                Text(granted ? "\(title)已就绪" : (useRawLabelWhenDenied ? title : "授权\(title)"))
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(granted ? OSTheme.inkPrimary : OSTheme.brandOrangeDeep)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
@@ -231,14 +243,23 @@ struct HomePageView: View {
                         coordinator.requestAndOpenAccessibilitySettings()
                     }
 
+                    let inputReady = coordinator.isInputMonitoringAuthorized && !telemetryMonitor.isHIDPermissionDenied && !telemetryMonitor.hidOpenNeedsRestart
                     wizardStepBox(
                         step: "3",
-                        title: "输入监控",
-                        subtitle: "读取复合 HID 0xFF00 实时电量",
-                        granted: coordinator.isInputMonitoringAuthorized,
-                        buttonTitle: "开启输入监控"
+                        title: "输入监控（必选）",
+                        subtitle: telemetryMonitor.hidOpenNeedsRestart
+                            ? "系统已授权，重启一次应用即可接管 0x04 实体按键与 0x03 电量"
+                            : "实体按键（Report 0x04）与实时电量必需",
+                        granted: inputReady,
+                        buttonTitle: telemetryMonitor.hidOpenNeedsRestart
+                            ? "立即重启 OpenScepter 生效输入监控"
+                            : "开启输入监控"
                     ) {
-                        coordinator.requestInputMonitoringAuthorization()
+                        if telemetryMonitor.hidOpenNeedsRestart {
+                            coordinator.relaunchApp()
+                        } else {
+                            coordinator.requestInputMonitoringAuthorization()
+                        }
                     }
                 }
             }

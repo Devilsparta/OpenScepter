@@ -41,10 +41,27 @@ public final class AppCoordinator: ObservableObject {
     private var statusBarController: StatusBarController!
     private var mainConsoleController: MainConsoleWindowController!
 
+    private enum ActiveRecordingOrigin {
+        case none
+        case holdDictation
+        case tapDictation
+        case holdMouthpiece
+        case tapMouthpiece
+
+        var isTapSession: Bool {
+            self == .tapDictation || self == .tapMouthpiece
+        }
+
+        var isHoldSession: Bool {
+            self == .holdDictation || self == .holdMouthpiece
+        }
+    }
+
     private var activeASR: ASRProvider?
     private var activeSessionTask: Task<Void, Never>?
     private var activeTargetApp: ForegroundAppInfo?
     private var activeCapturedContext: CapturedFocusContext?
+    private var activeRecordingOrigin: ActiveRecordingOrigin = .none
     private var permissionMonitorTimer: Timer?
     private var appActiveObserver: NSObjectProtocol?
     private var isMainConsoleVisible: Bool = false
@@ -167,7 +184,10 @@ public final class AppCoordinator: ObservableObject {
             if axOK && (!hotkeyInterceptor.isTapRunning || !prevAX) {
                 _ = hotkeyInterceptor.start()
             }
-            if (axOK && !prevAX) || (inputOK && !prevInput) {
+            if inputOK && (!prevInput || !telemetryMonitor.isHIDTelemetryConnected) {
+                telemetryMonitor.restartHIDManager()
+                telemetryMonitor.refreshAll()
+            } else if axOK && !prevAX {
                 telemetryMonitor.restartHIDIfNeeded()
                 telemetryMonitor.refreshAll()
             }
@@ -242,14 +262,31 @@ public final class AppCoordinator: ObservableObject {
 
     public func requestInputMonitoringAuthorization() {
         telemetryMonitor.requestInputMonitoringPermission()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self else { return }
             self.refreshAllPermissionStates(autoRecover: true)
-            if !self.isInputMonitoringAuthorized && NSApp.isActive,
+            if !self.isInputMonitoringAuthorized,
                let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
                 NSWorkspace.shared.open(url)
             }
         }
+    }
+
+    /// Cleanly relaunches OpenScepter.app so macOS refreshes Input Monitoring entitlements on the process handle.
+    public func relaunchApp() {
+        saveConfiguration()
+        let appPath: String
+        if Bundle.main.bundlePath.hasSuffix(".app") {
+            appPath = Bundle.main.bundlePath
+        } else {
+            appPath = "/Applications/OpenScepter.app"
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", "sleep 0.35; open \"$1\"", "_", appPath]
+        try? proc.run()
+        NSApp.terminate(nil)
     }
 
     public func retryStartInterceptor() {
@@ -308,6 +345,12 @@ public final class AppCoordinator: ObservableObject {
             }
         }
 
+        telemetryMonitor.onHardwareGesture = { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleProtocolV2Gesture(event)
+            }
+        }
+
         hotkeyInterceptor.onAction = { [weak self] action in
             Task { @MainActor [weak self] in
                 self?.handleHotkeyAction(action)
@@ -355,23 +398,126 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    // MARK: - Hotkey Action Pipeline
+    // MARK: - Protocol v2 Hardware Gesture Closed-Loop (Report ID 0x04)
+
+    private func handleProtocolV2Gesture(_ event: ScepterKeyGestureEvent) {
+        // 1. Always drive 3D stage physical press & rebound feedback immediately.
+        let keyCode = event.button.virtualKeyCode
+        switch event.gesture {
+        case .longStart:
+            lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: true)
+        case .longEnd:
+            lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: false)
+        case .single, .double, .trigger:
+            lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                self?.lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: false)
+            }
+        }
+
+        let cfg = configStore.config
+        guard cfg.isEnabled else { return }
+
+        let primaryButton = ScepterHardwareButton.from(triggerKeyCode: cfg.triggerKeyCode)
+
+        // 2. Primary hardware voice button routing
+        if event.button == primaryButton {
+            switch event.gesture {
+            case .longStart:
+                if activeRecordingOrigin == .none {
+                    if cfg.swapHoldAndTapActions {
+                        activeRecordingOrigin = .holdMouthpiece
+                        startMouthpieceSession(isHoldMode: true)
+                    } else {
+                        activeRecordingOrigin = .holdDictation
+                        startDictationSession(isTapMode: false)
+                    }
+                } else if activeRecordingOrigin == .tapMouthpiece {
+                    activeRecordingOrigin = .none
+                    finishMouthpieceSession()
+                } else if activeRecordingOrigin == .tapDictation {
+                    activeRecordingOrigin = .none
+                    finishDictationSession()
+                }
+
+            case .longEnd:
+                if activeRecordingOrigin == .holdDictation {
+                    activeRecordingOrigin = .none
+                    finishDictationSession()
+                } else if activeRecordingOrigin == .holdMouthpiece {
+                    activeRecordingOrigin = .none
+                    finishMouthpieceSession()
+                }
+
+            case .single, .trigger:
+                if activeRecordingOrigin == .tapMouthpiece {
+                    activeRecordingOrigin = .none
+                    finishMouthpieceSession()
+                } else if activeRecordingOrigin == .tapDictation {
+                    activeRecordingOrigin = .none
+                    finishDictationSession()
+                } else if activeRecordingOrigin == .none {
+                    if cfg.swapHoldAndTapActions {
+                        activeRecordingOrigin = .tapDictation
+                        startDictationSession(isTapMode: true)
+                    } else {
+                        activeRecordingOrigin = .tapMouthpiece
+                        startMouthpieceSession(isHoldMode: false)
+                    }
+                }
+
+            case .double:
+                // Preserve classic hardware double-click ⌘A select-all muscle memory on Button A.
+                if event.button == .buttonA && cfg.doubleTapAvoidanceEnabled {
+                    _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.keyA, flags: .maskCommand)
+                }
+            }
+            return
+        }
+
+        // 3. Companion shortcut actions on non-primary buttons (Button B / Button C)
+        guard cfg.enableCompanionButtons else { return }
+        switch event.button {
+        case .buttonB:
+            if event.gesture == .single {
+                _ = focusBridge.postKeyPress(keyCode: 36) // Return
+            } else if event.gesture == .double {
+                _ = focusBridge.postKeyPress(keyCode: 36, flags: .maskAlternate) // Option + Return
+            }
+        case .buttonC:
+            if event.gesture == .single {
+                _ = focusBridge.postKeyPress(keyCode: 51) // Delete / Backspace
+            } else if event.gesture == .double {
+                _ = focusBridge.postKeyPress(keyCode: 6, flags: .maskCommand) // ⌘Z Undo
+            }
+        case .buttonA, .wheel:
+            break
+        }
+    }
+
+    // MARK: - Hotkey Action Pipeline (CGEventTap Keyboard Channel)
 
     private func handleHotkeyAction(_ action: HotkeyAction) {
+        let swapped = configStore.config.swapHoldAndTapActions
         switch action {
         case .startPreRoll:
             beginPreRoll()
         case .cancelPreRollSilently:
             cancelPreRollSilently()
         case .enterDictation:
-            startDictationSession()
+            activeRecordingOrigin = swapped ? .tapDictation : .holdDictation
+            startDictationSession(isTapMode: swapped)
         case .finishDictation:
+            activeRecordingOrigin = .none
             finishDictationSession()
         case .enterMouthpiece:
-            startMouthpieceSession()
+            activeRecordingOrigin = swapped ? .holdMouthpiece : .tapMouthpiece
+            startMouthpieceSession(isHoldMode: swapped)
         case .finishMouthpiece:
+            activeRecordingOrigin = .none
             finishMouthpieceSession()
         case .cancelActiveSession:
+            activeRecordingOrigin = .none
             cancelActiveSession()
         }
     }
@@ -397,15 +543,15 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: - Dictation Flow
 
-    private func startDictationSession() {
+    private func startDictationSession(isTapMode: Bool? = nil) {
         activeSessionTask?.cancel()
         activeCapturedContext = nil
         activeTargetApp = focusBridge.currentForegroundApp()
         menuBarState = .dictation
 
         let keyName = KeyCodeNames.name(for: configStore.config.triggerKeyCode)
-        let isTapMode = configStore.config.swapHoldAndTapActions
-        hudViewModel.presentation = .dictation(partialText: "", keyName: keyName, isTapMode: isTapMode)
+        let tapMode = isTapMode ?? configStore.config.swapHoldAndTapActions
+        hudViewModel.presentation = .dictation(partialText: "", keyName: keyName, isTapMode: tapMode)
 
         let asr = makeASRProvider()
         activeASR = asr
@@ -427,7 +573,7 @@ public final class AppCoordinator: ObservableObject {
                             self.hudViewModel.presentation = .dictation(
                                 partialText: text,
                                 keyName: keyName,
-                                isTapMode: isTapMode
+                                isTapMode: tapMode
                             )
                         }
                     },
@@ -494,11 +640,11 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: - Mouthpiece Flow
 
-    private func startMouthpieceSession() {
+    private func startMouthpieceSession(isHoldMode: Bool? = nil) {
         activeSessionTask?.cancel()
         menuBarState = .mouthpiece
         let keyName = KeyCodeNames.name(for: configStore.config.triggerKeyCode)
-        let isHoldMode = configStore.config.swapHoldAndTapActions
+        let holdMode = isHoldMode ?? configStore.config.swapHoldAndTapActions
         let cfg = configStore.config
 
         activeSessionTask = Task { [weak self] in
@@ -523,7 +669,7 @@ public final class AppCoordinator: ObservableObject {
                 capturedCharCount: capturedCount,
                 partialInstruction: "",
                 keyName: keyName,
-                isHoldMode: isHoldMode
+                isHoldMode: holdMode
             )
 
             let asr = self.makeASRProvider()
@@ -538,7 +684,7 @@ public final class AppCoordinator: ObservableObject {
                                 capturedCharCount: capturedCount,
                                 partialInstruction: text,
                                 keyName: keyName,
-                                isHoldMode: isHoldMode
+                                isHoldMode: holdMode
                             )
                         }
                     },
@@ -649,6 +795,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func cancelActiveSession() {
+        activeRecordingOrigin = .none
         activeSessionTask?.cancel()
         activeSessionTask = nil
         audioCapture.stop(flushRemaining: false)
@@ -677,6 +824,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func abortWithError(_ message: String) {
+        activeRecordingOrigin = .none
         audioCapture.stop(flushRemaining: false)
         hotkeyInterceptor.notifySessionEndedExternally()
         let asr = activeASR

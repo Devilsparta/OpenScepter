@@ -6,6 +6,84 @@ import IOKit.hid
 import IOKit.serial
 import IOKit.usb
 
+// MARK: - Protocol v2 Hardware Button & Gesture Models (Report ID 0x04)
+
+public enum ScepterHardwareButton: UInt8, CaseIterable, Equatable, Sendable {
+    /// Physical `btn_a` (left-lower edge key) -> virtual F19 (keyCode 80)
+    case buttonC = 0
+    /// Physical `btn_b` (top-left shoulder key) -> virtual F18 (keyCode 79)
+    case buttonB = 1
+    /// Physical `btn_c` (right-upper primary voice key) -> virtual F17 (keyCode 64)
+    case buttonA = 2
+    /// Physical `w` (left-middle metallic scroll wheel click) -> virtual F20 (keyCode 90)
+    case wheel = 3
+
+    public var displayName: String {
+        switch self {
+        case .buttonA: return "按键 A"
+        case .buttonB: return "按键 B"
+        case .buttonC: return "按键 C"
+        case .wheel: return "滚轮"
+        }
+    }
+
+    public var virtualKeyCode: UInt16 {
+        switch self {
+        case .buttonA: return 64 // F17
+        case .buttonB: return 79 // F18
+        case .buttonC: return 80 // F19
+        case .wheel: return 90   // F20
+        }
+    }
+
+    public static func from(triggerKeyCode: UInt16) -> ScepterHardwareButton {
+        switch triggerKeyCode {
+        case 64: return .buttonA
+        case 79: return .buttonB
+        case 80: return .buttonC
+        case 90: return .wheel
+        default: return .buttonA
+        }
+    }
+}
+
+public enum ScepterHardwareGesture: UInt8, CaseIterable, Equatable, Sendable {
+    case single = 1
+    case double = 2
+    case longStart = 3
+    case longEnd = 4
+    case trigger = 5
+
+    public var displayName: String {
+        switch self {
+        case .single: return "单击"
+        case .double: return "双击"
+        case .longStart: return "长按开始"
+        case .longEnd: return "长按松开"
+        case .trigger: return "瞬时触发"
+        }
+    }
+}
+
+public struct ScepterKeyGestureEvent: Equatable, Sendable {
+    public let button: ScepterHardwareButton
+    public let gesture: ScepterHardwareGesture
+    public let sequence: UInt64
+    public let isSynthetic: Bool
+
+    public init(
+        button: ScepterHardwareButton,
+        gesture: ScepterHardwareGesture,
+        sequence: UInt64,
+        isSynthetic: Bool = false
+    ) {
+        self.button = button
+        self.gesture = gesture
+        self.sequence = sequence
+        self.isSynthetic = isSynthetic
+    }
+}
+
 // MARK: - Telemetry Models
 
 public struct BatteryTelemetry: Equatable, Sendable {
@@ -135,6 +213,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     public static let vendorUsagePage: Int = 0xFF00
     public static let vendorUsage: Int = 0x01
     public static let v2ReportID: UInt8 = 0x03
+    public static let v2KeyGestureReportID: UInt8 = 0x04
     public static let v2ProtocolVersion: UInt8 = 0x02
     public static let officialClientBundleID = "ai.whisprompt.desktop"
 
@@ -142,7 +221,15 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     @Published public private(set) var isOfficialClientRunning: Bool = false
     @Published public private(set) var isHIDTelemetryConnected: Bool = false
     @Published public private(set) var isHIDPermissionDenied: Bool = false
+    /// True when macOS reports Input Monitoring TCC as granted, yet the current process's
+    /// `IOHIDManagerOpen` still receives `kIOReturnNotPermitted` (requires relaunching the app).
+    @Published public private(set) var hidOpenNeedsRestart: Bool = false
     @Published public private(set) var isRefreshing: Bool = false
+    @Published public private(set) var lastGestureEvent: ScepterKeyGestureEvent?
+    @Published public private(set) var lastGestureToken: UUID = UUID()
+
+    /// Fires on the main thread whenever a Protocol v2 `Report ID 0x04` hardware button gesture arrives.
+    public var onHardwareGesture: ((ScepterKeyGestureEvent) -> Void)?
 
     /// Called after the official client is gracefully terminated so `AppCoordinator` can
     /// re-verify `HotkeyInterceptor` and `AudioDeviceManager`.
@@ -260,7 +347,14 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         if hidManager == nil || !isHIDTelemetryConnected || isHIDPermissionDenied {
             restartHIDManager()
         }
+        sendHIDHostKeepalive()
         queryHIDReadOnly()
+    }
+
+    /// Explicitly recreates and re-opens the `IOHIDManager` handle (e.g., immediately after TCC grant).
+    public func restartHIDManager() {
+        guard isStarted else { return }
+        startHIDManager()
     }
 
     /// Called when hardware key activity or CDC link-online transition is observed to wake battery sync.
@@ -360,11 +454,64 @@ public final class DeviceTelemetryMonitor: ObservableObject {
 
     private func periodicPoll() {
         refreshOfficialClientStatus()
+        sendHIDHostKeepalive()
         queryHIDReadOnly()
         queryCDCSerialAsync()
     }
 
     // MARK: - Pure Testable Parsers (Protocol v2 HID & CDC Serial)
+
+    /// Parses a Protocol v2 `Report ID 0x04` physical button gesture frame (13 or 19 bytes).
+    /// Also accepts a 12/18-byte buffer starting directly at protocol `0x02` if Report ID was stripped.
+    public static func parseV2KeyGestureFrame(_ rawBytes: [UInt8]) -> ScepterKeyGestureEvent? {
+        let normalized: [UInt8]
+        if rawBytes.count >= 13 && rawBytes[0] == v2KeyGestureReportID && rawBytes[1] == v2ProtocolVersion {
+            normalized = rawBytes
+        } else if rawBytes.count >= 12 && rawBytes[0] == v2ProtocolVersion {
+            normalized = [v2KeyGestureReportID] + rawBytes
+        } else {
+            return nil
+        }
+
+        guard normalized.count >= 13,
+              normalized[0] == v2KeyGestureReportID,
+              normalized[1] == v2ProtocolVersion,
+              let button = ScepterHardwareButton(rawValue: normalized[2]),
+              let gesture = ScepterHardwareGesture(rawValue: normalized[3]),
+              normalized[12] <= 1 else {
+            return nil
+        }
+
+        var seq: UInt64 = 0
+        for i in 0..<8 {
+            seq |= UInt64(normalized[4 + i]) << UInt64(i * 8)
+        }
+
+        return ScepterKeyGestureEvent(
+            button: button,
+            gesture: gesture,
+            sequence: seq,
+            isSynthetic: normalized[12] == 1
+        )
+    }
+
+    /// Builds a 19-byte Protocol v2 Host Keepalive frame (renews the 90-second host mode lease).
+    /// Layout: `[0x03, 0x02, 0x01, 0x02, 0x02, seqLo, seqHi, 0x00, 0x02, 0x01, 0x00, 0...0]`
+    public static func makeV2HostKeepaliveFrame(sequence: UInt16) -> [UInt8] {
+        var frame = [UInt8](repeating: 0, count: 19)
+        frame[0] = v2ReportID
+        frame[1] = v2ProtocolVersion
+        frame[2] = 0x01 // target: host/system
+        frame[3] = 0x02 // op: keepalive lease
+        frame[4] = 0x02 // field: keepalive
+        frame[5] = UInt8(sequence & 0xFF)
+        frame[6] = UInt8((sequence >> 8) & 0xFF)
+        frame[7] = 0x00
+        frame[8] = 0x02 // payloadLen = 2
+        frame[9] = 0x01
+        frame[10] = 0x00
+        return frame
+    }
 
     /// Parses a Protocol v2 19-byte Vendor HID telemetry frame (Report ID `0x03`, protocol `0x02`).
     /// Also accepts an 18-byte buffer starting directly at protocol `0x02` if the OS stripped Report ID.
@@ -726,6 +873,9 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         let channelRaw = sendReadOnlyCDCCommand("CHANNEL STATUS\n", expectedPrefix: "OK CHANNEL STATUS", fd: fd)
         let channelStatus = channelRaw.flatMap(Self.parseChannelStatusResponse)
 
+        // Renew 90-second host-mode lease over CDC serial as a keepalive fallback.
+        _ = sendReadOnlyCDCCommand("KEEPALIVE\n", expectedPrefix: "OK KEEPALIVE", fd: fd)
+
         return CDCQueryBundle(
             portPath: path,
             status: status,
@@ -801,22 +951,20 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             self.hidManager = manager
             let inputGranted = Self.isInputMonitoringGranted()
             DispatchQueue.main.async {
+                self.hidOpenNeedsRestart = false
                 self.isHIDPermissionDenied = !inputGranted && !self.isHIDTelemetryConnected
             }
         } else {
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
             self.hidManager = nil
-            let denied = (openResult == kIOReturnNotPermitted) || !Self.isInputMonitoringGranted()
+            let inputGranted = Self.isInputMonitoringGranted()
+            let notPermitted = (openResult == kIOReturnNotPermitted)
             DispatchQueue.main.async {
                 self.isHIDTelemetryConnected = false
-                self.isHIDPermissionDenied = denied
+                self.isHIDPermissionDenied = notPermitted || !inputGranted
+                self.hidOpenNeedsRestart = notPermitted && inputGranted
             }
         }
-    }
-
-    private func restartHIDManager() {
-        guard isStarted else { return }
-        startHIDManager()
     }
 
     private func stopHIDManager() {
@@ -865,10 +1013,12 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         DispatchQueue.main.async {
             self.isHIDTelemetryConnected = true
             self.isHIDPermissionDenied = false
+            self.hidOpenNeedsRestart = false
             self.telemetry.isReceiverConnected = true
         }
 
-        // Proactively query real-time battery and link state immediately on connection.
+        // Activate 90s host mode lease + proactively query real-time battery & link state.
+        sendHIDHostKeepalive()
         queryHIDReadOnly()
         queryCDCSerialAsync()
     }
@@ -886,7 +1036,31 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     }
 
     private func handleHIDInputReport(reportID: UInt32, bytes: [UInt8]) {
-        // Ensure report ID prefix is present if macOS passed it separately.
+        // 1. Report ID 0x04: Protocol v2 Hardware Button Gesture Stream
+        if reportID == UInt32(Self.v2KeyGestureReportID) || bytes.first == Self.v2KeyGestureReportID {
+            let normalized: [UInt8] = (bytes.first == Self.v2KeyGestureReportID)
+                ? bytes
+                : ([Self.v2KeyGestureReportID] + bytes)
+            guard let gestureEvent = Self.parseV2KeyGestureFrame(normalized) else { return }
+
+            DispatchQueue.main.async {
+                var updated = self.telemetry
+                updated.isReceiverConnected = true
+                updated.isHandsetOnline = true
+                updated.lastUpdatedAt = Date()
+                self.telemetry = updated
+                self.lastGestureEvent = gestureEvent
+                self.lastGestureToken = UUID()
+                self.onHardwareGesture?(gestureEvent)
+
+                if self.telemetry.battery == nil {
+                    self.queryHIDReadOnly()
+                }
+            }
+            return
+        }
+
+        // 2. Report ID 0x03: Protocol v2 Telemetry (Battery / Link State / Identifiers)
         let normalized: [UInt8]
         if bytes.first == Self.v2ReportID {
             normalized = bytes
@@ -915,6 +1089,14 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         }
     }
 
+    /// Sends the 19-byte Host Keepalive frame to activate/renew the 90-second host mode lease.
+    public func sendHIDHostKeepalive() {
+        guard let device = activeHIDDevice else { return }
+        querySequence &+= 1
+        let frame = Self.makeV2HostKeepaliveFrame(sequence: querySequence)
+        sendHIDReportBytes(device: device, frame: frame)
+    }
+
     /// Sends strictly read-only Output Reports (`op = 0x01`) for battery `(0x08, 0x01)` and link state `(0x01, 0x01)`.
     public func queryHIDReadOnly() {
         guard let device = activeHIDDevice else { return }
@@ -925,6 +1107,10 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     private func sendHIDReadFrame(device: IOHIDDevice, target: UInt8, field: UInt8) {
         querySequence &+= 1
         let frame = Self.makeV2ReadRequest(target: target, field: field, sequence: querySequence)
+        sendHIDReportBytes(device: device, frame: frame)
+    }
+
+    private func sendHIDReportBytes(device: IOHIDDevice, frame: [UInt8]) {
         let status = frame.withUnsafeBufferPointer { ptr -> IOReturn in
             guard let base = ptr.baseAddress else { return kIOReturnBadArgument }
             let outStatus = IOHIDDeviceSetReport(
@@ -951,9 +1137,11 @@ public final class DeviceTelemetryMonitor: ObservableObject {
                 self.isHIDTelemetryConnected = false
             }
         } else if status == kIOReturnNotPermitted {
+            let inputGranted = Self.isInputMonitoringGranted()
             DispatchQueue.main.async {
                 self.isHIDTelemetryConnected = false
                 self.isHIDPermissionDenied = true
+                self.hidOpenNeedsRestart = inputGranted
             }
         }
     }

@@ -224,4 +224,104 @@ struct DeviceTelemetryTests {
             ) == false
         )
     }
+
+    // MARK: - Protocol v2 Report ID 0x04 Hardware Button Gestures & Host Keepalive
+
+    @Test("Parse 13-byte and 19-byte Report ID 0x04 frames across all buttons and gestures")
+    func parseV2KeyGestureFramesAllButtonsAndGestures() {
+        let cases: [(ScepterHardwareButton, ScepterHardwareGesture, UInt64, Bool, Int)] = [
+            (.buttonC, .single, 1, false, 13),
+            (.buttonB, .double, 42, false, 19),
+            (.buttonA, .longStart, 0x0102_0304_0506_0708, false, 13),
+            (.buttonA, .longEnd, 999, true, 19),
+            (.wheel, .trigger, 7, false, 13)
+        ]
+
+        for (btn, gest, seq, synth, frameLen) in cases {
+            var frame = [UInt8](repeating: 0, count: frameLen)
+            frame[0] = 0x04
+            frame[1] = 0x02
+            frame[2] = btn.rawValue
+            frame[3] = gest.rawValue
+            for i in 0..<8 {
+                frame[4 + i] = UInt8((seq >> UInt64(i * 8)) & 0xFF)
+            }
+            frame[12] = synth ? 1 : 0
+
+            let parsed = DeviceTelemetryMonitor.parseV2KeyGestureFrame(frame)
+            #expect(
+                parsed == ScepterKeyGestureEvent(
+                    button: btn,
+                    gesture: gest,
+                    sequence: seq,
+                    isSynthetic: synth
+                )
+            )
+        }
+
+        // Prefix-stripped 12-byte frame (protocol v2 byte first) is also accepted
+        let stripped: [UInt8] = [
+            0x02, 0x02, 0x01, // proto v2, buttonA, single
+            0x05, 0, 0, 0, 0, 0, 0, 0, // seq = 5
+            0x00 // not synthetic
+        ]
+        #expect(
+            DeviceTelemetryMonitor.parseV2KeyGestureFrame(stripped)
+                == ScepterKeyGestureEvent(button: .buttonA, gesture: .single, sequence: 5, isSynthetic: false)
+        )
+    }
+
+    @Test("Reject invalid or out-of-range Report ID 0x04 gesture frames")
+    func rejectInvalidV2KeyGestureFrames() {
+        let validBase: [UInt8] = [
+            0x04, 0x02, 0x02, 0x01,
+            0x01, 0, 0, 0, 0, 0, 0, 0,
+            0x00
+        ]
+
+        // Too short (< 13 bytes)
+        #expect(DeviceTelemetryMonitor.parseV2KeyGestureFrame(Array(validBase.prefix(11))) == nil)
+
+        // Wrong report ID
+        var wrongReport = validBase
+        wrongReport[0] = 0x03
+        #expect(DeviceTelemetryMonitor.parseV2KeyGestureFrame(wrongReport) == nil)
+
+        // Wrong protocol version
+        var wrongProto = validBase
+        wrongProto[1] = 0x01
+        #expect(DeviceTelemetryMonitor.parseV2KeyGestureFrame(wrongProto) == nil)
+
+        // Out-of-range button (> 3)
+        var badButton = validBase
+        badButton[2] = 4
+        #expect(DeviceTelemetryMonitor.parseV2KeyGestureFrame(badButton) == nil)
+
+        // Out-of-range gesture (0 or 6)
+        var zeroGesture = validBase
+        zeroGesture[3] = 0
+        #expect(DeviceTelemetryMonitor.parseV2KeyGestureFrame(zeroGesture) == nil)
+
+        var highGesture = validBase
+        highGesture[3] = 6
+        #expect(DeviceTelemetryMonitor.parseV2KeyGestureFrame(highGesture) == nil)
+
+        // Invalid synthetic flag (> 1)
+        var badSynth = validBase
+        badSynth[12] = 2
+        #expect(DeviceTelemetryMonitor.parseV2KeyGestureFrame(badSynth) == nil)
+    }
+
+    @Test("Build exact 19-byte Protocol v2 Host Keepalive frame")
+    func buildHostKeepaliveFrame() {
+        let frame = DeviceTelemetryMonitor.makeV2HostKeepaliveFrame(sequence: 0x0304)
+        #expect(frame.count == 19)
+        #expect(
+            frame == [
+                0x03, 0x02, 0x01, 0x02, 0x02,
+                0x04, 0x03, 0x00, 0x02, 0x01, 0x00,
+                0, 0, 0, 0, 0, 0, 0, 0
+            ]
+        )
+    }
 }
