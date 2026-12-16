@@ -18,6 +18,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        Task { @MainActor in
+            self.coordinator?.showMainConsole(tab: nil)
+        }
+        return true
+    }
+
     private func installMainMenu() {
         let mainMenu = NSMenu()
 

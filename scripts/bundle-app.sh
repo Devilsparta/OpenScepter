@@ -7,13 +7,86 @@ APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+SIGNER_NAME="OpenScepter Local Signer"
+SIGNING_KEYCHAIN="${HOME}/Library/Keychains/openscepter-signing.keychain-db"
+KEYCHAIN_PASSWORD="openscepter-local-signing-keychain"
 
 cd "${ROOT_DIR}"
 
-echo "==> Building ${APP_NAME} (release)..."
-swift build -c release
+build_via_swiftc_fallback() {
+    echo "==> Falling back to direct swiftc compilation with stable CLT SDK..."
+    local FALLBACK_SDK=""
+    for pattern in "MacOSX26" "MacOSX15" "MacOSX14"; do
+        for candidate in /Library/Developer/CommandLineTools/SDKs/${pattern}*.sdk; do
+            if [[ -d "${candidate}" ]]; then
+                FALLBACK_SDK="${candidate}"
+                break 2
+            fi
+        done
+    done
+    if [[ -z "${FALLBACK_SDK}" ]]; then
+        FALLBACK_SDK="$(xcrun --show-sdk-path)"
+    fi
+    echo "==> Using SDK: ${FALLBACK_SDK}"
 
-BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+    local FALLBACK_OUT="${ROOT_DIR}/.build/fallback-release"
+    rm -rf "${FALLBACK_OUT}"
+    mkdir -p "${FALLBACK_OUT}"
+
+    local CORE_SOURCES=()
+    while IFS= read -r file; do
+        CORE_SOURCES+=("${file}")
+    done < <(find "${ROOT_DIR}/Sources/OpenScepterCore" -name '*.swift' | sort)
+
+    local APP_SOURCES=()
+    while IFS= read -r file; do
+        APP_SOURCES+=("${file}")
+    done < <(find "${ROOT_DIR}/Sources/OpenScepter" -name '*.swift' | sort)
+
+    echo "==> Compiling OpenScepterCore static library..."
+    swiftc -swift-version 5 -O \
+        -sdk "${FALLBACK_SDK}" \
+        -target arm64-apple-macosx14.0 \
+        -module-name OpenScepterCore \
+        -emit-module -emit-module-path "${FALLBACK_OUT}/OpenScepterCore.swiftmodule" \
+        -emit-library -static \
+        -o "${FALLBACK_OUT}/libOpenScepterCore.a" \
+        "${CORE_SOURCES[@]}"
+
+    echo "==> Compiling OpenScepter executable..."
+    swiftc -swift-version 5 -O \
+        -sdk "${FALLBACK_SDK}" \
+        -target arm64-apple-macosx14.0 \
+        -I "${FALLBACK_OUT}" \
+        -L "${FALLBACK_OUT}" \
+        -lOpenScepterCore \
+        -lz \
+        -framework Cocoa \
+        -framework SwiftUI \
+        -framework SceneKit \
+        -framework AVFoundation \
+        -framework CoreAudio \
+        -framework AudioToolbox \
+        -framework Speech \
+        -framework Security \
+        -framework ApplicationServices \
+        -framework Carbon \
+        -framework IOKit \
+        -o "${FALLBACK_OUT}/${APP_NAME}" \
+        "${APP_SOURCES[@]}"
+
+    BIN_PATH="${FALLBACK_OUT}/${APP_NAME}"
+}
+
+BIN_PATH=""
+echo "==> Building ${APP_NAME} (release)..."
+if swift build -c release; then
+    BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+else
+    echo "Warning: 'swift build -c release' failed (likely CLT beta SDK incompatibility)."
+    build_via_swiftc_fallback
+fi
+
 if [[ ! -f "${BIN_PATH}" ]]; then
     echo "Error: Release binary not found at ${BIN_PATH}" >&2
     exit 1
@@ -26,6 +99,13 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 
+# Generate AppIcon.icns via CoreGraphics script + iconutil
+echo "==> Generating AppIcon.icns..."
+ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"
+swift "${ROOT_DIR}/scripts/generate-icon.swift" "${ICONSET_TMP}"
+iconutil -c icns "${ICONSET_TMP}" -o "${RESOURCES_DIR}/AppIcon.icns"
+rm -rf "$(dirname "${ICONSET_TMP}")"
+
 cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -35,6 +115,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
     <string>OpenScepter</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.openscepter.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -46,9 +128,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -65,10 +147,124 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 </plist>
 EOF
 
-echo "==> Signing ${APP_BUNDLE} (ad-hoc)..."
-codesign --force --deep --sign - "${APP_BUNDLE}"
+ensure_persistent_local_signer() {
+    local CERT_SHA1=""
+    if [[ -f "${SIGNING_KEYCHAIN}" ]]; then
+        security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN}" >/dev/null 2>&1 || true
+        CERT_SHA1="$(security find-identity -v -p codesigning "${SIGNING_KEYCHAIN}" 2>/dev/null \
+            | awk -v name="${SIGNER_NAME}" '$0 ~ name { print $2; exit }')"
+    fi
 
-echo "==> Verifying code signature..."
+    if [[ -n "${CERT_SHA1}" ]]; then
+        echo "${CERT_SHA1}"
+        return 0
+    fi
+
+    echo "==> Provisioning persistent 10-year local signing certificate (${SIGNER_NAME})..." >&2
+    local TMP_CERT_DIR
+    TMP_CERT_DIR="$(mktemp -d)"
+    trap 'rm -rf "${TMP_CERT_DIR}"' RETURN
+
+    cat > "${TMP_CERT_DIR}/openssl.cnf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = codesign_ext
+prompt = no
+
+[dn]
+CN = ${SIGNER_NAME}
+O = OpenScepter Local Development
+
+[codesign_ext]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+subjectKeyIdentifier = hash
+EOF
+
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+        -keyout "${TMP_CERT_DIR}/key.pem" \
+        -out "${TMP_CERT_DIR}/cert.pem" \
+        -config "${TMP_CERT_DIR}/openssl.cnf" >/dev/null 2>&1
+
+    if ! openssl pkcs12 -export -legacy \
+        -inkey "${TMP_CERT_DIR}/key.pem" \
+        -in "${TMP_CERT_DIR}/cert.pem" \
+        -out "${TMP_CERT_DIR}/signer.p12" \
+        -passout "pass:${KEYCHAIN_PASSWORD}" >/dev/null 2>&1; then
+        openssl pkcs12 -export \
+            -inkey "${TMP_CERT_DIR}/key.pem" \
+            -in "${TMP_CERT_DIR}/cert.pem" \
+            -out "${TMP_CERT_DIR}/signer.p12" \
+            -passout "pass:${KEYCHAIN_PASSWORD}" >/dev/null 2>&1
+    fi
+
+    mkdir -p "$(dirname "${SIGNING_KEYCHAIN}")"
+    if [[ ! -f "${SIGNING_KEYCHAIN}" ]]; then
+        security create-keychain -p "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN}" >/dev/null 2>&1
+        security set-keychain-settings -lut 21600 "${SIGNING_KEYCHAIN}" >/dev/null 2>&1 || true
+    fi
+    security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN}" >/dev/null 2>&1
+
+    # Add signing keychain to user search list without dropping existing keychains
+    local EXISTING_KCS=()
+    while IFS= read -r kc; do
+        kc="${kc//\"/}"
+        kc="${kc#"${kc%%[![:space:]]*}"}"
+        [[ -n "${kc}" ]] && EXISTING_KCS+=("${kc}")
+    done < <(security list-keychains -d user)
+
+    local ALREADY_LISTED=0
+    for kc in "${EXISTING_KCS[@]}"; do
+        if [[ "${kc}" == "${SIGNING_KEYCHAIN}" ]]; then
+            ALREADY_LISTED=1
+            break
+        fi
+    done
+    if [[ "${ALREADY_LISTED}" -eq 0 ]]; then
+        security list-keychains -d user -s "${EXISTING_KCS[@]}" "${SIGNING_KEYCHAIN}" >/dev/null 2>&1 || true
+    fi
+
+    security import "${TMP_CERT_DIR}/signer.p12" \
+        -k "${SIGNING_KEYCHAIN}" \
+        -P "${KEYCHAIN_PASSWORD}" \
+        -T /usr/bin/codesign \
+        -T /usr/bin/security >/dev/null 2>&1
+
+    security set-key-partition-list \
+        -S apple-tool:,apple:,codesign: \
+        -s -k "${KEYCHAIN_PASSWORD}" \
+        "${SIGNING_KEYCHAIN}" >/dev/null 2>&1 || true
+
+    CERT_SHA1="$(security find-identity -v -p codesigning "${SIGNING_KEYCHAIN}" 2>/dev/null \
+        | awk -v name="${SIGNER_NAME}" '$0 ~ name { print $2; exit }')"
+    if [[ -z "${CERT_SHA1}" ]]; then
+        CERT_SHA1="$(security find-certificate -c "${SIGNER_NAME}" -Z "${SIGNING_KEYCHAIN}" 2>/dev/null \
+            | awk '/SHA-1 hash:/ { print $3; exit }')"
+    fi
+
+    echo "${CERT_SHA1}"
+}
+
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+    echo "==> Signing ${APP_BUNDLE} with provided identity: ${CODESIGN_IDENTITY}"
+    codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${APP_BUNDLE}"
+else
+    CERT_SHA1="$(ensure_persistent_local_signer || true)"
+    if [[ -n "${CERT_SHA1}" ]]; then
+        echo "==> Signing ${APP_BUNDLE} with persistent certificate (${SIGNER_NAME}: ${CERT_SHA1})..."
+        if ! codesign --force --deep --keychain "${SIGNING_KEYCHAIN}" --sign "${CERT_SHA1}" "${APP_BUNDLE}"; then
+            echo "Warning: Persistent certificate signing failed; falling back to ad-hoc signature."
+            codesign --force --deep --sign - "${APP_BUNDLE}"
+        fi
+    else
+        echo "Warning: Could not provision local signing certificate; falling back to ad-hoc signature."
+        codesign --force --deep --sign - "${APP_BUNDLE}"
+    fi
+fi
+
+echo "==> Verifying code signature & Designated Requirement..."
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+codesign -dr - "${APP_BUNDLE}" 2>&1 || true
 
 echo "==> Done! App bundle created at: ${APP_BUNDLE}"

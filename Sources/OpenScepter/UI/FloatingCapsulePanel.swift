@@ -144,14 +144,15 @@ public final class FloatingCapsulePanel: NSPanel {
 
     @MainActor
     private func scheduleAutoHide(after seconds: TimeInterval) {
+        let vm = viewModel
         let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let panel = self else { return }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
-                self.animator().alphaValue = 0.0
+                panel.animator().alphaValue = 0.0
             }, completionHandler: {
-                Task { @MainActor [weak self] in
-                    self?.viewModel.presentation = .hidden
+                Task { @MainActor in
+                    vm.presentation = .hidden
                 }
             })
         }

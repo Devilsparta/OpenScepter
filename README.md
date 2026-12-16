@@ -29,7 +29,12 @@
 - **Antigravity 等 Chromium 输入框无选区增强 + 无损写回**：
   - 读取 `AXSelectedTextAttribute`；当选区为空且前景应用命中列表（默认包含 `com.google.antigravity`）时，自动完整备份多 UTI 剪贴板 → 合成 `⌘A` → `40ms` → `⌘C` → 捕获整框草稿 → 还原剪贴板；
   - 写回时备份原剪贴板 → 写入结果 → 合成 `⌘V` → `180ms` 后恢复原剪贴板；若权限不足或焦点丢失，顶部胶囊 HUD 保持悬停并提供「复制结果」按钮，绝不丢字。
-- **v0.2 明亮白瓷精品主控制台（980 × 660 无边框双栏架构）**：
+- **v0.4 持久化本地代码签名 + 原生权限向导 + 3D SceneKit 机身舞台**：
+  - `scripts/generate-icon.swift` 自动绘制橙色像素小机器人 `AppIcon.icns`；`scripts/bundle-app.sh` 自动签发 10 年期本地代码签名证书（`OpenScepter Local Signer`），Designated Requirement 固定为 `identifier "com.openscepter.app" and certificate root`，后续无限次重编升级不再导致 macOS TCC 辅助功能权限失效（同时支持无 Xcode / CLT beta SDK 自动回退编译）；
+  - 提供 `scripts/install-local.sh` 一键编译、自动清理旧 `cdhash` 权限缓存、安装到 `/Applications/OpenScepter.app` 并启动；
+  - 首页内置「原生权限快速就绪向导卡」（麦克风 / 辅助功能含一键 `tccutil reset` 自愈 / 输入监控），0.6 秒实时自动感知授权，零手动刷新；
+  - **复合 HID `0xFF00` 真机电量修复**：同时匹配 `PrimaryUsagePage` 与 `DeviceUsagePairs` 数组，支持 Output → Feature 报告回退；
+  - **60fps SceneKit 3D PBR 悬浮机身舞台**：支持 `橙白 / 岩灰 / 曜黑` 配色切换、鼠标拖拽阻尼旋转、点击按键自动聚焦并沿法线浮起发出暖橙点光源辉光、实时 3D 空间投影动态引线，以及真实硬件按键按压时的 3D 物理内陷回弹！
   - 温暖浅雾灰 `#F3F4F6` 窗口底 + 左侧 `210pt` 导航栏 + 右侧 `34pt` 超大圆角白瓷画布，内置纯 SwiftUI 矢量眨眼像素小机器人吉祥物；
   - 五大功能页：**首页**（设备舞台、今日字数/改写次/节省时间统计卡、内置可现场按 `F17` 体验的演练沙盒）、**按键绑定**（硬件 4 锚点交互图与一键 180° 互换长按/单击动作）、**语音引擎**（双大卡切换与带小眼睛显隐的凭证表单）、**智能嘴替**（DeepSeek-Flash 非思考开关、运行中应用一键加入白名单、双模式 Prompt 定制）、**历史与词库**（可展开改写过程与胶囊标签热词库）；
   - 启动时注入标准 macOS `Edit` 菜单，确保 `LSUIElement` 菜单栏应用在任何输入框均可丝滑响应 `⌘V` / `⌘C` / `⌘A` / `⌘Z`。
@@ -57,11 +62,11 @@ cd OpenScepter
 # DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 swift test
 
-# 2. 编译 Release 并打包标准 macOS 菜单栏应用 dist/OpenScepter.app
+# 2. 编译 Release、生成 AppIcon.icns 并使用持久本地证书签名打包 dist/OpenScepter.app
 ./scripts/bundle-app.sh
 
-# 3. 启动应用
-open dist/OpenScepter.app
+# 3. 或一键构建并安装到 /Applications/OpenScepter.app（自动清理旧 cdhash TCC 缓存）
+./scripts/install-local.sh
 ```
 
 ---

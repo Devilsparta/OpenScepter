@@ -26,6 +26,11 @@ struct HomePageView: View {
             VStack(alignment: .leading, spacing: 18) {
                 heroStageCard
 
+                if !coordinator.allPermissionsReady {
+                    nativePermissionWizardCard
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
                 if telemetryMonitor.isOfficialClientRunning {
                     officialClientConflictBanner
                 }
@@ -35,9 +40,10 @@ struct HomePageView: View {
                 quickStartAndSandboxCard
             }
             .padding(28)
+            .animation(.easeInOut(duration: 0.24), value: coordinator.allPermissionsReady)
         }
         .onAppear {
-            hotkeyInterceptor.refreshAccessibilityStatus()
+            coordinator.refreshAllPermissionStates(autoRecover: true)
             deviceManager.refreshDevices()
             telemetryMonitor.refreshAll()
         }
@@ -61,52 +67,40 @@ struct HomePageView: View {
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(OSTheme.inkPrimary)
 
-                        Text("v0.3")
+                        Text("v0.4")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(OSTheme.brandOrangeDeep)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(OSTheme.brandOrangeSoftBg, in: Capsule())
+
                     }
 
                     // Hardware connection status capsule
                     hardwareStatusPill
 
-                    // One-click permission self-check row
-                    HStack(spacing: 10) {
+                    // Live reactive permission status badges (zero manual refresh needed)
+                    HStack(spacing: 8) {
+                        permissionPill(
+                            title: "麦克风",
+                            granted: coordinator.isMicrophoneAuthorized
+                        ) {
+                            coordinator.requestMicrophoneAuthorization()
+                        }
+
                         permissionPill(
                             title: "辅助功能",
-                            granted: hotkeyInterceptor.accessibilityStatus == .granted
+                            granted: coordinator.isAccessibilityAuthorized
                         ) {
                             coordinator.requestAndOpenAccessibilitySettings()
                         }
 
                         permissionPill(
-                            title: "麦克风",
-                            granted: AudioCaptureService.authorizationStatus() == .authorized
+                            title: "输入监控",
+                            granted: coordinator.isInputMonitoringAuthorized
                         ) {
-                            Task {
-                                _ = await AudioCaptureService.requestMicrophonePermission()
-                            }
+                            coordinator.requestInputMonitoringAuthorization()
                         }
-
-                        Button {
-                            coordinator.retryStartInterceptor()
-                            deviceManager.refreshDevices()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("刷新状态")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(OSTheme.inkSecondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.white, in: Capsule())
-                            .overlay(Capsule().strokeBorder(OSTheme.cardBorder, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
                     }
                 }
 
@@ -171,6 +165,146 @@ struct HomePageView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - 1.2 Native Permission Quick-Ready Wizard (auto-hides once all 3 permissions are ready)
+
+    private var nativePermissionWizardCard: some View {
+        PorcelainCard(
+            background: OSTheme.warmHintBg,
+            borderColor: OSTheme.coralButtonBorder,
+            padding: 18
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(OSTheme.brandOrange)
+                    Text("原生权限快速就绪向导")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+                    Text("授权后自动感知，无需重启")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(OSTheme.brandOrangeDeep)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(OSTheme.brandOrangeSoftBg, in: Capsule())
+                    Spacer()
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    wizardStepBox(
+                        step: "1",
+                        title: "授权麦克风",
+                        subtitle: "采集 WhisPrompt USB 16kHz 实时音频",
+                        granted: coordinator.isMicrophoneAuthorized,
+                        buttonTitle: "立即授权"
+                    ) {
+                        coordinator.requestMicrophoneAuthorization()
+                    }
+
+                    wizardStepBox(
+                        step: "2",
+                        title: "开启辅助功能",
+                        subtitle: "拦截 F17 硬件按键与无损 ⌘V 上屏",
+                        granted: coordinator.isAccessibilityAuthorized,
+                        buttonTitle: "开启辅助功能",
+                        extraFooter: {
+                            AnyView(
+                                Group {
+                                    if !coordinator.isAccessibilityAuthorized {
+                                        Button {
+                                            coordinator.resetAndReauthorizeAccessibility()
+                                        } label: {
+                                            Text(coordinator.isResettingAccessibility ? "正在重置权限缓存…" : "已打开开关仍未生效？点此一键修复缓存")
+                                                .font(.system(size: 10.5, weight: .medium))
+                                                .foregroundStyle(OSTheme.brandOrangeDeep)
+                                                .underline()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(coordinator.isResettingAccessibility)
+                                    }
+                                }
+                            )
+                        }
+                    ) {
+                        coordinator.requestAndOpenAccessibilitySettings()
+                    }
+
+                    wizardStepBox(
+                        step: "3",
+                        title: "输入监控",
+                        subtitle: "读取复合 HID 0xFF00 实时电量",
+                        granted: coordinator.isInputMonitoringAuthorized,
+                        buttonTitle: "开启输入监控"
+                    ) {
+                        coordinator.requestInputMonitoringAuthorization()
+                    }
+                }
+            }
+        }
+    }
+
+    private func wizardStepBox(
+        step: String,
+        title: String,
+        subtitle: String,
+        granted: Bool,
+        buttonTitle: String,
+        extraFooter: (() -> AnyView)? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(step)
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .frame(width: 18, height: 18)
+                    .background(granted ? OSTheme.statusGreenText : OSTheme.brandOrange, in: Circle())
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                Spacer()
+                if granted {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(OSTheme.statusGreenText)
+                }
+            }
+
+            Text(subtitle)
+                .font(.system(size: 11))
+                .foregroundStyle(OSTheme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 2)
+
+            if granted {
+                Text("已就绪")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(OSTheme.statusGreenText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(OSTheme.statusGreenBg, in: Capsule())
+            } else {
+                Button(buttonTitle, action: action)
+                    .buttonStyle(CoralPillButtonStyle())
+            }
+
+            if let extraFooter {
+                extraFooter()
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(granted ? OSTheme.statusGreenBorder : OSTheme.cardBorder, lineWidth: 1)
+        )
     }
 
     // MARK: - 1.5 Official Client Conflict Banner & Hardware Telemetry Card
@@ -291,7 +425,28 @@ struct HomePageView: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(OSTheme.brandOrangeDeep)
                                 .fixedSize(horizontal: false, vertical: true)
-                        } else if snap.isReceiverConnected {
+                        } else if telemetryMonitor.isHIDPermissionDenied
+                                    || (!telemetryMonitor.isHIDTelemetryConnected && (!coordinator.isInputMonitoringAuthorized || !coordinator.isAccessibilityAuthorized)) {
+                            Text("待授权读取")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(OSTheme.brandOrangeDeep)
+                            Button("开启权限读取电量") {
+                                if !coordinator.isInputMonitoringAuthorized {
+                                    coordinator.requestInputMonitoringAuthorization()
+                                } else {
+                                    coordinator.requestAndOpenAccessibilitySettings()
+                                }
+                            }
+                            .buttonStyle(CoralPillButtonStyle())
+                        } else if snap.isReceiverConnected && snap.isHandsetOnline == true {
+                            Text("实时同步中…")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(OSTheme.inkPrimary)
+                            Text("按机身任意键或稍候同步电量")
+                                .font(.system(size: 11))
+                                .foregroundStyle(OSTheme.inkMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if snap.isReceiverConnected && snap.isHandsetOnline == false {
                             Text("待机省电中")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(OSTheme.inkPrimary)

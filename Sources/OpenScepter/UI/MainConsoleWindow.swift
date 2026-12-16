@@ -39,6 +39,11 @@ public final class MainConsoleWindowController: NSObject, NSWindowDelegate {
             navState.selectedItem = tab
         }
 
+        // Switch to .regular while console window is visible so macOS Dock & app switcher find it easily
+        // (even on MacBook notch screens where menu bar icons may hide behind the notch).
+        NSApp.setActivationPolicy(.regular)
+        coordinator.setMainConsoleVisible(true)
+
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -71,6 +76,8 @@ public final class MainConsoleWindowController: NSObject, NSWindowDelegate {
     public func windowWillClose(_ notification: Notification) {
         coordinator?.hotkeyInterceptor.cancelKeyRecording()
         coordinator?.saveConfiguration()
+        coordinator?.setMainConsoleVisible(false)
+        NSApp.setActivationPolicy(.accessory)
     }
 }
 
@@ -203,7 +210,7 @@ struct MainConsoleRootView: View {
     private var sidebarStatusCard: some View {
         let isWhisPromptOnline = deviceManager.activeDevice?.isWhisPrompt == true
         let micName = deviceManager.activeDevice?.name ?? "无输入设备"
-        let axGranted = hotkeyInterceptor.accessibilityStatus == .granted
+        let axGranted = coordinator.isAccessibilityAuthorized
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {

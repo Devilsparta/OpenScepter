@@ -37,7 +37,8 @@ let package = Package(
             path: "Sources/OpenScepter",
             linkerSettings: [
                 .linkedFramework("AppKit"),
-                .linkedFramework("SwiftUI")
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("SceneKit")
             ]
         ),
         .testTarget(

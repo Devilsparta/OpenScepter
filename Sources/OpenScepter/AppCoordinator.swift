@@ -1,10 +1,32 @@
+import AVFoundation
 import Cocoa
 import Combine
 import OpenScepterCore
 
+public struct HardwareKeyPulse: Equatable {
+    public let keyCode: UInt16
+    public let isDown: Bool
+    public let token: UUID
+
+    public init(keyCode: UInt16, isDown: Bool, token: UUID = UUID()) {
+        self.keyCode = keyCode
+        self.isDown = isDown
+        self.token = token
+    }
+}
+
 @MainActor
 public final class AppCoordinator: ObservableObject {
     @Published public private(set) var menuBarState: MenuBarVisualState = .idle
+    @Published public private(set) var isMicrophoneAuthorized: Bool = false
+    @Published public private(set) var isAccessibilityAuthorized: Bool = false
+    @Published public private(set) var isInputMonitoringAuthorized: Bool = false
+    @Published public private(set) var isResettingAccessibility: Bool = false
+    @Published public private(set) var lastHardwareKeyPulse: HardwareKeyPulse?
+
+    public var allPermissionsReady: Bool {
+        isMicrophoneAuthorized && isAccessibilityAuthorized && isInputMonitoringAuthorized
+    }
 
     public let configStore: ConfigStore
     public let historyStore: HistoryStore
@@ -23,7 +45,9 @@ public final class AppCoordinator: ObservableObject {
     private var activeSessionTask: Task<Void, Never>?
     private var activeTargetApp: ForegroundAppInfo?
     private var activeCapturedContext: CapturedFocusContext?
-    private var permissionPollTimer: Timer?
+    private var permissionMonitorTimer: Timer?
+    private var appActiveObserver: NSObjectProtocol?
+    private var isMainConsoleVisible: Bool = false
 
     public init() {
         self.configStore = ConfigStore()
@@ -48,18 +72,41 @@ public final class AppCoordinator: ObservableObject {
         self.hudPanel = FloatingCapsulePanel(viewModel: hudViewModel)
         self.statusBarController = StatusBarController(coordinator: self)
         self.mainConsoleController = MainConsoleWindowController(coordinator: self)
+
+        refreshAllPermissionStates(autoRecover: false)
+    }
+
+    deinit {
+        permissionMonitorTimer?.invalidate()
+        if let observer = appActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     public func start() {
         applyConfiguration()
         telemetryMonitor.start()
 
-        if !hotkeyInterceptor.start() {
-            menuBarState = .needsPermission
-            startPermissionPolling()
-        } else {
-            refreshIdleMenuBarState()
+        installAppActivationObserver()
+        refreshAllPermissionStates(autoRecover: true)
+        updatePermissionPollingSchedule()
+
+        // Auto-open main console on launch if permissions are incomplete or API keys are both empty
+        // (prevents users on notch Macs from losing track of the menu bar icon on first launch).
+        let creds = configStore.credentials
+        let hasNoKeys = creds.volcengineAccessKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && creds.llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !allPermissionsReady || hasNoKeys {
+            showMainConsole(tab: .home)
         }
+    }
+
+    public func setMainConsoleVisible(_ visible: Bool) {
+        isMainConsoleVisible = visible
+        if visible {
+            refreshAllPermissionStates(autoRecover: true)
+        }
+        updatePermissionPollingSchedule()
     }
 
     public func saveConfiguration() {
@@ -102,27 +149,150 @@ public final class AppCoordinator: ObservableObject {
         mainConsoleController.show(tab: tab)
     }
 
-    public func requestAndOpenAccessibilitySettings() {
-        _ = hotkeyInterceptor.requestAccessibilityPermission(prompt: true)
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+    // MARK: - Live Native Permission Flows & Self-Healing
+
+    public func refreshAllPermissionStates(autoRecover: Bool = true) {
+        let prevAX = isAccessibilityAuthorized
+        let prevInput = isInputMonitoringAuthorized
+
+        let micOK = AudioCaptureService.authorizationStatus() == .authorized
+        let axOK = hotkeyInterceptor.refreshAccessibilityStatus() == .granted
+        let inputOK = DeviceTelemetryMonitor.isInputMonitoringGranted()
+
+        if isMicrophoneAuthorized != micOK { isMicrophoneAuthorized = micOK }
+        if isAccessibilityAuthorized != axOK { isAccessibilityAuthorized = axOK }
+        if isInputMonitoringAuthorized != inputOK { isInputMonitoringAuthorized = inputOK }
+
+        if autoRecover {
+            if axOK && (!hotkeyInterceptor.isTapRunning || !prevAX) {
+                _ = hotkeyInterceptor.start()
+            }
+            if (axOK && !prevAX) || (inputOK && !prevInput) {
+                telemetryMonitor.restartHIDIfNeeded()
+                telemetryMonitor.refreshAll()
+            }
         }
-        startPermissionPolling()
+
+        refreshIdleMenuBarState()
+        updatePermissionPollingSchedule()
+    }
+
+    public func requestMicrophoneAuthorization() {
+        switch AudioCaptureService.authorizationStatus() {
+        case .authorized:
+            refreshAllPermissionStates(autoRecover: true)
+        case .notDetermined:
+            Task { @MainActor [weak self] in
+                let granted = await AudioCaptureService.requestMicrophonePermission()
+                guard let self else { return }
+                self.isMicrophoneAuthorized = granted
+                self.refreshAllPermissionStates(autoRecover: true)
+            }
+        case .denied, .restricted:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                NSWorkspace.shared.open(url)
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    /// Triggers macOS native Accessibility sheet first; only falls back to opening System Settings
+    /// after 0.4s if the system did not present a native dialog (so we never bury the native prompt).
+    public func requestAndOpenAccessibilitySettings() {
+        let alreadyTrusted = hotkeyInterceptor.requestAccessibilityPermission(prompt: true)
+        if alreadyTrusted {
+            refreshAllPermissionStates(autoRecover: true)
+            return
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self else { return }
+            self.refreshAllPermissionStates(autoRecover: true)
+            guard !self.isAccessibilityAuthorized else { return }
+            // If OpenScepter is still frontmost active, macOS did not take focus with a native prompt.
+            if NSApp.isActive,
+               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    /// Resets stale TCC Accessibility cache for `com.openscepter.app` (e.g. after switching from
+    /// ad-hoc `cdhash` signing to persistent certificate signing) and re-prompts cleanly.
+    public func resetAndReauthorizeAccessibility() {
+        guard !isResettingAccessibility else { return }
+        isResettingAccessibility = true
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let bundleID = Bundle.main.bundleIdentifier ?? "com.openscepter.app"
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", "Accessibility", bundleID]
+            try? process.run()
+            process.waitUntilExit()
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                self.isResettingAccessibility = false
+                self.requestAndOpenAccessibilitySettings()
+            }
+        }
+    }
+
+    public func requestInputMonitoringAuthorization() {
+        telemetryMonitor.requestInputMonitoringPermission()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self else { return }
+            self.refreshAllPermissionStates(autoRecover: true)
+            if !self.isInputMonitoringAuthorized && NSApp.isActive,
+               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 
     public func retryStartInterceptor() {
+        refreshAllPermissionStates(autoRecover: true)
         if hotkeyInterceptor.start() {
-            permissionPollTimer?.invalidate()
-            permissionPollTimer = nil
+            telemetryMonitor.restartHIDIfNeeded()
             refreshIdleMenuBarState()
             hudViewModel.presentation = .toast(message: "辅助功能权限已就绪，开始监听硬件按键")
         } else {
             menuBarState = .needsPermission
-            hudViewModel.presentation = .error(message: "尚未获得辅助功能权限，请在系统设置中勾选 OpenScepter 后重试。")
+            hudViewModel.presentation = .error(message: "尚未获得辅助功能权限，请在系统设置中勾选 OpenScepter。")
         }
     }
 
-    // MARK: - Wiring
+    // MARK: - Wiring & 0.6s Reactive Permission Polling
+
+    private func installAppActivationObserver() {
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAllPermissionStates(autoRecover: true)
+            }
+        }
+    }
+
+    private func updatePermissionPollingSchedule() {
+        let shouldPoll = !allPermissionsReady || isMainConsoleVisible
+        if shouldPoll {
+            if permissionMonitorTimer == nil {
+                permissionMonitorTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.refreshAllPermissionStates(autoRecover: true)
+                    }
+                }
+            }
+        } else {
+            permissionMonitorTimer?.invalidate()
+            permissionMonitorTimer = nil
+        }
+    }
 
     private func setupCallbacks() {
         deviceManager.onActiveDeviceChanged = { [weak self] newDevice in
@@ -134,14 +304,23 @@ public final class AppCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.deviceManager.refreshDevices()
-                _ = self.hotkeyInterceptor.start()
-                self.refreshIdleMenuBarState()
+                self.refreshAllPermissionStates(autoRecover: true)
             }
         }
 
         hotkeyInterceptor.onAction = { [weak self] action in
             Task { @MainActor [weak self] in
                 self?.handleHotkeyAction(action)
+            }
+        }
+
+        hotkeyInterceptor.onHardwareKeyActivity = { [weak self] keyCode, isDown in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: isDown)
+                if isDown {
+                    self.telemetryMonitor.notifyHardwareActivity()
+                }
             }
         }
 
@@ -166,25 +345,8 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func startPermissionPolling() {
-        permissionPollTimer?.invalidate()
-        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] timer in
-            Task { @MainActor [weak self] in
-                guard let self else {
-                    timer.invalidate()
-                    return
-                }
-                if self.hotkeyInterceptor.start() {
-                    timer.invalidate()
-                    self.permissionPollTimer = nil
-                    self.refreshIdleMenuBarState()
-                }
-            }
-        }
-    }
-
     private func refreshIdleMenuBarState() {
-        if hotkeyInterceptor.accessibilityStatus != .granted {
+        if !isAccessibilityAuthorized {
             menuBarState = .needsPermission
         } else if !configStore.config.isEnabled {
             menuBarState = .paused
@@ -251,6 +413,7 @@ public final class AppCoordinator: ObservableObject {
         activeSessionTask = Task { [weak self] in
             guard let self else { return }
             let micGranted = await AudioCaptureService.requestMicrophonePermission()
+            self.isMicrophoneAuthorized = micGranted
             guard micGranted else {
                 self.abortWithError(AudioCaptureError.microphonePermissionDenied.localizedDescription)
                 return
@@ -278,9 +441,10 @@ public final class AppCoordinator: ObservableObject {
                 try self.audioCapture.startStreaming(
                     deviceID: self.deviceManager.activeDevice?.id,
                     includePreRoll: true,
-                    onFrame: { [weak asr] pcmFrame in
-                        Task {
-                            try? await asr?.sendAudioFrame(pcmFrame)
+                    onFrame: { [weak self] pcmFrame in
+                        Task { @MainActor [weak self] in
+                            guard let provider = self?.activeASR else { return }
+                            try? await provider.sendAudioFrame(pcmFrame)
                         }
                     },
                     onLevel: { [weak self] level in
@@ -341,6 +505,7 @@ public final class AppCoordinator: ObservableObject {
             guard let self else { return }
 
             let micGranted = await AudioCaptureService.requestMicrophonePermission()
+            self.isMicrophoneAuthorized = micGranted
             guard micGranted else {
                 self.abortWithError(AudioCaptureError.microphonePermissionDenied.localizedDescription)
                 return
@@ -387,9 +552,10 @@ public final class AppCoordinator: ObservableObject {
                 try self.audioCapture.startStreaming(
                     deviceID: self.deviceManager.activeDevice?.id,
                     includePreRoll: true,
-                    onFrame: { [weak asr] pcmFrame in
-                        Task {
-                            try? await asr?.sendAudioFrame(pcmFrame)
+                    onFrame: { [weak self] pcmFrame in
+                        Task { @MainActor [weak self] in
+                            guard let provider = self?.activeASR else { return }
+                            try? await provider.sendAudioFrame(pcmFrame)
                         }
                     },
                     onLevel: { [weak self] level in

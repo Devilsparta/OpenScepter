@@ -22,6 +22,9 @@ public final class HotkeyInterceptor: ObservableObject {
 
     public var isEnabled: Bool = true
     public var onAction: ((HotkeyAction) -> Void)?
+    /// Fires on hardware key down/up for monitored keys (F17/F18/F19/F20 or active trigger key),
+    /// enabling real-time 3D press feedback and HID battery wake-up queries.
+    public var onHardwareKeyActivity: ((UInt16, Bool) -> Void)?
 
     public let stateMachine: HotkeyStateMachine
 
@@ -208,6 +211,11 @@ public final class HotkeyInterceptor: ObservableObject {
 
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+        if !isAutorepeat && (keyCode == stateMachine.triggerKeyCode || keyCode == 64 || keyCode == 79 || keyCode == 80 || keyCode == 90) {
+            let isDown = (type == .keyDown)
+            onHardwareKeyActivity?(keyCode, isDown)
+        }
 
         // Handle Settings hotkey recorder mode first.
         if let completion = keyRecordingCompletion {

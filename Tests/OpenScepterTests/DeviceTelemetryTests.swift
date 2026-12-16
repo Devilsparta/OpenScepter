@@ -185,4 +185,43 @@ struct DeviceTelemetryTests {
         let reloaded = ConfigStore(baseDirectory: tempDir)
         #expect(reloaded.config.preferredMicrophoneKeyword == "WhisPrompt")
     }
+
+    @Test("Compound macOS HID device matches 0xFF00/0x01 inside DeviceUsagePairs even when primary usage is Keyboard")
+    func compoundHIDDeviceUsagePairsMatching() {
+        // Real hardware: PrimaryUsagePage=0x01 (Generic Desktop), PrimaryUsage=0x06 (Keyboard),
+        // while Vendor 0xFF00/0x01 is exposed inside kIOHIDDeviceUsagePairsKey!
+        let compoundPairs: [[String: Any]] = [
+            ["DeviceUsagePage": 0x01, "DeviceUsage": 0x06],
+            ["DeviceUsagePage": 0x0C, "DeviceUsage": 0x01],
+            ["DeviceUsagePage": 0xFF00, "DeviceUsage": 0x01]
+        ]
+        #expect(
+            DeviceTelemetryMonitor.matchesVendorUsage(
+                primaryUsagePage: 0x01,
+                primaryUsage: 0x06,
+                usagePairs: compoundPairs
+            ) == true
+        )
+
+        // Standalone vendor HID also matches
+        #expect(
+            DeviceTelemetryMonitor.matchesVendorUsage(
+                primaryUsagePage: 0xFF00,
+                primaryUsage: 0x01,
+                usagePairs: nil
+            ) == true
+        )
+
+        // Plain keyboard without 0xFF00 must NOT match
+        let plainKeyboardPairs: [[String: Any]] = [
+            ["DeviceUsagePage": 0x01, "DeviceUsage": 0x06]
+        ]
+        #expect(
+            DeviceTelemetryMonitor.matchesVendorUsage(
+                primaryUsagePage: 0x01,
+                primaryUsage: 0x06,
+                usagePairs: plainKeyboardPairs
+            ) == false
+        )
+    }
 }

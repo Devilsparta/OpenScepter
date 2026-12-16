@@ -141,6 +141,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     @Published public private(set) var telemetry = HardwareTelemetrySnapshot()
     @Published public private(set) var isOfficialClientRunning: Bool = false
     @Published public private(set) var isHIDTelemetryConnected: Bool = false
+    @Published public private(set) var isHIDPermissionDenied: Bool = false
     @Published public private(set) var isRefreshing: Bool = false
 
     /// Called after the official client is gracefully terminated so `AppCoordinator` can
@@ -224,6 +225,74 @@ public final class DeviceTelemetryMonitor: ObservableObject {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: reprobe)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: reprobe)
+    }
+
+    /// Checks macOS Input Monitoring (`kIOHIDRequestTypeListenEvent`) access state.
+    public static func isInputMonitoringGranted() -> Bool {
+        IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+    }
+
+    /// Requests macOS Input Monitoring access for compound keyboard+vendor HID `0xFF00` reading,
+    /// and schedules automatic HID manager restart & battery probing at +0.8s and +2.0s.
+    public func requestInputMonitoringPermission() {
+        let granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        if granted {
+            DispatchQueue.main.async {
+                self.isHIDPermissionDenied = false
+                self.restartHIDManager()
+                self.queryHIDReadOnly()
+            }
+            return
+        }
+
+        let retry = { [weak self] in
+            guard let self else { return }
+            self.restartHIDManager()
+            self.queryHIDReadOnly()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: retry)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: retry)
+    }
+
+    /// Restarts HID manager if it wasn't opened yet or lost access (e.g., right after permission grant).
+    public func restartHIDIfNeeded() {
+        guard isStarted else { return }
+        if hidManager == nil || !isHIDTelemetryConnected || isHIDPermissionDenied {
+            restartHIDManager()
+        }
+        queryHIDReadOnly()
+    }
+
+    /// Called when hardware key activity or CDC link-online transition is observed to wake battery sync.
+    public func notifyHardwareActivity() {
+        guard isStarted else { return }
+        if hidManager == nil {
+            startHIDManager()
+        }
+        queryHIDReadOnly()
+    }
+
+    /// Matches either standalone Vendor HID (`PrimaryUsagePage=0xFF00, PrimaryUsage=0x01`)
+    /// OR compound macOS USB HID devices where `0xFF00/0x01` is exposed inside `DeviceUsagePairs`.
+    public static func matchesVendorUsage(
+        primaryUsagePage: Int?,
+        primaryUsage: Int?,
+        usagePairs: [[String: Any]]?
+    ) -> Bool {
+        if primaryUsagePage == vendorUsagePage && primaryUsage == vendorUsage {
+            return true
+        }
+        guard let usagePairs else { return false }
+        let pageKey = kIOHIDDeviceUsagePageKey as String
+        let usageKey = kIOHIDDeviceUsageKey as String
+        for pair in usagePairs {
+            let page = (pair[pageKey] as? NSNumber)?.intValue ?? (pair[pageKey] as? Int)
+            let usage = (pair[usageKey] as? NSNumber)?.intValue ?? (pair[usageKey] as? Int)
+            if page == vendorUsagePage && usage == vendorUsage {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Official Client Process Detection
@@ -517,8 +586,14 @@ public final class DeviceTelemetryMonitor: ObservableObject {
                         updated.isHandsetOnline = connected
                     }
                 }
+                let wasOnline = self.telemetry.isHandsetOnline == true
                 updated.lastUpdatedAt = Date()
                 self.telemetry = updated
+
+                // When CDC reports handset online and we don't have battery yet, nudge HID immediately.
+                if updated.isHandsetOnline == true && (!wasOnline || updated.battery == nil) {
+                    self.notifyHardwareActivity()
+                }
             }
         }
     }
@@ -724,9 +799,18 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         let openResult = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         if openResult == kIOReturnSuccess {
             self.hidManager = manager
+            let inputGranted = Self.isInputMonitoringGranted()
+            DispatchQueue.main.async {
+                self.isHIDPermissionDenied = !inputGranted && !self.isHIDTelemetryConnected
+            }
         } else {
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
             self.hidManager = nil
+            let denied = (openResult == kIOReturnNotPermitted) || !Self.isInputMonitoringGranted()
+            DispatchQueue.main.async {
+                self.isHIDTelemetryConnected = false
+                self.isHIDPermissionDenied = denied
+            }
         }
     }
 
@@ -751,9 +835,15 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     }
 
     private func handleHIDDeviceMatched(_ device: IOHIDDevice) {
-        let usagePage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue
-        let usage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsageKey as CFString) as? NSNumber)?.intValue
-        guard usagePage == Self.vendorUsagePage, usage == Self.vendorUsage else {
+        let primaryUsagePage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue
+        let primaryUsage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsageKey as CFString) as? NSNumber)?.intValue
+        let usagePairs = IOHIDDeviceGetProperty(device, kIOHIDDeviceUsagePairsKey as CFString) as? [[String: Any]]
+
+        guard Self.matchesVendorUsage(
+            primaryUsagePage: primaryUsagePage,
+            primaryUsage: primaryUsage,
+            usagePairs: usagePairs
+        ) else {
             return
         }
 
@@ -774,6 +864,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
 
         DispatchQueue.main.async {
             self.isHIDTelemetryConnected = true
+            self.isHIDPermissionDenied = false
             self.telemetry.isReceiverConnected = true
         }
 
@@ -836,9 +927,20 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         let frame = Self.makeV2ReadRequest(target: target, field: field, sequence: querySequence)
         let status = frame.withUnsafeBufferPointer { ptr -> IOReturn in
             guard let base = ptr.baseAddress else { return kIOReturnBadArgument }
-            return IOHIDDeviceSetReport(
+            let outStatus = IOHIDDeviceSetReport(
                 device,
                 kIOHIDReportTypeOutput,
+                CFIndex(Self.v2ReportID),
+                base,
+                frame.count
+            )
+            if outStatus == kIOReturnSuccess {
+                return outStatus
+            }
+            // Fallback to Feature report if Output report is rejected by compound HID driver.
+            return IOHIDDeviceSetReport(
+                device,
+                kIOHIDReportTypeFeature,
                 CFIndex(Self.v2ReportID),
                 base,
                 frame.count
@@ -847,6 +949,11 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         if status == kIOReturnExclusiveAccess {
             DispatchQueue.main.async {
                 self.isHIDTelemetryConnected = false
+            }
+        } else if status == kIOReturnNotPermitted {
+            DispatchQueue.main.async {
+                self.isHIDTelemetryConnected = false
+                self.isHIDPermissionDenied = true
             }
         }
     }
