@@ -75,7 +75,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var isEnabled: Bool
     public var triggerKeyCode: UInt16
     public var holdThresholdMs: Int
+    public var doubleTapAvoidanceEnabled: Bool
     public var doubleTapAvoidanceMs: Int
+    /// When `false` (default): Hold = Dictation, Tap = Mouthpiece.
+    /// When `true`: Hold = Mouthpiece, Tap = Dictation.
+    public var swapHoldAndTapActions: Bool
 
     /// Empty string or nil means auto-select ("WhisPrompt Microphone" priority -> system default).
     public var selectedMicrophoneUID: String?
@@ -103,7 +107,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         isEnabled: Bool = true,
         triggerKeyCode: UInt16 = 64, // F17
         holdThresholdMs: Int = 240,
+        doubleTapAvoidanceEnabled: Bool = true,
         doubleTapAvoidanceMs: Int = 180,
+        swapHoldAndTapActions: Bool = false,
         selectedMicrophoneUID: String? = nil,
         preferredMicrophoneKeyword: String = "WhisPrompt Microphone",
         asrProvider: ASRProviderType = .volcengine,
@@ -122,7 +128,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.isEnabled = isEnabled
         self.triggerKeyCode = triggerKeyCode
         self.holdThresholdMs = holdThresholdMs
+        self.doubleTapAvoidanceEnabled = doubleTapAvoidanceEnabled
         self.doubleTapAvoidanceMs = doubleTapAvoidanceMs
+        self.swapHoldAndTapActions = swapHoldAndTapActions
         self.selectedMicrophoneUID = selectedMicrophoneUID
         self.preferredMicrophoneKeyword = preferredMicrophoneKeyword
         self.asrProvider = asrProvider
@@ -137,6 +145,31 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.prompts = prompts
         self.autoSelectAllEnabled = autoSelectAllEnabled
         self.autoSelectAllBundleIDs = autoSelectAllBundleIDs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppConfig()
+        self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? d.isEnabled
+        self.triggerKeyCode = try c.decodeIfPresent(UInt16.self, forKey: .triggerKeyCode) ?? d.triggerKeyCode
+        self.holdThresholdMs = try c.decodeIfPresent(Int.self, forKey: .holdThresholdMs) ?? d.holdThresholdMs
+        self.doubleTapAvoidanceEnabled = try c.decodeIfPresent(Bool.self, forKey: .doubleTapAvoidanceEnabled) ?? d.doubleTapAvoidanceEnabled
+        self.doubleTapAvoidanceMs = try c.decodeIfPresent(Int.self, forKey: .doubleTapAvoidanceMs) ?? d.doubleTapAvoidanceMs
+        self.swapHoldAndTapActions = try c.decodeIfPresent(Bool.self, forKey: .swapHoldAndTapActions) ?? d.swapHoldAndTapActions
+        self.selectedMicrophoneUID = try c.decodeIfPresent(String.self, forKey: .selectedMicrophoneUID)
+        self.preferredMicrophoneKeyword = try c.decodeIfPresent(String.self, forKey: .preferredMicrophoneKeyword) ?? d.preferredMicrophoneKeyword
+        self.asrProvider = try c.decodeIfPresent(ASRProviderType.self, forKey: .asrProvider) ?? d.asrProvider
+        self.volcengineEndpoint = try c.decodeIfPresent(String.self, forKey: .volcengineEndpoint) ?? d.volcengineEndpoint
+        self.volcengineResourceId = try c.decodeIfPresent(String.self, forKey: .volcengineResourceId) ?? d.volcengineResourceId
+        self.appleSpeechLocale = try c.decodeIfPresent(String.self, forKey: .appleSpeechLocale) ?? d.appleSpeechLocale
+        self.customVocabulary = try c.decodeIfPresent([String].self, forKey: .customVocabulary) ?? d.customVocabulary
+        self.llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? d.llmBaseURL
+        self.llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? d.llmModel
+        self.llmDisableThinking = try c.decodeIfPresent(Bool.self, forKey: .llmDisableThinking) ?? d.llmDisableThinking
+        self.llmTemperature = try c.decodeIfPresent(Double.self, forKey: .llmTemperature) ?? d.llmTemperature
+        self.prompts = try c.decodeIfPresent(MouthpiecePrompts.self, forKey: .prompts) ?? d.prompts
+        self.autoSelectAllEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSelectAllEnabled) ?? d.autoSelectAllEnabled
+        self.autoSelectAllBundleIDs = try c.decodeIfPresent([String].self, forKey: .autoSelectAllBundleIDs) ?? d.autoSelectAllBundleIDs
     }
 }
 

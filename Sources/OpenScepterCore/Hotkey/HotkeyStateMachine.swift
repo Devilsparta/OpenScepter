@@ -90,7 +90,11 @@ public final class HotkeyStateMachine {
     public private(set) var state: HotkeyState = .idle
     public var triggerKeyCode: UInt16
     public var holdThresholdMs: Int
+    public var doubleTapAvoidanceEnabled: Bool
     public var doubleTapAvoidanceMs: Int
+    /// When `false` (default): Hold -> Dictation, Tap -> Mouthpiece.
+    /// When `true`: Hold -> Mouthpiece, Tap -> Dictation.
+    public var swapHoldAndTapActions: Bool
 
     /// Invoked asynchronously when timer-driven transitions fire (`enterDictation`, `enterMouthpiece`).
     public var onAsyncAction: ((HotkeyAction) -> Void)?
@@ -103,12 +107,16 @@ public final class HotkeyStateMachine {
     public init(
         triggerKeyCode: UInt16 = KeyCodeNames.f17,
         holdThresholdMs: Int = 240,
+        doubleTapAvoidanceEnabled: Bool = true,
         doubleTapAvoidanceMs: Int = 180,
+        swapHoldAndTapActions: Bool = false,
         scheduler: HotkeyScheduler = DispatchHotkeyScheduler()
     ) {
         self.triggerKeyCode = triggerKeyCode
         self.holdThresholdMs = holdThresholdMs
+        self.doubleTapAvoidanceEnabled = doubleTapAvoidanceEnabled
         self.doubleTapAvoidanceMs = doubleTapAvoidanceMs
+        self.swapHoldAndTapActions = swapHoldAndTapActions
         self.scheduler = scheduler
     }
 
@@ -151,7 +159,7 @@ public final class HotkeyStateMachine {
 
         // Hardware double-click ⌘A avoidance:
         // Never consume ⌘A so the foreground app performs select-all naturally!
-        if event.keyCode == KeyCodeNames.keyA && event.isKeyDown && event.hasCommandModifier {
+        if doubleTapAvoidanceEnabled && event.keyCode == KeyCodeNames.keyA && event.isKeyDown && event.hasCommandModifier {
             if state == .waitingDoubleTapAvoidance || state == .pendingHold {
                 cancelTimers()
                 state = .idle
@@ -182,16 +190,18 @@ public final class HotkeyStateMachine {
                 guard let self, self.state == .pendingHold else { return }
                 self.holdTimer = nil
                 self.state = .dictationActive
-                self.onAsyncAction?(.enterDictation)
+                let holdEnterAction: HotkeyAction = self.swapHoldAndTapActions ? .enterMouthpiece : .enterDictation
+                self.onAsyncAction?(holdEnterAction)
             }
             return KeyEventOutcome(consumeEvent: true, actions: [.startPreRoll])
 
         case .mouthpieceRecording:
-            // Second tap of trigger key ends Mouthpiece dictation immediately.
+            // Second tap of trigger key ends tap-activated recording immediately.
             cancelTimers()
             suppressNextTriggerKeyUp = true
             state = .idle
-            return KeyEventOutcome(consumeEvent: true, actions: [.finishMouthpiece])
+            let tapFinishAction: HotkeyAction = swapHoldAndTapActions ? .finishDictation : .finishMouthpiece
+            return KeyEventOutcome(consumeEvent: true, actions: [tapFinishAction])
 
         case .waitingDoubleTapAvoidance:
             // Rapid second press during avoidance window -> cancel pending tap silently
@@ -215,21 +225,28 @@ public final class HotkeyStateMachine {
 
         switch state {
         case .pendingHold:
-            // Released before holdThresholdMs -> enter 180ms ⌘A avoidance window.
+            // Released before holdThresholdMs -> enter 180ms ⌘A avoidance window (or immediately if disabled).
             cancelTimers()
-            state = .waitingDoubleTapAvoidance
-            avoidanceTimer = scheduler.schedule(afterMilliseconds: doubleTapAvoidanceMs) { [weak self] in
-                guard let self, self.state == .waitingDoubleTapAvoidance else { return }
-                self.avoidanceTimer = nil
-                self.state = .mouthpieceRecording
-                self.onAsyncAction?(.enterMouthpiece)
+            let tapEnterAction: HotkeyAction = swapHoldAndTapActions ? .enterDictation : .enterMouthpiece
+            if doubleTapAvoidanceEnabled && doubleTapAvoidanceMs > 0 {
+                state = .waitingDoubleTapAvoidance
+                avoidanceTimer = scheduler.schedule(afterMilliseconds: doubleTapAvoidanceMs) { [weak self] in
+                    guard let self, self.state == .waitingDoubleTapAvoidance else { return }
+                    self.avoidanceTimer = nil
+                    self.state = .mouthpieceRecording
+                    self.onAsyncAction?(tapEnterAction)
+                }
+                return KeyEventOutcome(consumeEvent: true, actions: [])
+            } else {
+                state = .mouthpieceRecording
+                return KeyEventOutcome(consumeEvent: true, actions: [tapEnterAction])
             }
-            return KeyEventOutcome(consumeEvent: true, actions: [])
 
         case .dictationActive:
             cancelTimers()
             state = .idle
-            return KeyEventOutcome(consumeEvent: true, actions: [.finishDictation])
+            let holdFinishAction: HotkeyAction = swapHoldAndTapActions ? .finishMouthpiece : .finishDictation
+            return KeyEventOutcome(consumeEvent: true, actions: [holdFinishAction])
 
         case .idle, .waitingDoubleTapAvoidance, .mouthpieceRecording:
             return KeyEventOutcome(consumeEvent: true, actions: [])

@@ -32,12 +32,16 @@ public final class HotkeyInterceptor: ObservableObject {
     public init(
         triggerKeyCode: UInt16 = KeyCodeNames.f17,
         holdThresholdMs: Int = 240,
-        doubleTapAvoidanceMs: Int = 180
+        doubleTapAvoidanceEnabled: Bool = true,
+        doubleTapAvoidanceMs: Int = 180,
+        swapHoldAndTapActions: Bool = false
     ) {
         self.stateMachine = HotkeyStateMachine(
             triggerKeyCode: triggerKeyCode,
             holdThresholdMs: holdThresholdMs,
-            doubleTapAvoidanceMs: doubleTapAvoidanceMs
+            doubleTapAvoidanceEnabled: doubleTapAvoidanceEnabled,
+            doubleTapAvoidanceMs: doubleTapAvoidanceMs,
+            swapHoldAndTapActions: swapHoldAndTapActions
         )
         self.stateMachine.onAsyncAction = { [weak self] action in
             self?.onAction?(action)
@@ -78,13 +82,17 @@ public final class HotkeyInterceptor: ObservableObject {
     public func updateConfiguration(
         triggerKeyCode: UInt16,
         holdThresholdMs: Int,
+        doubleTapAvoidanceEnabled: Bool,
         doubleTapAvoidanceMs: Int,
+        swapHoldAndTapActions: Bool,
         isEnabled: Bool
     ) {
         self.isEnabled = isEnabled
         stateMachine.triggerKeyCode = triggerKeyCode
         stateMachine.holdThresholdMs = holdThresholdMs
+        stateMachine.doubleTapAvoidanceEnabled = doubleTapAvoidanceEnabled
         stateMachine.doubleTapAvoidanceMs = doubleTapAvoidanceMs
+        stateMachine.swapHoldAndTapActions = swapHoldAndTapActions
         if !isEnabled {
             stateMachine.reset()
         }

@@ -155,29 +155,38 @@ public final class FocusTextBridge {
         expectedTargetPID: pid_t? = nil
     ) async -> WriteBackOutcome {
         guard AXIsProcessTrusted() else {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
             return .requiresManualCopy(
                 text: text,
-                reason: "未授予辅助功能权限，无法自动粘贴上屏，请点击下方按钮复制结果。"
+                reason: "没能自动输入 · 结果已复制到剪贴板，请手动粘贴"
             )
         }
 
-        // Verify target app didn't become OpenScepter itself or disappear unexpectedly.
+        // Verify target window is still active (allow OpenScepter's own Practice Sandbox when keyWindow exists).
         let currentApp = currentForegroundApp()
-        if let myBundle = Bundle.main.bundleIdentifier,
-           !myBundle.isEmpty,
-           currentApp.bundleIdentifier == myBundle {
+        let isOwnApp = (Bundle.main.bundleIdentifier?.isEmpty == false && currentApp.bundleIdentifier == Bundle.main.bundleIdentifier)
+            || currentApp.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        if isOwnApp && NSApp.keyWindow == nil {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
             return .requiresManualCopy(
                 text: text,
-                reason: "当前输入框焦点已丢失，结果已保留，点击下方按钮即可复制。"
+                reason: "没能自动输入 · 结果已复制到剪贴板，请手动粘贴"
             )
         }
         if let expectedTargetPID,
            expectedTargetPID != 0,
            currentApp.processIdentifier != expectedTargetPID,
            currentApp.processIdentifier == 0 {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
             return .requiresManualCopy(
                 text: text,
-                reason: "未检测到活动目标窗口，结果已保留，点击下方按钮即可复制。"
+                reason: "没能自动输入 · 结果已复制到剪贴板，请手动粘贴"
             )
         }
 

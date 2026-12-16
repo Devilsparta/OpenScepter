@@ -7,6 +7,7 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var menuBarState: MenuBarVisualState = .idle
 
     public let configStore: ConfigStore
+    public let historyStore: HistoryStore
     public let deviceManager: AudioDeviceManager
     public let audioCapture: AudioCaptureService
     public let hotkeyInterceptor: HotkeyInterceptor
@@ -15,16 +16,17 @@ public final class AppCoordinator: ObservableObject {
 
     private var hudPanel: FloatingCapsulePanel!
     private var statusBarController: StatusBarController!
-    private var settingsWindowController: SettingsWindowController!
+    private var mainConsoleController: MainConsoleWindowController!
 
     private var activeASR: ASRProvider?
     private var activeSessionTask: Task<Void, Never>?
-    private var activeTargetPID: pid_t?
+    private var activeTargetApp: ForegroundAppInfo?
     private var activeCapturedContext: CapturedFocusContext?
     private var permissionPollTimer: Timer?
 
     public init() {
         self.configStore = ConfigStore()
+        self.historyStore = HistoryStore()
         self.deviceManager = AudioDeviceManager(
             preferredKeyword: configStore.config.preferredMicrophoneKeyword,
             manuallySelectedUID: configStore.config.selectedMicrophoneUID
@@ -33,7 +35,9 @@ public final class AppCoordinator: ObservableObject {
         self.hotkeyInterceptor = HotkeyInterceptor(
             triggerKeyCode: configStore.config.triggerKeyCode,
             holdThresholdMs: configStore.config.holdThresholdMs,
-            doubleTapAvoidanceMs: configStore.config.doubleTapAvoidanceMs
+            doubleTapAvoidanceEnabled: configStore.config.doubleTapAvoidanceEnabled,
+            doubleTapAvoidanceMs: configStore.config.doubleTapAvoidanceMs,
+            swapHoldAndTapActions: configStore.config.swapHoldAndTapActions
         )
         self.focusBridge = FocusTextBridge()
         self.hudViewModel = HUDViewModel()
@@ -41,7 +45,7 @@ public final class AppCoordinator: ObservableObject {
         setupCallbacks()
         self.hudPanel = FloatingCapsulePanel(viewModel: hudViewModel)
         self.statusBarController = StatusBarController(coordinator: self)
-        self.settingsWindowController = SettingsWindowController(coordinator: self)
+        self.mainConsoleController = MainConsoleWindowController(coordinator: self)
     }
 
     public func start() {
@@ -68,7 +72,9 @@ public final class AppCoordinator: ObservableObject {
         hotkeyInterceptor.updateConfiguration(
             triggerKeyCode: cfg.triggerKeyCode,
             holdThresholdMs: cfg.holdThresholdMs,
+            doubleTapAvoidanceEnabled: cfg.doubleTapAvoidanceEnabled,
             doubleTapAvoidanceMs: cfg.doubleTapAvoidanceMs,
+            swapHoldAndTapActions: cfg.swapHoldAndTapActions,
             isEnabled: cfg.isEnabled
         )
         refreshIdleMenuBarState()
@@ -89,8 +95,8 @@ public final class AppCoordinator: ObservableObject {
         saveConfiguration()
     }
 
-    public func showSettingsWindow() {
-        settingsWindowController.show()
+    public func showMainConsole(tab: ConsoleNavItem? = nil) {
+        mainConsoleController.show(tab: tab)
     }
 
     public func requestAndOpenAccessibilitySettings() {
@@ -131,10 +137,15 @@ public final class AppCoordinator: ObservableObject {
             pb.clearContents()
             pb.setString(text, forType: .string)
             self?.hudViewModel.copiedFeedback = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) {
                 self?.hudViewModel.copiedFeedback = false
                 self?.hudViewModel.presentation = .hidden
             }
+        }
+
+        hudViewModel.onCancelSession = { [weak self] in
+            self?.hotkeyInterceptor.notifySessionEndedExternally()
+            self?.cancelActiveSession()
         }
 
         hudViewModel.onDismiss = { [weak self] in
@@ -209,16 +220,17 @@ public final class AppCoordinator: ObservableObject {
         refreshIdleMenuBarState()
     }
 
-    // MARK: - Dictation Flow (Hold >= 240ms)
+    // MARK: - Dictation Flow
 
     private func startDictationSession() {
         activeSessionTask?.cancel()
         activeCapturedContext = nil
-        activeTargetPID = focusBridge.currentForegroundApp().processIdentifier
+        activeTargetApp = focusBridge.currentForegroundApp()
         menuBarState = .dictation
 
         let keyName = KeyCodeNames.name(for: configStore.config.triggerKeyCode)
-        hudViewModel.presentation = .dictation(partialText: "", keyName: keyName)
+        let isTapMode = configStore.config.swapHoldAndTapActions
+        hudViewModel.presentation = .dictation(partialText: "", keyName: keyName, isTapMode: isTapMode)
 
         let asr = makeASRProvider()
         activeASR = asr
@@ -236,7 +248,11 @@ public final class AppCoordinator: ObservableObject {
                     onPartial: { [weak self] text in
                         Task { @MainActor [weak self] in
                             guard let self, self.menuBarState == .dictation else { return }
-                            self.hudViewModel.presentation = .dictation(partialText: text, keyName: keyName)
+                            self.hudViewModel.presentation = .dictation(
+                                partialText: text,
+                                keyName: keyName,
+                                isTapMode: isTapMode
+                            )
                         }
                     },
                     onError: { [weak self] err in
@@ -270,7 +286,7 @@ public final class AppCoordinator: ObservableObject {
         audioCapture.stop(flushRemaining: true)
         menuBarState = .processing
         let asr = activeASR
-        let targetPID = activeTargetPID
+        let targetApp = activeTargetApp ?? focusBridge.currentForegroundApp()
         activeASR = nil
 
         activeSessionTask = Task { [weak self] in
@@ -283,19 +299,29 @@ public final class AppCoordinator: ObservableObject {
                     self.refreshIdleMenuBarState()
                     return
                 }
-                await self.deliverTextToFocus(finalText, targetPID: targetPID)
+
+                self.historyStore.append(
+                    HistoryRecord(
+                        kind: .dictation,
+                        appName: targetApp.name,
+                        resultText: finalText
+                    )
+                )
+
+                await self.deliverTextToFocus(finalText, targetPID: targetApp.processIdentifier)
             } catch {
                 self.abortWithError(error.localizedDescription)
             }
         }
     }
 
-    // MARK: - Mouthpiece Flow (Tap < 240ms + no ⌘A within 180ms)
+    // MARK: - Mouthpiece Flow
 
     private func startMouthpieceSession() {
         activeSessionTask?.cancel()
         menuBarState = .mouthpiece
         let keyName = KeyCodeNames.name(for: configStore.config.triggerKeyCode)
+        let isHoldMode = configStore.config.swapHoldAndTapActions
         let cfg = configStore.config
 
         activeSessionTask = Task { [weak self] in
@@ -307,22 +333,21 @@ public final class AppCoordinator: ObservableObject {
                 return
             }
 
-            // 1. Capture focused selection (or Antigravity auto-select-all draft).
             let captured = await self.focusBridge.captureContextForMouthpiece(
                 autoSelectAllEnabled: cfg.autoSelectAllEnabled,
                 autoSelectAllBundleIDs: cfg.autoSelectAllBundleIDs
             )
             self.activeCapturedContext = captured
-            self.activeTargetPID = captured.app.processIdentifier
+            self.activeTargetApp = captured.app
             let capturedCount = captured.sourceText?.count
 
             self.hudViewModel.presentation = .mouthpieceRecording(
                 capturedCharCount: capturedCount,
                 partialInstruction: "",
-                keyName: keyName
+                keyName: keyName,
+                isHoldMode: isHoldMode
             )
 
-            // 2. Start streaming ASR for voice instruction.
             let asr = self.makeASRProvider()
             self.activeASR = asr
 
@@ -334,7 +359,8 @@ public final class AppCoordinator: ObservableObject {
                             self.hudViewModel.presentation = .mouthpieceRecording(
                                 capturedCharCount: capturedCount,
                                 partialInstruction: text,
-                                keyName: keyName
+                                keyName: keyName,
+                                isHoldMode: isHoldMode
                             )
                         }
                     },
@@ -376,7 +402,7 @@ public final class AppCoordinator: ObservableObject {
             sourceText: nil,
             usedAutoSelectAll: false
         )
-        let targetPID = activeTargetPID
+        let targetPID = captured.app.processIdentifier
         let capturedCount = captured.sourceText?.count
 
         hudViewModel.presentation = .mouthpieceThinking(
@@ -422,6 +448,16 @@ public final class AppCoordinator: ObservableObject {
                         )
                     }
                 }
+
+                self.historyStore.append(
+                    HistoryRecord(
+                        kind: .mouthpiece,
+                        appName: captured.app.name,
+                        sourceText: captured.sourceText,
+                        voiceInstruction: instruction,
+                        resultText: rewritten
+                    )
+                )
 
                 await self.deliverTextToFocus(rewritten, targetPID: targetPID)
             } catch is CancellationError {

@@ -173,4 +173,54 @@ struct HotkeyStateMachineTests {
         #expect(idleEsc.consumeEvent == false)
         #expect(idleEsc.actions.isEmpty)
     }
+
+    @Test("Swapping hold and tap actions routes Hold to Mouthpiece and Tap to Dictation")
+    func swappedHoldAndTapActions() {
+        let scheduler = MockHotkeyScheduler()
+        let sm = HotkeyStateMachine(
+            triggerKeyCode: KeyCodeNames.f17,
+            holdThresholdMs: 240,
+            doubleTapAvoidanceEnabled: true,
+            doubleTapAvoidanceMs: 180,
+            swapHoldAndTapActions: true,
+            scheduler: scheduler
+        )
+        var asyncActions: [HotkeyAction] = []
+        sm.onAsyncAction = { asyncActions.append($0) }
+
+        // Hold >= 240ms enters Mouthpiece, release finishes Mouthpiece
+        _ = sm.handle(KeyEventInput(keyCode: KeyCodeNames.f17, isKeyDown: true))
+        scheduler.advance(byMs: 240)
+        #expect(asyncActions == [.enterMouthpiece])
+        let release = sm.handle(KeyEventInput(keyCode: KeyCodeNames.f17, isKeyDown: false))
+        #expect(release.actions == [.finishMouthpiece])
+
+        // Short tap -> waits 180ms -> enters Dictation, second tap finishes Dictation
+        asyncActions.removeAll()
+        _ = sm.handle(KeyEventInput(keyCode: KeyCodeNames.f17, isKeyDown: true))
+        scheduler.advance(byMs: 80)
+        _ = sm.handle(KeyEventInput(keyCode: KeyCodeNames.f17, isKeyDown: false))
+        scheduler.advance(byMs: 180)
+        #expect(asyncActions == [.enterDictation])
+        let secondTap = sm.handle(KeyEventInput(keyCode: KeyCodeNames.f17, isKeyDown: true))
+        #expect(secondTap.actions == [.finishDictation])
+    }
+
+    @Test("Disabling double-tap ⌘A avoidance enters tap mode immediately on keyUp")
+    func disablingAvoidanceEntersTapModeImmediately() {
+        let scheduler = MockHotkeyScheduler()
+        let sm = HotkeyStateMachine(
+            triggerKeyCode: KeyCodeNames.f17,
+            holdThresholdMs: 240,
+            doubleTapAvoidanceEnabled: false,
+            doubleTapAvoidanceMs: 180,
+            scheduler: scheduler
+        )
+
+        _ = sm.handle(KeyEventInput(keyCode: KeyCodeNames.f17, isKeyDown: true))
+        scheduler.advance(byMs: 70)
+        let up = sm.handle(KeyEventInput(keyCode: KeyCodeNames.f17, isKeyDown: false))
+        #expect(up.actions == [.enterMouthpiece])
+        #expect(sm.state == .mouthpieceRecording)
+    }
 }

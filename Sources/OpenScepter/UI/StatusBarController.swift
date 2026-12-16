@@ -70,7 +70,7 @@ public final class StatusBarController: NSObject {
             tintColor = .systemOrange
         case .dictation:
             symbolName = "waveform.circle.fill"
-            tintColor = .systemOrange
+            tintColor = NSColor(srgbRed: 1.0, green: 121/255.0, blue: 27/255.0, alpha: 1.0)
         case .mouthpiece:
             symbolName = "sparkles"
             tintColor = .systemIndigo
@@ -97,6 +97,9 @@ public final class StatusBarController: NSObject {
 
         // 1. Header status
         let keyName = KeyCodeNames.name(for: config.triggerKeyCode)
+        let holdDesc = config.swapHoldAndTapActions ? "嘴替" : "直输"
+        let tapDesc = config.swapHoldAndTapActions ? "直输" : "嘴替"
+
         let statusTitle: String
         switch coordinator.menuBarState {
         case .needsPermission:
@@ -110,7 +113,7 @@ public final class StatusBarController: NSObject {
         case .processing:
             statusTitle = "DeepSeek-Flash 正在改写…"
         case .idle:
-            statusTitle = "就绪 · 按住 \(keyName) 直输 / 单击嘴替"
+            statusTitle = "就绪 · 按住 \(keyName) \(holdDesc) / 单击 \(tapDesc)"
         }
 
         let statusLine = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
@@ -129,7 +132,26 @@ public final class StatusBarController: NSObject {
 
         menu.addItem(.separator())
 
-        // 2. Enable toggle
+        // 2. Open Main Console (980x660 WhisPrompt-parity UI)
+        let consoleItem = NSMenuItem(
+            title: "打开主控制台…",
+            action: #selector(openMainConsole),
+            keyEquivalent: ","
+        )
+        consoleItem.target = self
+        menu.addItem(consoleItem)
+
+        let historyItem = NSMenuItem(
+            title: "查看历史与词库…",
+            action: #selector(openHistoryTab),
+            keyEquivalent: ""
+        )
+        historyItem.target = self
+        menu.addItem(historyItem)
+
+        menu.addItem(.separator())
+
+        // 3. Enable toggle
         let toggleItem = NSMenuItem(
             title: config.isEnabled ? "暂停按键拦截" : "启用按键拦截",
             action: #selector(toggleEnabled),
@@ -138,7 +160,7 @@ public final class StatusBarController: NSObject {
         toggleItem.target = self
         menu.addItem(toggleItem)
 
-        // 3. Microphone submenu
+        // 4. Microphone submenu
         let activeMicName = coordinator.deviceManager.activeDevice?.name ?? "未检测到输入设备"
         let micMenuItem = NSMenuItem(title: "麦克风：\(activeMicName)", action: nil, keyEquivalent: "")
         let micSubmenu = NSMenu()
@@ -168,7 +190,7 @@ public final class StatusBarController: NSObject {
         micMenuItem.submenu = micSubmenu
         menu.addItem(micMenuItem)
 
-        // 4. ASR Engine submenu
+        // 5. ASR Engine submenu
         let asrMenuItem = NSMenuItem(
             title: "识别引擎：\(config.asrProvider == .volcengine ? "豆包流式 2.0" : "macOS 原生")",
             action: nil,
@@ -191,15 +213,7 @@ public final class StatusBarController: NSObject {
 
         menu.addItem(.separator())
 
-        // 5. Settings & Quit
-        let settingsItem = NSMenuItem(
-            title: "偏好设置…",
-            action: #selector(openSettings),
-            keyEquivalent: ","
-        )
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-
+        // 6. Quit
         let quitItem = NSMenuItem(
             title: "退出 OpenScepter",
             action: #selector(quitApp),
@@ -209,6 +223,14 @@ public final class StatusBarController: NSObject {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    @objc private func openMainConsole() {
+        coordinator?.showMainConsole(tab: .home)
+    }
+
+    @objc private func openHistoryTab() {
+        coordinator?.showMainConsole(tab: .history)
     }
 
     @objc private func toggleEnabled() {
@@ -232,10 +254,6 @@ public final class StatusBarController: NSObject {
 
     @objc private func openAccessibilitySettings() {
         coordinator?.requestAndOpenAccessibilitySettings()
-    }
-
-    @objc private func openSettings() {
-        coordinator?.showSettingsWindow()
     }
 
     @objc private func quitApp() {

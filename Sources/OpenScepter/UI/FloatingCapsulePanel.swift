@@ -4,8 +4,8 @@ import SwiftUI
 
 public enum HUDPresentation: Equatable {
     case hidden
-    case dictation(partialText: String, keyName: String)
-    case mouthpieceRecording(capturedCharCount: Int?, partialInstruction: String, keyName: String)
+    case dictation(partialText: String, keyName: String, isTapMode: Bool)
+    case mouthpieceRecording(capturedCharCount: Int?, partialInstruction: String, keyName: String, isHoldMode: Bool)
     case mouthpieceThinking(capturedCharCount: Int?, streamingOutput: String)
     case manualCopy(text: String, reason: String)
     case error(message: String)
@@ -15,48 +15,58 @@ public enum HUDPresentation: Equatable {
 @MainActor
 public final class HUDViewModel: ObservableObject {
     @Published public var presentation: HUDPresentation = .hidden
-    @Published public var waveformBars: [CGFloat] = Array(repeating: 0.12, count: 14)
+    /// 7 rounded dynamic waveform bars driven by real microphone RMS.
+    @Published public var waveformBars: [CGFloat] = [0.16, 0.22, 0.18, 0.26, 0.18, 0.22, 0.16]
     @Published public var copiedFeedback: Bool = false
 
     public var onCopyResult: ((String) -> Void)?
+    public var onCancelSession: (() -> Void)?
     public var onDismiss: (() -> Void)?
 
     public init() {}
 
     public func pushAudioLevel(_ level: Float) {
-        let clamped = CGFloat(min(1.0, max(0.08, level)))
-        var next = waveformBars
-        if !next.isEmpty {
-            next.removeFirst()
+        let base = CGFloat(min(1.0, max(0.10, level)))
+        // Sculpt a balanced 7-bar center-weighted dynamic envelope from real RMS
+        let weights: [CGFloat] = [0.55, 0.78, 0.96, 1.0, 0.94, 0.76, 0.52]
+        waveformBars = weights.enumerated().map { idx, w in
+            let jitter = CGFloat.random(in: -0.07...0.07)
+            let blended = (waveformBars[idx] * 0.35) + (base * w * 0.65) + jitter
+            return min(1.0, max(0.12, blended))
         }
-        // Add subtle organic variance across bars while preserving RMS responsiveness.
-        next.append(clamped)
-        waveformBars = next
     }
 
     public func resetWaveform() {
-        waveformBars = Array(repeating: 0.12, count: 14)
+        waveformBars = [0.16, 0.22, 0.18, 0.26, 0.18, 0.22, 0.16]
     }
 }
 
-/// Borderless, non-activating floating top capsule HUD that NEVER steals keyboard focus
-/// from the user's active text field.
+/// Borderless, non-activating white-porcelain frosted-glass top capsule HUD.
+/// Never steals keyboard focus from the user's active input field.
 public final class FloatingCapsulePanel: NSPanel {
     public override var canBecomeKey: Bool { false }
     public override var canBecomeMain: Bool { false }
 
     private let viewModel: HUDViewModel
-    private let hostingView: NSHostingView<CapsuleHUDView>
+    private let hostingView: NSHostingView<AnyView>
     private var cancellables = Set<AnyCancellable>()
     private var autoHideWorkItem: DispatchWorkItem?
+
+    /// Extra transparent bleed around the SwiftUI card so soft 22pt shadow never clips.
+    private let shadowBleed: CGFloat = 28
 
     @MainActor
     public init(viewModel: HUDViewModel) {
         self.viewModel = viewModel
-        self.hostingView = NSHostingView(rootView: CapsuleHUDView(viewModel: viewModel))
+        self.hostingView = NSHostingView(
+            rootView: AnyView(
+                CapsuleHUDView(viewModel: viewModel)
+                    .preferredColorScheme(.light)
+            )
+        )
 
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 68),
+            contentRect: NSRect(x: 0, y: 0, width: 510, height: 120),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -66,11 +76,13 @@ public final class FloatingCapsulePanel: NSPanel {
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         self.isOpaque = false
         self.backgroundColor = .clear
-        self.hasShadow = true
+        // SwiftUI renders the exact soft porcelain drop shadow inside the transparent bleed area.
+        self.hasShadow = false
         self.isMovable = false
         self.hidesOnDeactivate = false
         self.ignoresMouseEvents = false
         self.animationBehavior = .none
+        self.appearance = NSAppearance(named: .aqua)
 
         hostingView.translatesAutoresizingMaskIntoConstraints = true
         self.contentView = hostingView
@@ -94,7 +106,7 @@ public final class FloatingCapsulePanel: NSPanel {
             return
         case .toast:
             showAndResize()
-            scheduleAutoHide(after: 1.2)
+            scheduleAutoHide(after: 1.3)
         case .error:
             showAndResize()
             scheduleAutoHide(after: 5.5)
@@ -107,13 +119,15 @@ public final class FloatingCapsulePanel: NSPanel {
     private func showAndResize() {
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
-        let width = min(max(fitting.width, 280), 620)
-        let height = min(max(fitting.height, 52), 260)
+        let width = min(max(fitting.width, 320), 540)
+        let height = min(max(fitting.height, 96), 420)
 
         let screen = targetScreen()
-        let visibleFrame = screen.visibleFrame
-        let x = visibleFrame.midX - (width / 2.0)
-        let y = visibleFrame.maxY - height - 14.0
+        let fullFrame = screen.frame
+        let x = fullFrame.midX - (width / 2.0)
+        // Top of visible card sits ~44pt below top of screen (accounting for top shadow bleed).
+        let topMargin: CGFloat = 44
+        let y = fullFrame.maxY - topMargin - (height - shadowBleed)
 
         setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
         if !isVisible {
@@ -154,292 +168,388 @@ public final class FloatingCapsulePanel: NSPanel {
     }
 }
 
-private struct VisualEffectBlur: NSViewRepresentable {
-    let material: NSVisualEffectView.Material
-    let blendingMode: NSVisualEffectView.BlendingMode
+// MARK: - SwiftUI Porcelain Glass HUD Content
 
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
-        view.blendingMode = blendingMode
-        view.state = .active
-        view.wantsLayer = true
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-    }
-}
-
-public struct CapsuleHUDView: View {
+struct CapsuleHUDView: View {
     @ObservedObject var viewModel: HUDViewModel
+    @State private var micPulse = false
 
-    public var body: some View {
+    var body: some View {
         Group {
             switch viewModel.presentation {
             case .hidden:
                 EmptyView()
-            case .dictation(let partialText, let keyName):
-                dictationBody(partialText: partialText, keyName: keyName)
-            case .mouthpieceRecording(let capturedCharCount, let partialInstruction, let keyName):
-                mouthpieceRecordingBody(
-                    capturedCharCount: capturedCharCount,
-                    partialInstruction: partialInstruction,
-                    keyName: keyName
-                )
+
+            case .dictation(let partialText, let keyName, let isTapMode):
+                compactCapsuleShell {
+                    dictationCompactContent(partialText: partialText, keyName: keyName, isTapMode: isTapMode)
+                }
+
+            case .mouthpieceRecording(let capturedCharCount, let partialInstruction, let keyName, let isHoldMode):
+                compactCapsuleShell {
+                    mouthpieceCompactContent(
+                        capturedCharCount: capturedCharCount,
+                        partialInstruction: partialInstruction,
+                        keyName: keyName,
+                        isHoldMode: isHoldMode
+                    )
+                }
+
             case .mouthpieceThinking(let capturedCharCount, let streamingOutput):
-                mouthpieceThinkingBody(
-                    capturedCharCount: capturedCharCount,
-                    streamingOutput: streamingOutput
-                )
+                if streamingOutput.isEmpty {
+                    compactCapsuleShell {
+                        mouthpieceThinkingCompactContent(capturedCharCount: capturedCharCount)
+                    }
+                } else {
+                    expandedPorcelainCard(
+                        statusPill: capturedCharCount != nil
+                            ? "智能嘴替正在改写（原文 \(capturedCharCount!) 字）"
+                            : "智能嘴替正在生成内容…",
+                        bodyText: streamingOutput,
+                        footerHint: "DeepSeek-Flash 非思考流式直出中…",
+                        isStreaming: true,
+                        showCopyButton: false
+                    )
+                }
+
             case .manualCopy(let text, let reason):
-                manualCopyBody(text: text, reason: reason)
+                expandedPorcelainCard(
+                    statusPill: reason,
+                    bodyText: text,
+                    footerHint: "切回目标输入框按 ⌘V，或点击右侧再次复制",
+                    isStreaming: false,
+                    showCopyButton: true
+                )
+
             case .error(let message):
-                errorBody(message: message)
+                compactCapsuleShell {
+                    errorCompactContent(message: message)
+                }
+
             case .toast(let message):
-                toastBody(message: message)
+                toastPill(message: message)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(minWidth: 300, maxWidth: 600, alignment: .leading)
-        .background(
+        .padding(.horizontal, 24)
+        .padding(.top, 16)
+        .padding(.bottom, 30)
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: viewModel.presentation)
+        .preferredColorScheme(.light)
+    }
+
+    // MARK: - State 1 & 2: Compact Porcelain Frosted Capsule (450pt × min 56pt, radius 28pt)
+
+    private func compactCapsuleShell<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(width: 450, alignment: .leading)
+            .frame(minHeight: 56)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .fill(Color.white.opacity(0.94))
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .strokeBorder(Color.white, lineWidth: 1.5)
+            )
+            .shadow(color: Color.black.opacity(0.13), radius: 22, y: 8)
+    }
+
+    private func dictationCompactContent(partialText: String, keyName: String, isTapMode: Bool) -> some View {
+        HStack(spacing: 12) {
+            // Left 32x32 #1A1A1A circular mic indicator + gentle outer pulse
             ZStack {
-                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(accentTint.opacity(0.08))
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(accentTint.opacity(0.38), lineWidth: 1)
-        )
-        .padding(4)
-    }
-
-    private var accentTint: Color {
-        switch viewModel.presentation {
-        case .dictation:
-            return .orange
-        case .mouthpieceRecording, .mouthpieceThinking:
-            return Color(red: 0.48, green: 0.42, blue: 0.98)
-        case .manualCopy:
-            return .blue
-        case .error:
-            return .red
-        case .toast:
-            return .green
-        case .hidden:
-            return .clear
-        }
-    }
-
-    @ViewBuilder
-    private func dictationBody(partialText: String, keyName: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
                 Circle()
-                    .fill(Color.orange)
-                    .frame(width: 9, height: 9)
-                Text("语音直输")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.orange)
-                WaveformStrip(bars: viewModel.waveformBars, color: .orange)
-                Spacer(minLength: 8)
-                Text("松开 \(keyName) 上屏 · Esc 取消")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .fill(OSTheme.brandOrange.opacity(micPulse ? 0.22 : 0.08))
+                    .frame(width: micPulse ? 40 : 34, height: micPulse ? 40 : 34)
+                Circle()
+                    .fill(OSTheme.inkPrimary)
+                    .frame(width: 32, height: 32)
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 36, height: 36)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+                    micPulse = true
+                }
             }
 
-            if !partialText.isEmpty {
-                Text(partialText)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("正在聆听…")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
+            // Center streaming transcript
+            Text(
+                partialText.isEmpty
+                    ? (isTapMode ? "正在聆听，再按 \(keyName) 上屏…" : "正在聆听，松开 \(keyName) 上屏…")
+                    : partialText
+            )
+            .font(.system(size: 13.5, weight: partialText.isEmpty ? .regular : .medium))
+            .foregroundStyle(partialText.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
+            .lineLimit(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            // Right: 7 rounded #FF791B RMS waveform bars + light-gray circular × cancel
+            OrangeSevenBarWaveform(bars: viewModel.waveformBars)
+
+            closeCircleButton {
+                viewModel.onCancelSession?()
             }
         }
     }
 
-    @ViewBuilder
-    private func mouthpieceRecordingBody(
+    private func mouthpieceCompactContent(
         capturedCharCount: Int?,
         partialInstruction: String,
-        keyName: String
+        keyName: String,
+        isHoldMode: Bool
     ) -> some View {
-        let indigo = Color(red: 0.48, green: 0.42, blue: 0.98)
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(indigo)
-                Text("智能嘴替")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(indigo)
+        let placeholder: String
+        if let count = capturedCharCount {
+            placeholder = isHoldMode
+                ? "智能嘴替（已读原文 \(count) 字）· 说出修改要求，松开完成"
+                : "智能嘴替（已读原文 \(count) 字）· 请说出修改要求，再按一次完成"
+        } else {
+            placeholder = isHoldMode
+                ? "智能嘴替（空框生成）· 说出想法，松开立即撰写"
+                : "智能嘴替（空框生成）· 请说出想生成的内容，再按一次完成"
+        }
 
-                Text(capturedCharCount.map { "已捕获原文 \($0) 字" } ?? "空框生成")
-                    .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(indigo.opacity(0.18), in: Capsule())
-                    .foregroundStyle(indigo)
-
-                WaveformStrip(bars: viewModel.waveformBars, color: indigo)
-                Spacer(minLength: 6)
-                Text("再按 \(keyName) 改写 · Esc 取消")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+        return HStack(spacing: 12) {
+            // Left: mini orange-black pixel robot surrounded by tri-color animated aura ring
+            ZStack {
+                TriColorAuraRing(size: 35, lineWidth: 2.3)
+                PixelRobotMascotView(style: .hud, animated: true)
             }
+            .frame(width: 36, height: 36)
 
-            if !partialInstruction.isEmpty {
-                Text(partialInstruction)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("请口述修改或生成指令…")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
+            Text(partialInstruction.isEmpty ? placeholder : partialInstruction)
+                .font(.system(size: 13.5, weight: partialInstruction.isEmpty ? .regular : .medium))
+                .foregroundStyle(partialInstruction.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            OrangeSevenBarWaveform(bars: viewModel.waveformBars)
+
+            closeCircleButton {
+                viewModel.onCancelSession?()
             }
         }
     }
 
-    @ViewBuilder
-    private func mouthpieceThinkingBody(
-        capturedCharCount: Int?,
-        streamingOutput: String
-    ) -> some View {
-        let indigo = Color(red: 0.48, green: 0.42, blue: 0.98)
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(capturedCharCount != nil ? "智能嘴替改写中…" : "智能嘴替生成中…")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(indigo)
-                Spacer()
-                Text("DeepSeek-Flash")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+    private func mouthpieceThinkingCompactContent(capturedCharCount: Int?) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                TriColorAuraRing(size: 35, lineWidth: 2.5)
+                PixelRobotMascotView(style: .hud, animated: true)
             }
+            .frame(width: 36, height: 36)
 
-            if !streamingOutput.isEmpty {
-                Text(streamingOutput)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.primary)
-                    .lineLimit(5)
-                    .fixedSize(horizontal: false, vertical: true)
+            Text(
+                capturedCharCount != nil
+                    ? "智能嘴替正在精准改写原文（\(capturedCharCount!) 字）…"
+                    : "智能嘴替正在整理生成内容…"
+            )
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(OSTheme.inkPrimary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ProgressView()
+                .controlSize(.small)
+                .tint(OSTheme.brandOrange)
+
+            closeCircleButton {
+                viewModel.onCancelSession?()
             }
         }
     }
 
-    @ViewBuilder
-    private func manualCopyBody(text: String, reason: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "doc.on.clipboard")
-                    .foregroundStyle(.blue)
-                Text(reason)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Spacer()
-                Button {
-                    viewModel.onDismiss?()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.secondary)
+    private func errorCompactContent(message: String) -> some View {
+        HStack(spacing: 12) {
+            Circle()
+                .fill(Color.red.opacity(0.12))
+                .frame(width: 32, height: 32)
+                .overlay(
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Color.red)
+                )
+
+            Text(message)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(OSTheme.inkPrimary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            closeCircleButton {
+                viewModel.onDismiss?()
+            }
+        }
+    }
+
+    // MARK: - State 3: Expanded White-Porcelain Result Card (460pt, cornerRadius 26pt)
+
+    private func expandedPorcelainCard(
+        statusPill: String,
+        bodyText: String,
+        footerHint: String,
+        isStreaming: Bool,
+        showCopyButton: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Top Header: Robot Left | Floating Status Pill Center | Close × Right
+            HStack(spacing: 10) {
+                ZStack {
+                    if isStreaming {
+                        TriColorAuraRing(size: 34, lineWidth: 2.2)
+                    }
+                    PixelRobotMascotView(style: .hud, animated: true)
                 }
-                .buttonStyle(.plain)
+                .frame(width: 34, height: 34)
+
+                Spacer(minLength: 4)
+
+                Text(statusPill)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(isStreaming ? OSTheme.inkPrimary : OSTheme.brandOrangeDeep)
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(isStreaming ? OSTheme.cardSubtleBg : OSTheme.brandOrangeSoftBg)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(isStreaming ? OSTheme.cardBorder : OSTheme.coralButtonBorder, lineWidth: 1)
+                    )
+
+                Spacer(minLength: 4)
+
+                closeCircleButton {
+                    if isStreaming {
+                        viewModel.onCancelSession?()
+                    } else {
+                        viewModel.onDismiss?()
+                    }
+                }
             }
 
+            // Middle Readable Output Text Area
             ScrollView {
-                Text(text)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.primary)
+                Text(bodyText)
+                    .font(.system(size: 14.5, weight: .regular))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                    .lineSpacing(4.5)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
-            .frame(maxHeight: 120)
-            .padding(8)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .frame(minHeight: 42, maxHeight: 190)
+            .padding(.horizontal, 4)
 
-            HStack {
-                Spacer()
-                Button {
-                    viewModel.onCopyResult?(text)
-                } label: {
-                    Label(
-                        viewModel.copiedFeedback ? "已复制到剪贴板" : "复制结果",
-                        systemImage: viewModel.copiedFeedback ? "checkmark" : "doc.on.doc"
-                    )
-                    .font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+            Divider().overlay(OSTheme.cardBorder)
+
+            // Bottom Action Bar
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    if isStreaming {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(OSTheme.brandOrange)
+                    }
+                    Text(footerHint)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(OSTheme.brandOrangeDeep)
+                        .lineLimit(1)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(viewModel.copiedFeedback ? .green : .blue)
+
+                Spacer()
+
+                if showCopyButton {
+                    Button {
+                        viewModel.onCopyResult?(bodyText)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: viewModel.copiedFeedback ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11.5, weight: .bold))
+                            Text(viewModel.copiedFeedback ? "✓ 已复制" : "复制结果")
+                        }
+                    }
+                    .buttonStyle(CoralPillButtonStyle(isSuccess: viewModel.copiedFeedback))
+                }
             }
         }
-    }
-
-    @ViewBuilder
-    private func errorBody(message: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
-                .font(.system(size: 15))
-            Text(message)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            Button {
-                viewModel.onDismiss?()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.secondary)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(width: 460, alignment: .leading)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .fill(Color.white.opacity(0.96))
             }
-            .buttonStyle(.plain)
-        }
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(Color.white, lineWidth: 1.5)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 24, y: 10)
     }
 
-    @ViewBuilder
-    private func toastBody(message: String) -> some View {
+    // MARK: - Brief Success Toast Pill
+
+    private func toastPill(message: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+                .font(.system(size: 14))
+                .foregroundStyle(OSTheme.statusGreenText)
             Text(message)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary)
-            Spacer()
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(OSTheme.inkPrimary)
         }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 11)
+        .background(
+            ZStack {
+                Capsule().fill(.ultraThinMaterial)
+                Capsule().fill(Color.white.opacity(0.95))
+            }
+        )
+        .overlay(Capsule().strokeBorder(Color.white, lineWidth: 1.5))
+        .shadow(color: Color.black.opacity(0.12), radius: 18, y: 6)
+    }
+
+    // MARK: - Minimalist Light-Gray Circular Close Button
+
+    private func closeCircleButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(OSTheme.inkSecondary)
+                .frame(width: 24, height: 24)
+                .background(Color(hex: 0xF3F4F6), in: Circle())
+                .overlay(Circle().strokeBorder(Color(hex: 0xE5E7EB), lineWidth: 0.8))
+        }
+        .buttonStyle(.plain)
     }
 }
 
-private struct WaveformStrip: View {
+private struct OrangeSevenBarWaveform: View {
     let bars: [CGFloat]
-    let color: Color
 
     var body: some View {
-        HStack(alignment: .center, spacing: 2.5) {
-            ForEach(Array(bars.enumerated()), id: \.offset) { _, value in
-                Capsule()
-                    .fill(color.opacity(0.9))
-                    .frame(width: 2.5, height: max(4, value * 18))
+        HStack(alignment: .center, spacing: 3) {
+            ForEach(Array(bars.prefix(7).enumerated()), id: \.offset) { _, value in
+                Capsule(style: .continuous)
+                    .fill(OSTheme.brandOrange)
+                    .frame(width: 3, height: max(5, value * 22))
             }
         }
-        .frame(height: 20)
+        .frame(width: 42, height: 24)
         .animation(.linear(duration: 0.06), value: bars)
     }
 }
