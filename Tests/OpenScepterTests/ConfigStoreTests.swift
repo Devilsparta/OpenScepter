@@ -13,6 +13,7 @@ struct ConfigStoreTests {
         let store = ConfigStore(baseDirectory: tempDir)
         store.config.triggerKeyCode = 79 // F18
         store.config.holdThresholdMs = 300
+        store.config.touchpadEnabled = false
         store.credentials.volcengineAppKey = "mock-app-key"
         store.credentials.volcengineAccessKey = "mock-access-token"
         store.credentials.llmAPIKey = "sk-mock-key"
@@ -26,6 +27,7 @@ struct ConfigStoreTests {
         let reloaded = ConfigStore(baseDirectory: tempDir)
         #expect(reloaded.config.triggerKeyCode == 79)
         #expect(reloaded.config.holdThresholdMs == 300)
+        #expect(reloaded.config.touchpadEnabled == false)
         #expect(reloaded.credentials.volcengineAppKey == "mock-app-key")
         #expect(reloaded.credentials.volcengineAccessKey == "mock-access-token")
         #expect(reloaded.credentials.llmAPIKey == "sk-mock-key")

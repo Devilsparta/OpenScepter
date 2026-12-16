@@ -4,22 +4,27 @@ import SwiftUI
 // MARK: - WhisPrompt Official Light Design Tokens
 
 public enum OSTheme {
-    // Window & Surfaces
-    public static let windowBg = Color(hex: 0xF3F4F6)
-    public static let windowNSColor = NSColor(srgbRed: 243/255.0, green: 244/255.0, blue: 246/255.0, alpha: 1.0)
+    // Window & Surfaces (v0.5 Industrial Open Canvas)
+    public static let windowBg = Color(hex: 0xF4F5F7)
+    public static let windowNSColor = NSColor(srgbRed: 244/255.0, green: 245/255.0, blue: 247/255.0, alpha: 1.0)
     public static let canvasBg = Color.white
     public static let cardSubtleBg = Color(hex: 0xFAFAFA)
     public static let cardBorder = Color(hex: 0xEFEFEF)
     public static let warmHintBg = Color(hex: 0xFFFBF8)
+    public static let sidebarActivePill = Color(hex: 0x1A1A1D)
+    public static let swatchDockBg = Color(hex: 0xE6E8EC)
+    public static let leaderLineGray = Color(hex: 0xB8BEC7)
+    public static let keycapBorder = Color(hex: 0xDFE2E7)
 
     // Ink / Typography
-    public static let inkPrimary = Color(hex: 0x1A1A1A)
+    public static let inkPrimary = Color(hex: 0x18181B)
+    public static let inkNavInactive = Color(hex: 0x27272A)
     public static let inkSecondary = Color(hex: 0x6B6B6B)
     public static let inkMuted = Color(hex: 0xA0A0A0)
     public static let hudPlaceholder = Color(hex: 0x8A8A8A)
 
-    // Brand Warm Orange
-    public static let brandOrange = Color(hex: 0xFF791B)
+    // Brand Warm Cyber Orange
+    public static let brandOrange = Color(hex: 0xF36D1C)
     public static let brandOrangeDeep = Color(hex: 0xD94F04)
     public static let brandOrangeSoftBg = Color(hex: 0xFFF7F0)
     public static let coralButtonBg = Color(hex: 0xFFF5F3)
@@ -393,6 +398,117 @@ public struct BrandOrangePillButtonStyle: ButtonStyle {
             .shadow(color: OSTheme.brandOrange.opacity(0.22), radius: 8, y: 3)
             .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+// MARK: - 3D Tactile White Keycap Badge & Industrial Micro-Controls
+
+public struct KeycapBadge: View {
+    public let text: String
+    public var dimmed: Bool
+
+    public init(_ text: String, dimmed: Bool = false) {
+        self.text = text
+        self.dimmed = dimmed
+    }
+
+    public var body: some View {
+        Text(text)
+            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+            .foregroundStyle(dimmed ? OSTheme.inkMuted : OSTheme.inkPrimary)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(dimmed ? Color(hex: 0xF7F8FA) : Color.white)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(OSTheme.keycapBorder, lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(dimmed ? 0.02 : 0.08), radius: 0.6, x: 0, y: 1.2)
+    }
+}
+
+public struct GestureDotPrefix: View {
+    public enum Kind {
+        case single
+        case double
+        case long
+    }
+
+    public let kind: Kind
+
+    public init(_ kind: Kind) {
+        self.kind = kind
+    }
+
+    public var body: some View {
+        HStack(spacing: 2.5) {
+            switch kind {
+            case .single:
+                Circle().fill(OSTheme.inkSecondary.opacity(0.65)).frame(width: 4, height: 4)
+            case .double:
+                Circle().fill(OSTheme.inkSecondary.opacity(0.65)).frame(width: 4, height: 4)
+                Circle().fill(OSTheme.inkSecondary.opacity(0.65)).frame(width: 4, height: 4)
+            case .long:
+                Circle().fill(OSTheme.inkSecondary.opacity(0.65)).frame(width: 4, height: 4)
+                Capsule().fill(OSTheme.inkSecondary.opacity(0.65)).frame(width: 10, height: 3.5)
+            }
+        }
+        .frame(minWidth: 14, alignment: .leading)
+    }
+}
+
+/// Official-style pure black capsule switch (`开 ●` / `● 关`) used on the Touchpad annotation.
+public struct BlackCapsuleSwitch: View {
+    @Binding public var isOn: Bool
+    public var onChanged: ((Bool) -> Void)?
+
+    public init(isOn: Binding<Bool>, onChanged: ((Bool) -> Void)? = nil) {
+        self._isOn = isOn
+        self.onChanged = onChanged
+    }
+
+    public var body: some View {
+        Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                isOn.toggle()
+            }
+            onChanged?(isOn)
+        } label: {
+            ZStack {
+                Capsule(style: .continuous)
+                    .fill(isOn ? OSTheme.sidebarActivePill : Color(hex: 0xD4D7DD))
+                    .frame(width: 46, height: 22)
+
+                HStack(spacing: 0) {
+                    if isOn {
+                        Text("开")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.leading, 8)
+                        Spacer(minLength: 2)
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 16, height: 16)
+                            .padding(.trailing, 3)
+                    } else {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 16, height: 16)
+                            .padding(.leading, 3)
+                        Spacer(minLength: 2)
+                        Text("关")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                            .padding(.trailing, 8)
+                    }
+                }
+                .frame(width: 46, height: 22)
+            }
+        }
+        .buttonStyle(.plain)
     }
 }
 

@@ -83,6 +83,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     /// Enables companion shortcut gestures on non-primary hardware buttons
     /// (Button B: Return / Option+Return; Button C: Backspace / ⌘Z).
     public var enableCompanionButtons: Bool
+    /// Controls the front touchpad visual/active toggle shown on the 3D binding stage.
+    public var touchpadEnabled: Bool
 
     /// Empty string or nil means auto-select ("WhisPrompt Microphone" priority -> system default).
     public var selectedMicrophoneUID: String?
@@ -114,6 +116,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         doubleTapAvoidanceMs: Int = 180,
         swapHoldAndTapActions: Bool = false,
         enableCompanionButtons: Bool = true,
+        touchpadEnabled: Bool = true,
         selectedMicrophoneUID: String? = nil,
         preferredMicrophoneKeyword: String = "WhisPrompt",
         asrProvider: ASRProviderType = .volcengine,
@@ -136,6 +139,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.doubleTapAvoidanceMs = doubleTapAvoidanceMs
         self.swapHoldAndTapActions = swapHoldAndTapActions
         self.enableCompanionButtons = enableCompanionButtons
+        self.touchpadEnabled = touchpadEnabled
         self.selectedMicrophoneUID = selectedMicrophoneUID
         self.preferredMicrophoneKeyword = preferredMicrophoneKeyword
         self.asrProvider = asrProvider
@@ -162,6 +166,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.doubleTapAvoidanceMs = try c.decodeIfPresent(Int.self, forKey: .doubleTapAvoidanceMs) ?? d.doubleTapAvoidanceMs
         self.swapHoldAndTapActions = try c.decodeIfPresent(Bool.self, forKey: .swapHoldAndTapActions) ?? d.swapHoldAndTapActions
         self.enableCompanionButtons = try c.decodeIfPresent(Bool.self, forKey: .enableCompanionButtons) ?? d.enableCompanionButtons
+        self.touchpadEnabled = try c.decodeIfPresent(Bool.self, forKey: .touchpadEnabled) ?? d.touchpadEnabled
         self.selectedMicrophoneUID = try c.decodeIfPresent(String.self, forKey: .selectedMicrophoneUID)
         self.preferredMicrophoneKeyword = try c.decodeIfPresent(String.self, forKey: .preferredMicrophoneKeyword) ?? d.preferredMicrophoneKeyword
         self.asrProvider = try c.decodeIfPresent(ASRProviderType.self, forKey: .asrProvider) ?? d.asrProvider

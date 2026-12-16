@@ -53,7 +53,7 @@ struct HomePageView: View {
 
     private var heroStageCard: some View {
         PorcelainCard(
-            background: OSTheme.cardSubtleBg,
+            background: .white,
             borderColor: OSTheme.cardBorder,
             padding: 22
         ) {
@@ -67,7 +67,7 @@ struct HomePageView: View {
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(OSTheme.inkPrimary)
 
-                        Text("v0.4.1")
+                        Text("v0.5")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(OSTheme.brandOrangeDeep)
                             .padding(.horizontal, 8)

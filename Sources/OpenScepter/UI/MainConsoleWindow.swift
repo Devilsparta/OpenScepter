@@ -11,10 +11,11 @@ public enum ConsoleNavItem: String, CaseIterable, Identifiable {
 
     public var id: String { rawValue }
 
+    /// Crisp linear SF Symbols matching the industrial monochrome / black-capsule nav aesthetic.
     public var iconName: String {
         switch self {
-        case .home: return "house.fill"
-        case .keyBinding: return "command.circle.fill"
+        case .home: return "house"
+        case .keyBinding: return "command"
         case .voiceEngine: return "waveform"
         case .mouthpiece: return "sparkles"
         case .history: return "clock.arrow.circlepath"
@@ -39,8 +40,6 @@ public final class MainConsoleWindowController: NSObject, NSWindowDelegate {
             navState.selectedItem = tab
         }
 
-        // Switch to .regular while console window is visible so macOS Dock & app switcher find it easily
-        // (even on MacBook notch screens where menu bar icons may hide behind the notch).
         NSApp.setActivationPolicy(.regular)
         coordinator.setMainConsoleVisible(true)
 
@@ -62,8 +61,8 @@ public final class MainConsoleWindowController: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.backgroundColor = OSTheme.windowNSColor
         win.appearance = NSAppearance(named: .aqua)
-        win.setContentSize(NSSize(width: 980, height: 660))
-        win.minSize = NSSize(width: 880, height: 580)
+        win.setContentSize(NSSize(width: 1020, height: 676))
+        win.minSize = NSSize(width: 900, height: 590)
         win.center()
         win.isReleasedWhenClosed = false
         win.delegate = self
@@ -93,6 +92,10 @@ struct MainConsoleRootView: View {
     @ObservedObject var hotkeyInterceptor: HotkeyInterceptor
     @ObservedObject var telemetryMonitor: DeviceTelemetryMonitor
 
+    @State private var hoveredNav: ConsoleNavItem?
+    @State private var showRobotStatusPopover = false
+    @State private var dotBreathing = false
+
     init(coordinator: AppCoordinator, navState: ConsoleNavigationState) {
         self.coordinator = coordinator
         self.navState = navState
@@ -103,14 +106,16 @@ struct MainConsoleRootView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar
-                .frame(width: 210)
+            // Left Independent Floating Pure-White Rounded-Capsule Sidebar (184pt wide, 12pt margins)
+            floatingWhiteSidebar
+                .frame(width: 184)
+                .padding(.leading, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 12)
 
-            // Right White Porcelain Canvas
+            // Right Borderless Open #F4F5F7 Canvas
             ZStack {
-                RoundedRectangle(cornerRadius: OSTheme.canvasCornerRadius, style: .continuous)
-                    .fill(OSTheme.canvasBg)
-                    .shadow(color: Color.black.opacity(0.045), radius: 20, y: 4)
+                OSTheme.windowBg
 
                 Group {
                     switch navState.selectedItem {
@@ -127,55 +132,107 @@ struct MainConsoleRootView: View {
                     }
                 }
                 .id(navState.selectedItem)
-                .transition(.opacity.combined(with: .offset(y: 4)))
-                .clipShape(RoundedRectangle(cornerRadius: OSTheme.canvasCornerRadius, style: .continuous))
+                .transition(.opacity)
             }
-            .padding(.top, 14)
-            .padding(.trailing, 14)
-            .padding(.bottom, 14)
-            .animation(.easeOut(duration: 0.18), value: navState.selectedItem)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.easeOut(duration: 0.16), value: navState.selectedItem)
         }
         .background(OSTheme.windowBg)
         .ignoresSafeArea(.all, edges: .top)
         .preferredColorScheme(.light)
-    }
-
-    // MARK: - Left Sidebar (210pt)
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Safe clearance for macOS traffic lights
-            Spacer().frame(height: 44)
-
-            // Brand Header
-            HStack(spacing: 10) {
-                PixelRobotMascotView(style: .sidebar, animated: true)
-                Text("OpenScepter")
-                    .font(.system(size: 16.5, weight: .bold))
-                    .foregroundStyle(OSTheme.inkPrimary)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
+                dotBreathing = true
             }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 22)
-
-            // 5 Navigation Items
-            VStack(spacing: 6) {
-                ForEach(ConsoleNavItem.allCases) { item in
-                    sidebarButton(item)
-                }
-            }
-            .padding(.horizontal, 14)
-
-            Spacer()
-
-            // Bottom Pinned Compact Hardware & Permission Status Card
-            sidebarStatusCard
-                .padding(.horizontal, 14)
-                .padding(.bottom, 14)
         }
     }
 
-    private func sidebarButton(_ item: ConsoleNavItem) -> some View {
+    // MARK: - Floating White Capsule Sidebar (184pt, cornerRadius 26pt)
+
+    private var floatingWhiteSidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Safe top clearance for macOS traffic lights inside the floating card
+            Spacer().frame(height: 36)
+
+            // Geek Industrial Wordmark Logo: /OpenScepter_
+            HStack(spacing: 0) {
+                Text("/")
+                    .foregroundStyle(OSTheme.brandOrange)
+                Text("OpenScepter")
+                    .foregroundStyle(OSTheme.inkPrimary)
+                Text("_")
+                    .foregroundStyle(OSTheme.brandOrange)
+            }
+            .font(.system(size: 16, weight: .bold, design: .monospaced))
+            .tracking(-0.4)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 22)
+
+            // 5 Navigation Pills (Active: pure charcoal #1A1A1D capsule, height 40pt, radius 20pt)
+            VStack(spacing: 5) {
+                ForEach(ConsoleNavItem.allCases) { item in
+                    sidebarPillButton(item)
+                }
+            }
+            .padding(.horizontal, 12)
+
+            Spacer()
+
+            // Minimalist Bottom Status Bar
+            HStack(spacing: 8) {
+                // Bottom-left: 28x28 orange pixel robot + 7pt live status dot -> Popover
+                Button {
+                    showRobotStatusPopover.toggle()
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        PixelRobotMascotView(style: .sidebar, animated: true)
+                            .scaleEffect(0.92)
+                            .frame(width: 28, height: 28)
+
+                        let allGreen = isHardwareAndPermissionsHealthy
+                        Circle()
+                            .fill(allGreen ? OSTheme.statusGreenText : OSTheme.brandOrange)
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().strokeBorder(Color.white, lineWidth: 1.2))
+                            .scaleEffect(!allGreen && dotBreathing ? 1.2 : 1.0)
+                            .offset(x: 2, y: -2)
+                    }
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("查看实时电量、固件版本与权限状态")
+                .popover(isPresented: $showRobotStatusPopover, arrowEdge: .trailing) {
+                    sidebarRobotPopover
+                }
+
+                Spacer()
+
+                // Bottom-right: two 28x28 circular fine-line utility buttons (? and gearshape)
+                sidebarCircleIconButton(systemName: "questionmark", help: "首页演练沙盒与指南") {
+                    navState.selectedItem = .home
+                }
+
+                sidebarCircleIconButton(systemName: "gearshape", help: "语音引擎与服务设置") {
+                    navState.selectedItem = .voiceEngine
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(Color.white)
+        )
+        .shadow(color: Color.black.opacity(0.045), radius: 14, y: 3)
+    }
+
+    private func sidebarPillButton(_ item: ConsoleNavItem) -> some View {
         let isSelected = navState.selectedItem == item
+        let isHovered = hoveredNav == item
+
         return Button {
             withAnimation(.easeOut(duration: 0.16)) {
                 navState.selectedItem = item
@@ -183,116 +240,150 @@ struct MainConsoleRootView: View {
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: item.iconName)
-                    .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? OSTheme.brandOrange : OSTheme.inkSecondary)
-                    .frame(width: 20)
+                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.white : OSTheme.inkNavInactive)
+                    .frame(width: 18)
+
                 Text(item.rawValue)
                     .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? OSTheme.inkPrimary : OSTheme.inkSecondary)
+                    .foregroundStyle(isSelected ? Color.white : OSTheme.inkNavInactive)
+
                 Spacer()
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .frame(height: 40)
             .background(
-                Capsule(style: .continuous)
-                    .fill(isSelected ? Color.white : Color.clear)
-                    .shadow(
-                        color: isSelected ? Color.black.opacity(0.055) : Color.clear,
-                        radius: 8,
-                        y: 2
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? OSTheme.sidebarActivePill
+                            : (isHovered ? OSTheme.windowBg : Color.clear)
                     )
             )
-            .contentShape(Capsule())
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
         .buttonStyle(.plain)
+        .onHover { inside in
+            hoveredNav = inside ? item : (hoveredNav == item ? nil : hoveredNav)
+        }
     }
 
-    private var sidebarStatusCard: some View {
-        let isWhisPromptOnline = deviceManager.activeDevice?.isWhisPrompt == true
-        let micName = deviceManager.activeDevice?.name ?? "无输入设备"
-        let axGranted = coordinator.isAccessibilityAuthorized
-        let inputReady = coordinator.isInputMonitoringAuthorized && !telemetryMonitor.isHIDPermissionDenied && !telemetryMonitor.hidOpenNeedsRestart
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(isWhisPromptOnline ? OSTheme.statusGreenText : OSTheme.brandOrange)
-                    .frame(width: 7, height: 7)
-                Text(isWhisPromptOnline ? "WhisPrompt Mic 在线" : "等待 WhisPrompt")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(isWhisPromptOnline ? OSTheme.statusGreenText : OSTheme.inkPrimary)
-                    .lineLimit(1)
-            }
-
-            Text(micName)
-                .font(.system(size: 10.5))
+    private func sidebarCircleIconButton(systemName: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(OSTheme.inkSecondary)
-                .lineLimit(1)
+                .frame(width: 28, height: 28)
+                .background(Color.white, in: Circle())
+                .overlay(Circle().strokeBorder(Color(hex: 0xE2E4E9), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
 
-            if let summary = telemetryMonitor.telemetry.compactSummaryLine {
-                Text(summary)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(OSTheme.inkPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+    private var isHardwareAndPermissionsHealthy: Bool {
+        let inputOK = coordinator.isInputMonitoringAuthorized
+            && !telemetryMonitor.isHIDPermissionDenied
+            && !telemetryMonitor.hidOpenNeedsRestart
+        let hwOnline = deviceManager.activeDevice?.isWhisPrompt == true || telemetryMonitor.telemetry.isReceiverConnected
+        return coordinator.isMicrophoneAuthorized
+            && coordinator.isAccessibilityAuthorized
+            && inputOK
+            && hwOnline
+    }
+
+    // MARK: - Robot Quick Status Popover
+
+    private var sidebarRobotPopover: some View {
+        let snap = telemetryMonitor.telemetry
+        let inputReady = coordinator.isInputMonitoringAuthorized
+            && !telemetryMonitor.isHIDPermissionDenied
+            && !telemetryMonitor.hidOpenNeedsRestart
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                PixelRobotMascotView(style: .sidebar, animated: false)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("OpenScepter 硬件与权限")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+                    Text(snap.compactSummaryLine ?? (deviceManager.activeDevice?.name ?? "等待 WhisPrompt 接收器"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(OSTheme.inkSecondary)
+                        .lineLimit(1)
+                }
             }
 
             Divider().overlay(OSTheme.cardBorder)
 
-            HStack(spacing: 5) {
-                Image(systemName: axGranted ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(axGranted ? OSTheme.statusGreenText : OSTheme.brandOrange)
-                Text(axGranted ? "辅助功能就绪" : "待授辅助功能")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(axGranted ? OSTheme.inkSecondary : OSTheme.brandOrangeDeep)
-                Spacer()
-                if !axGranted {
-                    Button("授权") {
-                        coordinator.requestAndOpenAccessibilitySettings()
+            VStack(alignment: .leading, spacing: 7) {
+                popoverPermRow(title: "麦克风采集", ok: coordinator.isMicrophoneAuthorized) {
+                    coordinator.requestMicrophoneAuthorization()
+                }
+                popoverPermRow(title: "辅助功能上屏", ok: coordinator.isAccessibilityAuthorized) {
+                    coordinator.requestAndOpenAccessibilitySettings()
+                }
+                popoverPermRow(
+                    title: telemetryMonitor.hidOpenNeedsRestart ? "输入监控（需重启生效）" : "输入监控（按键与电量）",
+                    ok: inputReady,
+                    actionLabel: telemetryMonitor.hidOpenNeedsRestart ? "重启" : "授权"
+                ) {
+                    if telemetryMonitor.hidOpenNeedsRestart {
+                        coordinator.relaunchApp()
+                    } else {
+                        coordinator.requestInputMonitoringAuthorization()
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(OSTheme.brandOrange)
                 }
             }
 
-            HStack(spacing: 5) {
-                Image(systemName: inputReady ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(inputReady ? OSTheme.statusGreenText : OSTheme.brandOrange)
-                Text(
-                    inputReady
-                        ? "输入监控就绪"
-                        : (telemetryMonitor.hidOpenNeedsRestart ? "重启生效监控" : "待授输入监控")
-                )
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(inputReady ? OSTheme.inkSecondary : OSTheme.brandOrangeDeep)
-                .lineLimit(1)
-                Spacer()
-                if !inputReady {
-                    Button(telemetryMonitor.hidOpenNeedsRestart ? "重启" : "授权") {
-                        if telemetryMonitor.hidOpenNeedsRestart {
-                            coordinator.relaunchApp()
-                        } else {
-                            coordinator.requestInputMonitoringAuthorization()
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(OSTheme.brandOrange)
+            Divider().overlay(OSTheme.cardBorder)
+
+            HStack {
+                Button("前往首页查看详情") {
+                    showRobotStatusPopover = false
+                    navState.selectedItem = .home
                 }
+                .buttonStyle(CoralPillButtonStyle())
+                Spacer()
+                Button("刷新") {
+                    coordinator.refreshAllPermissionStates(autoRecover: true)
+                    telemetryMonitor.refreshAll()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(OSTheme.inkSecondary)
             }
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.white.opacity(0.92))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.03), radius: 8, y: 2)
+        .padding(14)
+        .frame(width: 264)
+        .background(Color.white)
+        .preferredColorScheme(.light)
+    }
+
+    private func popoverPermRow(
+        title: String,
+        ok: Bool,
+        actionLabel: String = "授权",
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(ok ? OSTheme.statusGreenText : OSTheme.brandOrange)
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(OSTheme.inkPrimary)
+            Spacer()
+            if ok {
+                Text("已就绪")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(OSTheme.statusGreenText)
+            } else {
+                Button(actionLabel, action: action)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(OSTheme.brandOrange)
+            }
+        }
     }
 }
