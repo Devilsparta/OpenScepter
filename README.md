@@ -13,9 +13,13 @@
   - **按住说话 → 语音直输（Dictation）**：按下瞬间启动预录音环形缓冲（防吞开头第一个字），按住满 `240ms`（可调）进入实时语音直输，松开自动上屏；
   - **单击说话 → 智能嘴替（Mouthpiece）**：短按 `< 240ms` 松开后进入 `180ms` 双击避让窗口，**自动识别并静默避让硬件双击发出的 `⌘A` 全选**；若无 `⌘A` 则提取当前选区/草稿，开启口述修改或空框生成，再次单击 `F17` 改写上屏，`Esc` 随时取消。
 - **专属 USB 麦克风锁定 + 热插拔监听**：
-  - 基于 CoreAudio 自动优先锁定名称包含 `WhisPrompt Microphone` 的 USB 声卡；
+  - 基于 CoreAudio 同时匹配设备名称与 UID，默认以 `"WhisPrompt"` 关键字自动精准锁定真机 `"WhisPrompt Mic Stream"` USB 声卡（兼容旧配置平滑迁移）；
   - 拔出时自动无缝回退至系统默认输入设备，插入后自动切回，并支持设置页手动指定任意麦克风；
   - `AVAudioEngine` + `AVAudioConverter` 实时重采样输出 **`16000 Hz / 16-bit PCM Int16 / Mono`**，每 `100ms`（`3200 bytes`）一帧并计算归一化 RMS 驱动 HUD 声波。
+- **v0.3 100% 只读真机硬件遥测（`DeviceTelemetryMonitor`）**：
+  - **通道 A（USB CDC 串口只读查询）**：短打开 `/dev/cu.usbmodem*`（`115200 8N1`）仅发送 `STATUS`、`PAIR INFO`、`CHANNEL STATUS` 3 条只读查询后立即关闭，实时展示接收器固件版本（如 `v0.5.13`）、序列号、配对手持端 MAC 与 2.4G 信道；
+  - **通道 B（Vendor HID `0xFF00` 实时电量监听）**：非独占 `IOHIDManager` 监听 Protocol v2 19 字节帧，实时同步手持端电量百分比、充电状态、电池电压与在线状态，并在首页、侧边栏底部卡片与菜单栏下拉菜单同步呈现；
+  - **官方客户端进程冲突检测**：自动识别后台运行的官方 `WhisPrompt.app`，提供「退出官方客户端并完整接管」一键操作，并在退出后自动重新挂载 HID 电量通道与热键监听；全程绝不发送任何固件写入/OTA/Factory 指令。
 - **火山引擎豆包流式语音大模型 2.0 + 免 Key 兜底**：
   - 严格实现火山 V3 SAUC 二进制 WebSocket 协议（标准 RFC 1952 Gzip 首包、音频分片、结束尾包、服务端带/不带 `sequence` 响应帧与错误帧解析），支持个人热词注入（`corpus.context`）与一键连接鉴权测试；
   - 内置 `AppleNativeASR`（`SFSpeechRecognizer`），无 Key 也可零门槛体验。

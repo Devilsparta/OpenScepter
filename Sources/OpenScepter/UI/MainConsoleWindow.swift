@@ -84,12 +84,14 @@ struct MainConsoleRootView: View {
     @ObservedObject var navState: ConsoleNavigationState
     @ObservedObject var deviceManager: AudioDeviceManager
     @ObservedObject var hotkeyInterceptor: HotkeyInterceptor
+    @ObservedObject var telemetryMonitor: DeviceTelemetryMonitor
 
     init(coordinator: AppCoordinator, navState: ConsoleNavigationState) {
         self.coordinator = coordinator
         self.navState = navState
         self.deviceManager = coordinator.deviceManager
         self.hotkeyInterceptor = coordinator.hotkeyInterceptor
+        self.telemetryMonitor = coordinator.telemetryMonitor
     }
 
     var body: some View {
@@ -218,6 +220,14 @@ struct MainConsoleRootView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(OSTheme.inkSecondary)
                 .lineLimit(1)
+
+            if let summary = telemetryMonitor.telemetry.compactSummaryLine {
+                Text(summary)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
 
             Divider().overlay(OSTheme.cardBorder)
 

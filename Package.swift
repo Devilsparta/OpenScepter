@@ -27,7 +27,8 @@ let package = Package(
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("ApplicationServices"),
-                .linkedFramework("Speech")
+                .linkedFramework("Speech"),
+                .linkedFramework("IOKit")
             ]
         ),
         .executableTarget(

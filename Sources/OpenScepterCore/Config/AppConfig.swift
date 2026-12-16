@@ -111,7 +111,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         doubleTapAvoidanceMs: Int = 180,
         swapHoldAndTapActions: Bool = false,
         selectedMicrophoneUID: String? = nil,
-        preferredMicrophoneKeyword: String = "WhisPrompt Microphone",
+        preferredMicrophoneKeyword: String = "WhisPrompt",
         asrProvider: ASRProviderType = .volcengine,
         volcengineEndpoint: String = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
         volcengineResourceId: String = "volc.seedasr.sauc.duration",
@@ -222,8 +222,15 @@ public final class ConfigStore: ObservableObject {
         let decoder = JSONDecoder()
 
         if let data = try? Data(contentsOf: configFileURL),
-           let decoded = try? decoder.decode(AppConfig.self, from: data) {
-            self.config = decoded
+           var decoded = try? decoder.decode(AppConfig.self, from: data) {
+            // Smooth migration from v0.1/v0.2 legacy keyword to match real hardware "WhisPrompt Mic Stream".
+            if decoded.preferredMicrophoneKeyword == "WhisPrompt Microphone" {
+                decoded.preferredMicrophoneKeyword = "WhisPrompt"
+                self.config = decoded
+                saveSilently()
+            } else {
+                self.config = decoded
+            }
         }
 
         if let data = try? Data(contentsOf: credentialsFileURL),

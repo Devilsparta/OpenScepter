@@ -53,6 +53,20 @@ public final class StatusBarController: NSObject {
                 self?.rebuildMenu()
             }
             .store(in: &cancellables)
+
+        coordinator.telemetryMonitor.$telemetry
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.rebuildMenu()
+            }
+            .store(in: &cancellables)
+
+        coordinator.telemetryMonitor.$isOfficialClientRunning
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.rebuildMenu()
+            }
+            .store(in: &cancellables)
     }
 
     private func updateIcon(for state: MenuBarVisualState) {
@@ -119,6 +133,22 @@ public final class StatusBarController: NSObject {
         let statusLine = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
+
+        if let telemetrySummary = coordinator.telemetryMonitor.telemetry.compactSummaryLine {
+            let telemetryItem = NSMenuItem(title: telemetrySummary, action: nil, keyEquivalent: "")
+            telemetryItem.isEnabled = false
+            menu.addItem(telemetryItem)
+        }
+
+        if coordinator.telemetryMonitor.isOfficialClientRunning {
+            let quitOfficialItem = NSMenuItem(
+                title: "退出官方 WhisPrompt 并完整接管",
+                action: #selector(quitOfficialClient),
+                keyEquivalent: ""
+            )
+            quitOfficialItem.target = self
+            menu.addItem(quitOfficialItem)
+        }
 
         if coordinator.hotkeyInterceptor.accessibilityStatus != .granted {
             let grantItem = NSMenuItem(
@@ -254,6 +284,10 @@ public final class StatusBarController: NSObject {
 
     @objc private func openAccessibilitySettings() {
         coordinator?.requestAndOpenAccessibilitySettings()
+    }
+
+    @objc private func quitOfficialClient() {
+        coordinator?.telemetryMonitor.quitOfficialClient()
     }
 
     @objc private func quitApp() {

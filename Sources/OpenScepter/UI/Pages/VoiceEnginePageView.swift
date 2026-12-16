@@ -167,7 +167,7 @@ struct VoiceEnginePageView: View {
                             coordinator.saveConfiguration()
                         }
                     )) {
-                        Text("自动优先 WhisPrompt Microphone（热插拔自动切换系统默认）").tag("")
+                        Text("自动优先 WhisPrompt USB 麦克风（热插拔自动切换系统默认）").tag("")
                         ForEach(deviceManager.inputDevices) { device in
                             Text("\(device.name)\(device.isWhisPrompt ? " ★" : (device.isDefault ? " (系统默认)" : ""))")
                                 .tag(device.uid)

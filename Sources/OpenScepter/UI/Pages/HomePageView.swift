@@ -8,6 +8,7 @@ struct HomePageView: View {
     @ObservedObject var deviceManager: AudioDeviceManager
     @ObservedObject var hotkeyInterceptor: HotkeyInterceptor
     @ObservedObject var historyStore: HistoryStore
+    @ObservedObject var telemetryMonitor: DeviceTelemetryMonitor
 
     @State private var sandboxText: String = "点击这里，直接按住 F17 试试语音直输；或者选中这句话后单击 F17，对智能嘴替说“改成更干练的英文”！"
 
@@ -17,12 +18,19 @@ struct HomePageView: View {
         self.deviceManager = coordinator.deviceManager
         self.hotkeyInterceptor = coordinator.hotkeyInterceptor
         self.historyStore = coordinator.historyStore
+        self.telemetryMonitor = coordinator.telemetryMonitor
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 18) {
                 heroStageCard
+
+                if telemetryMonitor.isOfficialClientRunning {
+                    officialClientConflictBanner
+                }
+
+                hardwareTelemetryCard
                 statsRow
                 quickStartAndSandboxCard
             }
@@ -31,6 +39,7 @@ struct HomePageView: View {
         .onAppear {
             hotkeyInterceptor.refreshAccessibilityStatus()
             deviceManager.refreshDevices()
+            telemetryMonitor.refreshAll()
         }
     }
 
@@ -52,7 +61,7 @@ struct HomePageView: View {
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(OSTheme.inkPrimary)
 
-                        Text("v0.2")
+                        Text("v0.3")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(OSTheme.brandOrangeDeep)
                             .padding(.horizontal, 8)
@@ -162,6 +171,270 @@ struct HomePageView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - 1.5 Official Client Conflict Banner & Hardware Telemetry Card
+
+    private var officialClientConflictBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(OSTheme.brandOrange)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("检测到官方 WhisPrompt 正在后台运行")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(OSTheme.brandOrangeDeep)
+                Text("官方客户端会同时占用 F17 按键与 HID 实时电量通道，建议退出后由 OpenScepter 完整接管。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(OSTheme.inkSecondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Button("退出官方客户端并完整接管") {
+                telemetryMonitor.quitOfficialClient()
+            }
+            .buttonStyle(CoralPillButtonStyle())
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(OSTheme.brandOrangeSoftBg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(OSTheme.coralButtonBorder, lineWidth: 1)
+        )
+    }
+
+    private var hardwareTelemetryCard: some View {
+        let snap = telemetryMonitor.telemetry
+
+        return PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(OSTheme.brandOrange)
+                        .frame(width: 26, height: 26)
+                        .background(OSTheme.brandOrangeSoftBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    Text("硬件遥测与固件状态")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+
+                    if snap.isReceiverConnected {
+                        Text("只读在线")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(OSTheme.statusGreenText)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(OSTheme.statusGreenBg, in: Capsule())
+                            .overlay(Capsule().strokeBorder(OSTheme.statusGreenBorder, lineWidth: 0.8))
+                    }
+
+                    Spacer()
+
+                    Button {
+                        telemetryMonitor.refreshAll()
+                        deviceManager.refreshDevices()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if telemetryMonitor.isRefreshing {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(OSTheme.brandOrange)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text("刷新硬件信息")
+                        }
+                    }
+                    .buttonStyle(CoralPillButtonStyle())
+                }
+
+                // Three crisp telemetry blocks
+                HStack(alignment: .top, spacing: 12) {
+                    telemetryBlock(
+                        title: "手持端电量",
+                        icon: batteryIconName(for: snap.battery),
+                        iconColor: batteryIconColor(for: snap.battery)
+                    ) {
+                        if let battery = snap.battery {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("\(battery.percent)%")
+                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .foregroundStyle(OSTheme.inkPrimary)
+                                if battery.isCharging {
+                                    Text("充电中")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(OSTheme.statusGreenText)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(OSTheme.statusGreenBg, in: Capsule())
+                                }
+                            }
+                            if let mv = battery.voltageMillivolts {
+                                Text(String(format: "电池电压 %.2f V", Double(mv) / 1000.0))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(OSTheme.inkMuted)
+                            } else {
+                                Text("HID 0xFF00 实时同步")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(OSTheme.inkMuted)
+                            }
+                        } else if telemetryMonitor.isOfficialClientRunning && !telemetryMonitor.isHIDTelemetryConnected {
+                            Text("退出官方客户端后解锁实时电量")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(OSTheme.brandOrangeDeep)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if snap.isReceiverConnected {
+                            Text("待机省电中")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(OSTheme.inkPrimary)
+                            Text("按下机身按键后同步实时电量")
+                                .font(.system(size: 11))
+                                .foregroundStyle(OSTheme.inkMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("未检测到硬件")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(OSTheme.inkSecondary)
+                            Text("请插入 WhisPrompt USB 接收器")
+                                .font(.system(size: 11))
+                                .foregroundStyle(OSTheme.inkMuted)
+                        }
+                    }
+
+                    telemetryBlock(
+                        title: "接收器固件 & 序列号",
+                        icon: "memorychip",
+                        iconColor: OSTheme.brandOrange
+                    ) {
+                        if let fw = snap.receiverFirmwareDisplayVersion {
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                Text(fw)
+                                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                                    .foregroundStyle(OSTheme.inkPrimary)
+                                if let raw = snap.receiverFirmwareRaw {
+                                    Text("(\(raw))")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(OSTheme.inkMuted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Text(snap.receiverSerial ?? snap.receiverMAC?.uppercased() ?? "序列号读取中…")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(OSTheme.inkSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("暂未读取到固件")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(OSTheme.inkSecondary)
+                            Text("通过 CDC 只读串口查询")
+                                .font(.system(size: 11))
+                                .foregroundStyle(OSTheme.inkMuted)
+                        }
+                    }
+
+                    telemetryBlock(
+                        title: "无线配对与信道",
+                        icon: "antenna.radiowaves.left.and.right",
+                        iconColor: snap.isHandsetOnline == true ? OSTheme.statusGreenText : OSTheme.inkSecondary
+                    ) {
+                        HStack(spacing: 6) {
+                            let online = snap.isHandsetOnline == true
+                            Text(snap.isReceiverConnected ? (online ? "在线" : "待机省电") : "未连接")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(online ? OSTheme.statusGreenText : OSTheme.brandOrangeDeep)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    (online ? OSTheme.statusGreenBg : OSTheme.brandOrangeSoftBg),
+                                    in: Capsule()
+                                )
+
+                            if let ch = snap.wirelessChannel {
+                                Text("CH \(ch)")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(OSTheme.inkPrimary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(OSTheme.cardSubtleBg, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(OSTheme.cardBorder, lineWidth: 1))
+                            }
+                        }
+
+                        if let peer = snap.peerMAC, !peer.isEmpty {
+                            Text(peer.uppercased())
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(OSTheme.inkSecondary)
+                                .lineLimit(1)
+                        } else {
+                            Text(snap.isPaired == true ? "已配对手持端" : "等待配对信息")
+                                .font(.system(size: 11))
+                                .foregroundStyle(OSTheme.inkMuted)
+                        }
+                    }
+                }
+
+                Text("仅通过只读协议读取实时电量与固件版本；如需加密 OTA 固件升级，请临时打开官方客户端完成后退出。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(OSTheme.inkMuted)
+            }
+        }
+    }
+
+    private func telemetryBlock<Content: View>(
+        title: String,
+        icon: String,
+        iconColor: Color,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(iconColor)
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(OSTheme.inkSecondary)
+            }
+            content()
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 82, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(OSTheme.cardSubtleBg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func batteryIconName(for battery: BatteryTelemetry?) -> String {
+        guard let battery else { return "battery.0percent" }
+        if battery.isCharging { return "battery.100percent.bolt" }
+        switch battery.percent {
+        case 85...100: return "battery.100percent"
+        case 60..<85: return "battery.75percent"
+        case 35..<60: return "battery.50percent"
+        case 15..<35: return "battery.25percent"
+        default: return "battery.0percent"
+        }
+    }
+
+    private func batteryIconColor(for battery: BatteryTelemetry?) -> Color {
+        guard let battery else { return OSTheme.inkMuted }
+        if battery.isCharging || battery.percent >= 35 { return OSTheme.statusGreenText }
+        if battery.percent >= 15 { return OSTheme.brandOrange }
+        return .red
     }
 
     // MARK: - 2. Three Efficiency Stat Cards

@@ -45,7 +45,7 @@ public final class AudioDeviceManager: ObservableObject {
     private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
 
     public init(
-        preferredKeyword: String = "WhisPrompt Microphone",
+        preferredKeyword: String = "WhisPrompt",
         manuallySelectedUID: String? = nil
     ) {
         self.preferredKeyword = preferredKeyword
@@ -67,8 +67,11 @@ public final class AudioDeviceManager: ObservableObject {
             guard Self.hasInputChannels(deviceID) else { continue }
             let uid = Self.stringProperty(deviceID: deviceID, selector: kAudioDevicePropertyDeviceUID) ?? "\(deviceID)"
             let name = Self.stringProperty(deviceID: deviceID, selector: kAudioObjectPropertyName) ?? "Unknown Microphone"
-            let isWhisPrompt = !preferredKeyword.isEmpty &&
-                name.localizedCaseInsensitiveContains(preferredKeyword)
+            let isWhisPrompt = Self.matchesPreferredKeyword(
+                name: name,
+                uid: uid,
+                keyword: preferredKeyword
+            )
             discovered.append(
                 AudioInputDevice(
                     id: deviceID,
@@ -185,6 +188,13 @@ public final class AudioDeviceManager: ObservableObject {
             AudioObjectRemovePropertyListenerBlock(systemObject, &address, listenerQueue, block)
             defaultInputListenerBlock = nil
         }
+    }
+
+    public static func matchesPreferredKeyword(name: String, uid: String, keyword: String) -> Bool {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return name.localizedCaseInsensitiveContains(trimmed)
+            || uid.localizedCaseInsensitiveContains(trimmed)
     }
 
     // MARK: - CoreAudio Helpers

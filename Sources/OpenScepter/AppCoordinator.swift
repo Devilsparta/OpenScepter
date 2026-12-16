@@ -9,6 +9,7 @@ public final class AppCoordinator: ObservableObject {
     public let configStore: ConfigStore
     public let historyStore: HistoryStore
     public let deviceManager: AudioDeviceManager
+    public let telemetryMonitor: DeviceTelemetryMonitor
     public let audioCapture: AudioCaptureService
     public let hotkeyInterceptor: HotkeyInterceptor
     public let focusBridge: FocusTextBridge
@@ -31,6 +32,7 @@ public final class AppCoordinator: ObservableObject {
             preferredKeyword: configStore.config.preferredMicrophoneKeyword,
             manuallySelectedUID: configStore.config.selectedMicrophoneUID
         )
+        self.telemetryMonitor = DeviceTelemetryMonitor()
         self.audioCapture = AudioCaptureService()
         self.hotkeyInterceptor = HotkeyInterceptor(
             triggerKeyCode: configStore.config.triggerKeyCode,
@@ -50,6 +52,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func start() {
         applyConfiguration()
+        telemetryMonitor.start()
 
         if !hotkeyInterceptor.start() {
             menuBarState = .needsPermission
@@ -124,6 +127,16 @@ public final class AppCoordinator: ObservableObject {
     private func setupCallbacks() {
         deviceManager.onActiveDeviceChanged = { [weak self] newDevice in
             self?.audioCapture.switchDeviceIfActive(to: newDevice?.id)
+            self?.telemetryMonitor.refreshAll()
+        }
+
+        telemetryMonitor.onOfficialClientQuitReprobe = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.deviceManager.refreshDevices()
+                _ = self.hotkeyInterceptor.start()
+                self.refreshIdleMenuBarState()
+            }
         }
 
         hotkeyInterceptor.onAction = { [weak self] action in
