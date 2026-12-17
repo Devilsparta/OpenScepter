@@ -54,7 +54,7 @@ public final class ProtocolV2GestureRouter {
     public var activeOrigin: ProtocolV2RecordingOrigin = .none
     public private(set) var activeButton: ScepterHardwareButton? = nil
     public private(set) var isPreRollArmed: Bool = false
-    private var preRollButton: ScepterHardwareButton? = nil
+    public private(set) var preRollButton: ScepterHardwareButton? = nil
 
     public init() {}
 

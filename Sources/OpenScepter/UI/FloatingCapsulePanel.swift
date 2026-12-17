@@ -11,7 +11,10 @@ public enum HUDPresentation: Equatable {
         isTapMode: Bool,
         micLabel: String = "🎙 手持端麦",
         isHandsetMic: Bool = true,
-        engineLabel: String = "豆包2.0"
+        engineLabel: String = "豆包2.0",
+        confirmedSkillLabel: String? = nil,
+        isSkillManuallyConfirmed: Bool = false,
+        skillPreviewStrip: [HUDQuickSkillPill]? = nil
     )
     case mouthpieceRecording(
         appName: String,
@@ -34,7 +37,8 @@ public enum HUDPresentation: Equatable {
     public var modeAnimationKey: String {
         switch self {
         case .hidden: return "hidden"
-        case .dictation: return "dictation"
+        case .dictation(_, _, _, _, _, _, _, _, let previewStrip):
+            return previewStrip != nil ? "dictationSkillPicker" : "dictation"
         case .mouthpieceRecording: return "mouthpieceRecording"
         case .mouthpieceThinking(_, let output, _): return output.isEmpty ? "mouthpieceThinkingCompact" : "mouthpieceThinkingExpanded"
         case .manualCopy: return "manualCopy"
@@ -48,7 +52,8 @@ public enum HUDPresentation: Equatable {
     public var targetPanelWidth: CGFloat {
         switch self {
         case .hidden: return 536
-        case .dictation: return 536
+        case .dictation(_, _, _, _, _, _, _, _, let previewStrip):
+            return previewStrip != nil ? 560 : 536
         case .mouthpieceRecording: return 584
         case .mouthpieceThinking, .manualCopy: return 536
         case .error: return 480
@@ -266,15 +271,19 @@ struct CapsuleHUDView: View {
             case .hidden:
                 EmptyView()
 
-            case .dictation(let partialText, let keyName, let isTapMode, let micLabel, let isHandsetMic, let engineLabel):
-                compactCapsuleShell(width: 488) {
+            case .dictation(let partialText, let keyName, let isTapMode, let micLabel, let isHandsetMic, let engineLabel, let confirmedSkillLabel, let isSkillManuallyConfirmed, let skillPreviewStrip):
+                let hasPreview = (skillPreviewStrip?.isEmpty == false)
+                compactCapsuleShell(width: hasPreview ? 512 : 488) {
                     dictationCompactContent(
                         partialText: partialText,
                         keyName: keyName,
                         isTapMode: isTapMode,
                         micLabel: micLabel,
                         isHandsetMic: isHandsetMic,
-                        engineLabel: engineLabel
+                        engineLabel: engineLabel,
+                        confirmedSkillLabel: confirmedSkillLabel,
+                        isSkillManuallyConfirmed: isSkillManuallyConfirmed,
+                        skillPreviewStrip: skillPreviewStrip
                     )
                 }
 
@@ -368,56 +377,141 @@ struct CapsuleHUDView: View {
         isTapMode: Bool,
         micLabel: String,
         isHandsetMic: Bool,
-        engineLabel: String
+        engineLabel: String,
+        confirmedSkillLabel: String? = nil,
+        isSkillManuallyConfirmed: Bool = false,
+        skillPreviewStrip: [HUDQuickSkillPill]? = nil
     ) -> some View {
-        HStack(spacing: 12) {
-            // Left 32x32 #1A1A1A circular mic indicator + gentle outer pulse
-            ZStack {
-                Circle()
-                    .fill(OSTheme.brandOrange.opacity(micPulse ? 0.22 : 0.08))
-                    .frame(width: micPulse ? 40 : 34, height: micPulse ? 40 : 34)
-                Circle()
-                    .fill(OSTheme.inkPrimary)
-                    .frame(width: 32, height: 32)
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-            .frame(width: 36, height: 36)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
-                    micPulse = true
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 12) {
+                // Left 32x32 #1A1A1A circular mic indicator + gentle outer pulse
+                ZStack {
+                    Circle()
+                        .fill(OSTheme.brandOrange.opacity(micPulse ? 0.22 : 0.08))
+                        .frame(width: micPulse ? 40 : 34, height: micPulse ? 40 : 34)
+                    Circle()
+                        .fill(OSTheme.inkPrimary)
+                        .frame(width: 32, height: 32)
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 36, height: 36)
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+                        micPulse = true
+                    }
+                }
+
+                // Center: compact live Mic & Engine status badge + manual skill pill + 46-char sliding tail streaming transcript
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        micAndEngineStatusBadge(micLabel: micLabel, isHandsetMic: isHandsetMic, engineLabel: engineLabel)
+
+                        if isSkillManuallyConfirmed, let skillLabel = confirmedSkillLabel, !skillLabel.isEmpty {
+                            let isRaw = (skillLabel == "原话直出")
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                Text(skillLabel)
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isRaw ? OSTheme.statusGreenText : OSTheme.brandOrangeDeep)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isRaw ? OSTheme.statusGreenBg : OSTheme.brandOrangeSoftBg)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(isRaw ? OSTheme.statusGreenBorder : OSTheme.coralButtonBorder, lineWidth: 0.8)
+                            )
+                        }
+                    }
+
+                    let displayTranscript = partialText.isEmpty
+                        ? (isTapMode ? "正在聆听，再按 \(keyName) 上屏…" : "正在聆听，松开 \(keyName) 上屏…")
+                        : HUDTextFormatter.slidingTail(partialText, maxChars: 46)
+                    Text(displayTranscript)
+                        .font(.system(size: 13.5, weight: partialText.isEmpty ? .regular : .medium))
+                        .foregroundStyle(partialText.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
+                        .lineLimit(2)
+                        .truncationMode(.head)
+                        .transaction { $0.animation = nil }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                // Right: 7 rounded #FF791B RMS waveform bars + finish (in tap mode) & cancel buttons
+                OrangeSevenBarWaveform(bars: viewModel.waveformBars)
+
+                if isTapMode {
+                    finishPillButton {
+                        viewModel.onFinishSession?()
+                    }
+                }
+
+                closeCircleButton {
+                    viewModel.onCancelSession?()
                 }
             }
 
-            // Center: compact live Mic & Engine status badge + 46-char sliding tail streaming transcript
-            VStack(alignment: .leading, spacing: 3) {
-                micAndEngineStatusBadge(micLabel: micLabel, isHandsetMic: isHandsetMic, engineLabel: engineLabel)
-
-                let displayTranscript = partialText.isEmpty
-                    ? (isTapMode ? "正在聆听，再按 \(keyName) 上屏…" : "正在聆听，松开 \(keyName) 上屏…")
-                    : HUDTextFormatter.slidingTail(partialText, maxChars: 46)
-                Text(displayTranscript)
-                    .font(.system(size: 13.5, weight: partialText.isEmpty ? .regular : .medium))
-                    .foregroundStyle(partialText.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
-                    .lineLimit(2)
-                    .truncationMode(.head)
-                    .transaction { $0.animation = nil }
+            if let pills = skillPreviewStrip, !pills.isEmpty {
+                Divider().overlay(OSTheme.cardBorder)
+                skillPreviewMarqueeRow(pills: pills)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 
-            // Right: 7 rounded #FF791B RMS waveform bars + finish (in tap mode) & cancel buttons
-            OrangeSevenBarWaveform(bars: viewModel.waveformBars)
-
-            if isTapMode {
-                finishPillButton {
-                    viewModel.onFinishSession?()
+    private func skillPreviewMarqueeRow(pills: [HUDQuickSkillPill]) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                ForEach(pills) { pill in
+                    HStack(spacing: 3.5) {
+                        if pill.isPreviewHighlighted {
+                            Text("▸")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        if !pill.isRawDictation {
+                            Text("⚡")
+                                .font(.system(size: 9.5))
+                        }
+                        Text(pill.title)
+                            .font(.system(size: 11, weight: pill.isPreviewHighlighted ? .bold : .medium))
+                            .lineLimit(1)
+                        if pill.isCurrentlyConfirmed && !pill.isPreviewHighlighted {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(OSTheme.statusGreenText)
+                        }
+                    }
+                    .foregroundStyle(pill.isPreviewHighlighted ? Color.white : OSTheme.inkSecondary)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(pill.isPreviewHighlighted ? OSTheme.brandOrange : OSTheme.cardSubtleBg)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                pill.isPreviewHighlighted
+                                    ? OSTheme.brandOrange
+                                    : (pill.isCurrentlyConfirmed ? OSTheme.statusGreenBorder : OSTheme.cardBorder),
+                                lineWidth: 0.9
+                            )
+                    )
                 }
             }
 
-            closeCircleButton {
-                viewModel.onCancelSession?()
-            }
+            Spacer(minLength: 4)
+
+            Text("C切换 · B/双击C选中")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(OSTheme.inkMuted)
+                .lineLimit(1)
+                .fixedSize()
         }
     }
 

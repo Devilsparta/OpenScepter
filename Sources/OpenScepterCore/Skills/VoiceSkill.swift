@@ -30,6 +30,7 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
     public var bypassShortUtterances: Bool
     public var minCharacterCountForRewrite: Int
     public var importedFromOfficial: Bool
+    public var includeInQuickSwitch: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -42,7 +43,8 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
         boundApps: [SkillBoundApp] = [],
         bypassShortUtterances: Bool = true,
         minCharacterCountForRewrite: Int = 10,
-        importedFromOfficial: Bool = false
+        importedFromOfficial: Bool = false,
+        includeInQuickSwitch: Bool = true
     ) {
         self.id = id
         self.presetID = presetID
@@ -55,6 +57,7 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
         self.bypassShortUtterances = bypassShortUtterances
         self.minCharacterCountForRewrite = max(2, minCharacterCountForRewrite)
         self.importedFromOfficial = importedFromOfficial
+        self.includeInQuickSwitch = includeInQuickSwitch
     }
 
     public init(from decoder: Decoder) throws {
@@ -71,6 +74,7 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
         self.bypassShortUtterances = try c.decodeIfPresent(Bool.self, forKey: .bypassShortUtterances) ?? defaultBypass
         self.minCharacterCountForRewrite = max(2, try c.decodeIfPresent(Int.self, forKey: .minCharacterCountForRewrite) ?? 10)
         self.importedFromOfficial = try c.decodeIfPresent(Bool.self, forKey: .importedFromOfficial) ?? false
+        self.includeInQuickSwitch = try c.decodeIfPresent(Bool.self, forKey: .includeInQuickSwitch) ?? true
     }
 
     // MARK: - Built-in 7 High-Quality Presets

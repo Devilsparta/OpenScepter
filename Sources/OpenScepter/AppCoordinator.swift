@@ -57,7 +57,16 @@ public final class AppCoordinator: ObservableObject {
     private var audioSenderTask: Task<Void, Never>?
     private var activeSessionTask: Task<Void, Never>?
     private var activeTargetApp: ForegroundAppInfo?
-    private var activeDictationSkill: VoiceSkill?
+    private var dictationSkillSelector: DictationSkillSelector?
+    private var preRollSkillSelector: DictationSkillSelector?
+    private var activeDictationHUDMeta: (
+        partialText: String,
+        keyName: String,
+        isTapMode: Bool,
+        micLabel: String,
+        isHandsetMic: Bool,
+        baseEngineLabel: String
+    )?
     private var activeCapturedContext: CapturedFocusContext?
     private var permissionMonitorTimer: Timer?
     private var appActiveObserver: NSObjectProtocol?
@@ -738,6 +747,30 @@ public final class AppCoordinator: ObservableObject {
             return
         }
 
+        // 2.5 v1.1.0 Chorded live skill switching while holding dictation button (incl. Pre-Roll early press)
+        let isDictationActive = (menuBarState == .dictation)
+            || (v2GestureRouter.activeOrigin == .holdDictation)
+            || (v2GestureRouter.activeOrigin == .tapDictation)
+        let isDictationPreRoll = v2GestureRouter.isPreRollArmed
+            && (v2GestureRouter.preRollButton.map { cfg.bindings(for: $0).longPress == .voiceDictation } ?? false)
+        let isTriggeringDictationButton = (event.button == v2GestureRouter.activeButton)
+            || (event.button == v2GestureRouter.preRollButton)
+
+        if (isDictationActive || isDictationPreRoll)
+            && (event.button == .buttonC || event.button == .buttonB)
+            && !isTriggeringDictationButton {
+            switch (event.button, event.gesture) {
+            case (.buttonC, .single):
+                handleChordedSkillCycle(isPreRoll: !isDictationActive)
+            case (.buttonC, .double), (.buttonB, .single):
+                handleChordedSkillConfirm(isPreRoll: !isDictationActive)
+            default:
+                // Swallow .trigger / .longStart / .longEnd / buttonB .double so no Delete/Enter leaks into focused input
+                break
+            }
+            return
+        }
+
         let commands = v2GestureRouter.handle(
             event: event,
             bindings: cfg.resolvedHardwareBindings()
@@ -894,10 +927,80 @@ public final class AppCoordinator: ObservableObject {
 
     private func cancelPreRollSilently() {
         guard activeRecordingSessionID == nil else { return }
+        preRollSkillSelector = nil
         audioCapture.stop(flushRemaining: false)
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         hudViewModel.resetWaveform()
         refreshIdleMenuBarState()
+    }
+
+    // MARK: - Chorded Live Skill Switching (Hold A + Tap C / B)
+
+    private func ensureDictationSkillSelector(isPreRoll: Bool) {
+        if isPreRoll {
+            if preRollSkillSelector == nil {
+                let targetApp = focusBridge.currentForegroundApp()
+                let matched = SkillMatcher.matchedSkill(for: targetApp.bundleIdentifier, in: configStore.config)
+                preRollSkillSelector = DictationSkillSelector(
+                    voiceSkills: configStore.config.voiceSkills,
+                    initialMatchedSkill: matched
+                )
+            }
+        } else if dictationSkillSelector == nil {
+            let targetApp = activeTargetApp ?? focusBridge.currentForegroundApp()
+            let matched = SkillMatcher.matchedSkill(for: targetApp.bundleIdentifier, in: configStore.config)
+            dictationSkillSelector = DictationSkillSelector(
+                voiceSkills: configStore.config.voiceSkills,
+                initialMatchedSkill: matched
+            )
+        }
+    }
+
+    private func handleChordedSkillCycle(isPreRoll: Bool) {
+        ensureDictationSkillSelector(isPreRoll: isPreRoll)
+        if isPreRoll {
+            preRollSkillSelector?.cycleNext()
+        } else {
+            dictationSkillSelector?.cycleNext()
+            refreshDictationHUDPresentation()
+        }
+    }
+
+    private func handleChordedSkillConfirm(isPreRoll: Bool) {
+        ensureDictationSkillSelector(isPreRoll: isPreRoll)
+        if isPreRoll {
+            preRollSkillSelector?.confirmPreviewSelection()
+        } else {
+            dictationSkillSelector?.confirmPreviewSelection()
+            refreshDictationHUDPresentation()
+        }
+    }
+
+    private func refreshDictationHUDPresentation() {
+        guard let meta = activeDictationHUDMeta else { return }
+        let selector = dictationSkillSelector
+        let confirmedLabel = selector?.hudConfirmedSkillLabel
+        let isManual = selector?.wasManuallyConfirmed ?? false
+        let previewStrip = selector?.hudPreviewPills()
+
+        let effectiveEngineLabel: String
+        if !isManual, let autoSkill = selector?.confirmedOption.skill {
+            effectiveEngineLabel = "\(meta.baseEngineLabel) · ⚡\(autoSkill.name)"
+        } else {
+            effectiveEngineLabel = meta.baseEngineLabel
+        }
+
+        hudViewModel.presentation = .dictation(
+            partialText: meta.partialText,
+            keyName: meta.keyName,
+            isTapMode: meta.isTapMode,
+            micLabel: meta.micLabel,
+            isHandsetMic: meta.isHandsetMic,
+            engineLabel: effectiveEngineLabel,
+            confirmedSkillLabel: confirmedLabel,
+            isSkillManuallyConfirmed: isManual,
+            skillPreviewStrip: previewStrip
+        )
     }
 
     // MARK: - Strict FIFO Audio Frame Pipeline (0ms Zero-Latency Buffering)
@@ -976,21 +1079,28 @@ public final class AppCoordinator: ObservableObject {
         let tapMode = isTapMode ?? configStore.config.swapHoldAndTapActions
         let badge = currentMicAndEngineBadge()
         let vocab = configStore.config.customVocabulary
-        let matchedSkill = SkillMatcher.matchedSkill(
-            for: activeTargetApp?.bundleIdentifier,
-            in: configStore.config
-        )
-        activeDictationSkill = matchedSkill
-        let effectiveEngineLabel = matchedSkill.map { "\(badge.engineLabel) · ⚡\($0.name)" } ?? badge.engineLabel
-
-        hudViewModel.presentation = .dictation(
+        if let preRollSel = preRollSkillSelector {
+            dictationSkillSelector = preRollSel
+            preRollSkillSelector = nil
+        } else {
+            let matchedSkill = SkillMatcher.matchedSkill(
+                for: activeTargetApp?.bundleIdentifier,
+                in: configStore.config
+            )
+            dictationSkillSelector = DictationSkillSelector(
+                voiceSkills: configStore.config.voiceSkills,
+                initialMatchedSkill: matchedSkill
+            )
+        }
+        activeDictationHUDMeta = (
             partialText: "",
             keyName: keyName,
             isTapMode: tapMode,
             micLabel: badge.micLabel,
             isHandsetMic: badge.isHandsetMic,
-            engineLabel: effectiveEngineLabel
+            baseEngineLabel: badge.engineLabel
         )
+        refreshDictationHUDPresentation()
 
         let asr = makeASRProvider()
         activeASR = asr
@@ -1062,14 +1172,8 @@ public final class AppCoordinator: ObservableObject {
                                       callbackSessionID: sessionID,
                                       activeRecordingSessionID: self.activeRecordingSessionID
                                   ) else { return }
-                            self.hudViewModel.presentation = .dictation(
-                                partialText: corrected,
-                                keyName: keyName,
-                                isTapMode: tapMode,
-                                micLabel: badge.micLabel,
-                                isHandsetMic: badge.isHandsetMic,
-                                engineLabel: effectiveEngineLabel
-                            )
+                            self.activeDictationHUDMeta?.partialText = corrected
+                            self.refreshDictationHUDPresentation()
                         }
                     },
                     onError: { [weak self] err in
@@ -1103,11 +1207,16 @@ public final class AppCoordinator: ObservableObject {
         menuBarState = .processing
         let asr = activeASR
         let targetApp = activeTargetApp ?? focusBridge.currentForegroundApp()
-        let matchedSkill = activeDictationSkill ?? SkillMatcher.matchedSkill(
-            for: targetApp.bundleIdentifier,
-            in: configStore.config
+        let selector = dictationSkillSelector ?? DictationSkillSelector(
+            voiceSkills: configStore.config.voiceSkills,
+            initialMatchedSkill: SkillMatcher.matchedSkill(
+                for: targetApp.bundleIdentifier,
+                in: configStore.config
+            )
         )
-        activeDictationSkill = nil
+        dictationSkillSelector = nil
+        preRollSkillSelector = nil
+        activeDictationHUDMeta = nil
         let vocab = configStore.config.customVocabulary
         activeASR = nil
 
@@ -1140,7 +1249,7 @@ public final class AppCoordinator: ObservableObject {
                     return
                 }
 
-                guard let skill = matchedSkill else {
+                guard let skill = selector.effectiveSkillForFinish else {
                     self.historyStore.append(
                         HistoryRecord(
                             kind: .dictation,
@@ -1152,13 +1261,16 @@ public final class AppCoordinator: ObservableObject {
                     await self.deliverTextToFocus(
                         finalText,
                         targetPID: targetApp.processIdentifier,
-                        replaceWholeField: false
+                        replaceWholeField: false,
+                        successToastMessage: selector.wasManuallyConfirmed
+                            ? "已上屏（原话直出 · \(finalText.count) 字）"
+                            : nil
                     )
                     return
                 }
 
-                // Short-utterance 0ms bypass protection
-                guard SkillMatcher.shouldTriggerRewrite(skill: skill, transcript: finalText) else {
+                // Short-utterance 0ms bypass protection (skipped when user manually confirmed a skill via B / double-C)
+                guard selector.shouldTriggerRewrite(transcript: finalText) else {
                     self.historyStore.append(
                         HistoryRecord(
                             kind: .dictation,
@@ -1549,7 +1661,9 @@ public final class AppCoordinator: ObservableObject {
         cancelPreRollTimeoutTimer()
         audioSessionGeneration &+= 1
         activeRecordingSessionID = nil
-        activeDictationSkill = nil
+        dictationSkillSelector = nil
+        preRollSkillSelector = nil
+        activeDictationHUDMeta = nil
         v2GestureRouter.reset()
         activeSessionTask?.cancel()
         activeSessionTask = nil
@@ -1593,7 +1707,9 @@ public final class AppCoordinator: ObservableObject {
         cancelPreRollTimeoutTimer()
         audioSessionGeneration &+= 1
         activeRecordingSessionID = nil
-        activeDictationSkill = nil
+        dictationSkillSelector = nil
+        preRollSkillSelector = nil
+        activeDictationHUDMeta = nil
         v2GestureRouter.reset()
         resetAudioSenderPipeline()
         audioCapture.stop(flushRemaining: false)

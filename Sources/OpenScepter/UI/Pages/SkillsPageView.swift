@@ -173,10 +173,22 @@ struct SkillsPageView: View {
                     }
                 }
 
-                Text(appSummary)
-                    .font(.system(size: 11))
-                    .foregroundStyle(activeApps.isEmpty ? OSTheme.inkMuted : OSTheme.inkSecondary)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(appSummary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(activeApps.isEmpty ? OSTheme.inkMuted : OSTheme.inkSecondary)
+                        .lineLimit(1)
+
+                    if skill.includeInQuickSwitch {
+                        Text("C键快切")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(OSTheme.cardSubtleBg, in: Capsule())
+                            .overlay(Capsule().strokeBorder(OSTheme.cardBorder, lineWidth: 0.7))
+                    }
+                }
             }
 
             Spacer(minLength: 4)
@@ -330,6 +342,36 @@ struct SkillsPageView: View {
                             .background(Color.red.opacity(0.08), in: Capsule())
                         }
                     }
+                }
+
+                Divider().overlay(OSTheme.cardBorder)
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(OSTheme.brandOrange)
+                            Text("加入 C 键快捷切换环（按住 A 键说话时单击 C 切换，单击 B / 双击 C 选中）")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(OSTheme.inkPrimary)
+                        }
+                        Text("即便未开启自动应用绑定，也可在任意应用按住 A 键说话时随时用 C+B 临时调出该技能")
+                            .font(.system(size: 11))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { configStore.config.voiceSkills[index].includeInQuickSwitch },
+                        set: {
+                            configStore.config.voiceSkills[index].includeInQuickSwitch = $0
+                            coordinator.saveConfiguration()
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(OSTheme.brandOrange)
                 }
             }
         }
