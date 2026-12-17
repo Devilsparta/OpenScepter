@@ -338,6 +338,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var aiSessionSwitcherShortcut: CustomKeyShortcut?
     public var windowSwitcherShortcut: CustomKeyShortcut?
 
+    // v1.2.0 Switcher wheel direction preference
+    public var reverseSwitcherWheelDirection: Bool
+
     public init(
         isEnabled: Bool = true,
         triggerKeyCode: UInt16 = 64, // F17
@@ -371,7 +374,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         didImportOfficialSkills: Bool = false,
         standaloneKeyboardMode: Bool = false,
         aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
-        windowSwitcherShortcut: CustomKeyShortcut? = nil
+        windowSwitcherShortcut: CustomKeyShortcut? = nil,
+        reverseSwitcherWheelDirection: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.triggerKeyCode = triggerKeyCode
@@ -411,6 +415,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.standaloneKeyboardMode = standaloneKeyboardMode
         self.aiSessionSwitcherShortcut = aiSessionSwitcherShortcut
         self.windowSwitcherShortcut = windowSwitcherShortcut
+        self.reverseSwitcherWheelDirection = reverseSwitcherWheelDirection
     }
 
     public init(from decoder: Decoder) throws {
@@ -464,6 +469,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.standaloneKeyboardMode = try c.decodeIfPresent(Bool.self, forKey: .standaloneKeyboardMode) ?? false
         self.aiSessionSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .aiSessionSwitcherShortcut)
         self.windowSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .windowSwitcherShortcut)
+        self.reverseSwitcherWheelDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseSwitcherWheelDirection) ?? false
     }
 
     public static func defaultBindings(for button: ScepterHardwareButton) -> ButtonGestureBindings {
@@ -755,6 +761,13 @@ public final class ConfigStore: ObservableObject {
 
     public func saveSilently() {
         try? save()
+    }
+
+    public func update(_ transform: (inout AppConfig) -> Void) {
+        var next = config
+        transform(&next)
+        config = next
+        saveSilently()
     }
 
     private func ensureDirectoryExists() throws {

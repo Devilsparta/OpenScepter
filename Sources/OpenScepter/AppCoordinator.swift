@@ -73,12 +73,12 @@ public final class AppCoordinator: ObservableObject {
     private var isMainConsoleVisible: Bool = false
     private var cancellables = Set<AnyCancellable>()
 
-    // Thread-safe fast flags & scroll wheel accumulator for CGEventTap callback
+    // Thread-safe fast flags & scroll wheel quantizer for IOHID & CGEventTap callbacks
     private let switcherLock = NSLock()
     private var _isSwitcherActiveFlag: Bool = false
     private var _isHIDTelemetryConnectedFlag: Bool = false
-    private var scrollAccumulator: Double = 0
-    private var lastScrollStepTime: CFAbsoluteTime = 0
+    private var _reverseWheelDirectionFlag: Bool = false
+    private var scrollQuantizer = SwitcherScrollQuantizer()
     private var fallbackHoldTimers: [ScepterHardwareButton: DispatchWorkItem] = [:]
     private var fallbackDidFireLongStart: Set<ScepterHardwareButton> = []
     private var fallbackPendingSingleTap: [ScepterHardwareButton: DispatchWorkItem] = [:]
@@ -182,6 +182,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func applyConfiguration() {
         let cfg = configStore.config
+        setReverseWheelDirectionFlag(cfg.reverseSwitcherWheelDirection)
         deviceManager.preferredKeyword = cfg.preferredMicrophoneKeyword
         deviceManager.manuallySelectedUID = cfg.selectedMicrophoneUID
 
@@ -495,8 +496,25 @@ public final class AppCoordinator: ObservableObject {
             }
             .store(in: &cancellables)
 
+        configStore.$config
+            .map(\.reverseSwitcherWheelDirection)
+            .removeDuplicates()
+            .sink { [weak self] reversed in
+                self?.setReverseWheelDirectionFlag(reversed)
+            }
+            .store(in: &cancellables)
+
         hotkeyInterceptor.isHIDTelemetryActive = { [weak self] in
             self?.getHIDTelemetryConnectedFlag() ?? false
+        }
+
+        // Hardware Report ID 0x02 1:1 physical wheel detent hook (zero idle CPU when switcher hidden)
+        telemetryMonitor.isWheelCaptureActive = { [weak self] in
+            self?.getSwitcherActiveFlag() ?? false
+        }
+
+        telemetryMonitor.onHardwareWheelStep = { [weak self] rawStep in
+            self?.handleHardwareHIDWheelStep(rawStep)
         }
 
         // Switcher overlay lifecycle & closed-loop scroll/key interception
@@ -527,8 +545,13 @@ public final class AppCoordinator: ObservableObject {
             self?.getSwitcherActiveFlag() ?? false
         }
 
-        hotkeyInterceptor.onSwitcherScrollDelta = { [weak self] delta, isContinuous in
-            self?.handleSwitcherScrollDelta(delta: delta, isContinuous: isContinuous)
+        hotkeyInterceptor.onSwitcherScrollEvent = { [weak self] delta, isContinuous, scrollPhase, momentumPhase in
+            self?.handleSwitcherScrollEvent(
+                delta: delta,
+                isContinuous: isContinuous,
+                scrollPhase: scrollPhase,
+                momentumPhase: momentumPhase
+            )
         }
 
         hotkeyInterceptor.onSwitcherKeyDown = { [weak self] keyCode in
@@ -544,8 +567,7 @@ public final class AppCoordinator: ObservableObject {
         switcherLock.lock()
         _isSwitcherActiveFlag = active
         if !active {
-            scrollAccumulator = 0
-            lastScrollStepTime = 0
+            scrollQuantizer.reset()
         }
         switcherLock.unlock()
     }
@@ -570,6 +592,12 @@ public final class AppCoordinator: ObservableObject {
         return v
     }
 
+    private func setReverseWheelDirectionFlag(_ reversed: Bool) {
+        switcherLock.lock()
+        _reverseWheelDirectionFlag = reversed
+        switcherLock.unlock()
+    }
+
     public func openSwitcher(mode: SwitcherMode, openedViaWheelHold: Bool = false) {
         if switcherViewModel.isVisible {
             if switcherViewModel.mode == mode {
@@ -583,32 +611,50 @@ public final class AppCoordinator: ObservableObject {
         switcherViewModel.present(mode: mode, openedViaWheelHold: openedViaWheelHold)
     }
 
-    private func handleSwitcherScrollDelta(delta: Double, isContinuous: Bool) {
-        guard abs(delta) > 0.001 else { return }
+    /// Processes a hardware Protocol v2 `Report ID 0x02` wheel detent on the MainActor with zero throttling.
+    private func handleHardwareHIDWheelStep(_ rawStep: Int) {
+        guard switcherViewModel.isVisible else { return }
         let now = CFAbsoluteTimeGetCurrent()
 
         switcherLock.lock()
-        let stepThreshold: Double = isContinuous ? 18.0 : 1.0
-        let minStepInterval: CFTimeInterval = isContinuous ? 0.065 : 0.045
-
-        // Reset accumulator if direction reversed
-        if (scrollAccumulator > 0 && delta < 0) || (scrollAccumulator < 0 && delta > 0) {
-            scrollAccumulator = 0
-        }
-        scrollAccumulator += delta
-
-        var stepDirection = 0
-        if abs(scrollAccumulator) >= stepThreshold && (now - lastScrollStepTime) >= minStepInterval {
-            // Natural scroll down (negative delta) moves selection down (+1); scroll up (positive delta) moves up (-1)
-            stepDirection = scrollAccumulator < 0 ? 1 : -1
-            scrollAccumulator = 0
-            lastScrollStepTime = now
-        }
+        let reversed = _reverseWheelDirectionFlag
+        let effectiveStep = scrollQuantizer.handleHIDWheelStep(
+            rawStep,
+            now: now,
+            reverseDirection: reversed
+        )
         switcherLock.unlock()
 
-        if stepDirection != 0 {
+        if effectiveStep != 0 {
+            switcherViewModel.moveSelection(by: effectiveStep)
+        }
+    }
+
+    /// Fallback `CGEventTap` `.scrollWheel` handler for trackpad two-finger scroll & standard mice.
+    /// Automatically suppresses echoes within 160ms of a hardware HID `0x02` detent and filters momentum coasting.
+    private func handleSwitcherScrollEvent(
+        delta: Double,
+        isContinuous: Bool,
+        scrollPhase: Int64,
+        momentumPhase: Int64
+    ) {
+        let now = CFAbsoluteTimeGetCurrent()
+
+        switcherLock.lock()
+        let reversed = _reverseWheelDirectionFlag
+        let stepDelta = scrollQuantizer.handleCGScrollEvent(
+            delta: delta,
+            isContinuous: isContinuous,
+            scrollPhase: scrollPhase,
+            momentumPhase: momentumPhase,
+            now: now,
+            reverseDirection: reversed
+        )
+        switcherLock.unlock()
+
+        if stepDelta != 0 {
             Task { @MainActor [weak self] in
-                self?.switcherViewModel.moveSelection(by: stepDirection)
+                self?.switcherViewModel.moveSelection(by: stepDelta)
             }
         }
     }
@@ -618,15 +664,22 @@ public final class AppCoordinator: ObservableObject {
         case KeyCodeNames.escape:
             Task { @MainActor [weak self] in self?.switcherViewModel.dismiss() }
             return true
-        case KeyCodeNames.returnKey, KeyCodeNames.keypadEnter:
+        case KeyCodeNames.returnKey, KeyCodeNames.keypadEnter, KeyCodeNames.space:
             Task { @MainActor [weak self] in self?.switcherViewModel.confirmSelection() }
             return true
         case KeyCodeNames.upArrow:
             Task { @MainActor [weak self] in self?.switcherViewModel.moveSelection(by: -1) }
             return true
-        case KeyCodeNames.downArrow:
+        case KeyCodeNames.downArrow, KeyCodeNames.tab:
             Task { @MainActor [weak self] in self?.switcherViewModel.moveSelection(by: 1) }
             return true
+        case 18, 19, 20, 21, 23, 22, 26, 28, 25: // Digit keys 1...9 for instant jump
+            let digitMap: [UInt16: Int] = [18: 0, 19: 1, 20: 2, 21: 3, 23: 4, 22: 5, 26: 6, 28: 7, 25: 8]
+            if let idx = digitMap[keyCode] {
+                Task { @MainActor [weak self] in self?.switcherViewModel.selectAndConfirm(index: idx) }
+                return true
+            }
+            return false
         default:
             return false
         }

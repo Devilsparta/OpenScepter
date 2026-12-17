@@ -3,7 +3,7 @@ import Combine
 import OpenScepterCore
 import SwiftUI
 
-/// Non-activating cursor-side dark frosted-glass Arc Wheel Carousel panel
+/// Non-activating cursor-side dark frosted-glass 3D Drum Arc Wheel Carousel panel
 /// for independent Desktop Window switching (short-press wheel) and AI Session switching (long-press wheel).
 public final class SwitcherPanel: NSPanel {
     public override var canBecomeKey: Bool { false }
@@ -14,8 +14,8 @@ public final class SwitcherPanel: NSPanel {
     private var cancellables = Set<AnyCancellable>()
     private var outsideClickMonitor: Any?
 
-    private let panelWidth: CGFloat = 446
-    private let panelHeight: CGFloat = 516
+    private let panelWidth: CGFloat = 468
+    private let panelHeight: CGFloat = 536
 
     @MainActor
     public init(viewModel: SwitcherViewModel) {
@@ -96,7 +96,7 @@ public final class SwitcherPanel: NSPanel {
         alphaValue = 0
         orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
+            ctx.duration = 0.16
             self.animator().alphaValue = 1.0
         }
 
@@ -137,18 +137,34 @@ public final class SwitcherPanel: NSPanel {
     }
 }
 
-// MARK: - Cursor-Side Dark Frosted Glass Arc Wheel Carousel
+// MARK: - Stable Identity Carousel Entry
+
+private struct ArcCarouselEntry: Identifiable {
+    enum Payload {
+        case window(DesktopWindowItem)
+        case session(AgentSessionItem)
+    }
+
+    let id: String
+    let index: Int
+    let payload: Payload
+}
+
+// MARK: - Cursor-Side Dark Frosted Glass 3D Drum Arc Wheel Carousel
 
 struct ArcWheelCarouselView: View {
     @ObservedObject var viewModel: SwitcherViewModel
     @State private var pulseRunningGlow = false
+    @State private var hoveredEntryID: String?
 
-    private let cardWidth: CGFloat = 356
-    private let cardHeight: CGFloat = 74
+    private let panelWidth: CGFloat = 468
+    private let panelHeight: CGFloat = 536
+    private let cardWidth: CGFloat = 358
+    private let cardHeight: CGFloat = 76
 
     var body: some View {
         ZStack {
-            // 1. Subtle glowing vertical arc guide rail on the cursor anchor side
+            // 1. Velocity-reactive crescent guide rail with rotating ticks & traveling specular sheen
             arcGuideRail
 
             // 2. Top minimal mode badge pill (pure single-mode indicator, zero tabs)
@@ -158,17 +174,14 @@ struct ArcWheelCarouselView: View {
                 Spacer()
             }
 
-            // 3. Stacked -3...+3 arc cards centered on selectedIndex
+            // 3. True 3D cylindrical drum cards with stable item identities
             if viewModel.currentItemCount == 0 {
                 emptyArcCard
             } else {
                 arcCardsLayer
-                    .offset(y: boundaryBounceOffset)
             }
         }
-        .frame(width: 446, height: 516)
-        .animation(.spring(response: 0.22, dampingFraction: 0.84), value: viewModel.selectedIndex)
-        .animation(.spring(response: 0.16, dampingFraction: 0.62), value: viewModel.boundaryBounceDirection)
+        .frame(width: panelWidth, height: panelHeight)
         .onAppear {
             withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
                 pulseRunningGlow = true
@@ -176,52 +189,148 @@ struct ArcWheelCarouselView: View {
         }
     }
 
-    private var boundaryBounceOffset: CGFloat {
-        switch viewModel.boundaryBounceDirection {
-        case -1: return 11
-        case 1: return -11
-        default: return 0
-        }
-    }
-
-    // MARK: - Glowing Arc Guide Rail
+    // MARK: - Velocity-Reactive Crescent Guide Rail
 
     private var arcGuideRail: some View {
         let isRight = (viewModel.expandSide == .right)
+        let scrollPos = viewModel.scrollPosition
+        let velocity = viewModel.scrollVelocity
+        let entrance = viewModel.entranceProgress
+
         return Canvas { context, size in
             let midY = size.height / 2.0
-            let anchorX: CGFloat = isRight ? 18 : (size.width - 18)
-            let curveApexX: CGFloat = isRight ? 46 : (size.width - 46)
+            let topY: CGFloat = 52
+            let botY: CGFloat = size.height - 52
+            let anchorX: CGFloat = isRight ? 20 : (size.width - 20)
+            let controlX: CGFloat = isRight ? 54 : (size.width - 54)
+
+            let p0 = CGPoint(x: anchorX, y: topY)
+            let p1 = CGPoint(x: controlX, y: midY)
+            let p2 = CGPoint(x: anchorX, y: botY)
+
+            func quadPoint(_ t: CGFloat) -> CGPoint {
+                let u = 1.0 - t
+                let x = u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x
+                let y = u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y
+                return CGPoint(x: x, y: y)
+            }
+
+            func quadNormal(_ t: CGFloat) -> CGVector {
+                let dx = 2 * (1 - t) * (p1.x - p0.x) + 2 * t * (p2.x - p1.x)
+                let dy = 2 * (1 - t) * (p1.y - p0.y) + 2 * t * (p2.y - p1.y)
+                let len = max(0.001, hypot(dx, dy))
+                let sign: CGFloat = isRight ? 1.0 : -1.0
+                return CGVector(dx: sign * (dy / len), dy: -sign * (dx / len))
+            }
 
             var arcPath = Path()
-            arcPath.move(to: CGPoint(x: anchorX, y: 54))
-            arcPath.addQuadCurve(
-                to: CGPoint(x: anchorX, y: size.height - 54),
-                control: CGPoint(x: curveApexX, y: midY)
-            )
+            arcPath.move(to: p0)
+            arcPath.addQuadCurve(to: p2, control: p1)
 
-            let gradient = Gradient(stops: [
+            // Base luminous arc rail
+            let baseGradient = Gradient(stops: [
                 .init(color: Color.white.opacity(0.0), location: 0.0),
-                .init(color: Color.white.opacity(0.24), location: 0.28),
-                .init(color: OSTheme.brandOrange.opacity(0.85), location: 0.50),
-                .init(color: Color.white.opacity(0.24), location: 0.72),
+                .init(color: Color.white.opacity(0.18 * entrance), location: 0.24),
+                .init(color: OSTheme.brandOrange.opacity(0.86 * entrance), location: 0.50),
+                .init(color: Color.white.opacity(0.18 * entrance), location: 0.76),
                 .init(color: Color.white.opacity(0.0), location: 1.0)
             ])
 
             context.stroke(
                 arcPath,
-                with: .linearGradient(
-                    gradient,
-                    startPoint: CGPoint(x: anchorX, y: 54),
-                    endPoint: CGPoint(x: anchorX, y: size.height - 54)
-                ),
+                with: .linearGradient(baseGradient, startPoint: p0, endPoint: p2),
                 style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
             )
 
-            // Center focal diamond/dot on the arc apex
-            let apexX = (anchorX + curveApexX) / 2.0
-            let dotRect = CGRect(x: apexX - 4, y: midY - 4, width: 8, height: 8)
-            context.fill(Path(ellipseIn: dotRect), with: .color(OSTheme.brandOrange))
+            // Fine rotating wheel detent tick marks along the crescent rail
+            let tickSpacing = 0.075
+            let fractional = scrollPos - floor(scrollPos)
+            let tickPhase = CGFloat(fractional) * tickSpacing
+            var tVal: CGFloat = 0.14 - tickPhase
+            while tVal <= 0.88 {
+                if tVal >= 0.10 && tVal <= 0.90 {
+                    let pt = quadPoint(tVal)
+                    let norm = quadNormal(tVal)
+                    let distFromMid = abs(tVal - 0.5)
+                    let fade = max(0.0, 1.0 - distFromMid / 0.42)
+                    let tickLen: CGFloat = (distFromMid < 0.05) ? 7.5 : 4.5
+
+                    var tick = Path()
+                    tick.move(to: CGPoint(x: pt.x - norm.dx * 1.5, y: pt.y - norm.dy * 1.5))
+                    tick.addLine(to: CGPoint(x: pt.x - norm.dx * (1.5 + tickLen), y: pt.y - norm.dy * (1.5 + tickLen)))
+                    context.stroke(
+                        tick,
+                        with: .color(
+                            distFromMid < 0.06
+                                ? OSTheme.brandOrange.opacity(0.85 * Double(fade) * entrance)
+                                : Color.white.opacity(0.28 * Double(fade) * entrance)
+                        ),
+                        style: StrokeStyle(lineWidth: distFromMid < 0.06 ? 1.5 : 1.0, lineCap: .round)
+                    )
+                }
+                tVal += tickSpacing
+            }
+
+            // Velocity-reactive traveling specular sheen comet along the arc
+            let speedNorm = min(1.0, abs(velocity) / 14.0)
+            if speedNorm > 0.02 {
+                let cometShift = CGFloat(max(-0.24, min(0.24, -velocity * 0.015)))
+                let cometCenter = max(0.16, min(0.84, 0.50 + cometShift))
+                let halfSpan = CGFloat(0.08 + 0.12 * speedNorm)
+                let tStart = max(0.05, cometCenter - halfSpan)
+                let tEnd = min(0.95, cometCenter + halfSpan)
+
+                var sheenPath = Path()
+                let steps = 16
+                for i in 0...steps {
+                    let frac = CGFloat(i) / CGFloat(steps)
+                    let pt = quadPoint(tStart + (tEnd - tStart) * frac)
+                    if i == 0 { sheenPath.move(to: pt) } else { sheenPath.addLine(to: pt) }
+                }
+
+                let sheenGradient = Gradient(stops: [
+                    .init(color: OSTheme.brandOrange.opacity(0.0), location: 0.0),
+                    .init(color: Color.white.opacity(0.85 * speedNorm), location: 0.5),
+                    .init(color: OSTheme.brandOrange.opacity(0.0), location: 1.0)
+                ])
+                context.stroke(
+                    sheenPath,
+                    with: .linearGradient(sheenGradient, startPoint: quadPoint(tStart), endPoint: quadPoint(tEnd)),
+                    style: StrokeStyle(lineWidth: 3.4 + CGFloat(speedNorm * 1.4), lineCap: .round)
+                )
+            }
+
+            // Center focal amber diamond + soft outer halo on arc apex
+            let apex = quadPoint(0.5)
+            let haloRadius: CGFloat = 9.0 + CGFloat(speedNorm * 3.5)
+            let haloRect = CGRect(
+                x: apex.x - haloRadius,
+                y: apex.y - haloRadius,
+                width: haloRadius * 2,
+                height: haloRadius * 2
+            )
+            context.fill(
+                Path(ellipseIn: haloRect),
+                with: .radialGradient(
+                    Gradient(colors: [
+                        OSTheme.brandOrange.opacity((0.52 + 0.28 * speedNorm) * entrance),
+                        OSTheme.brandOrange.opacity(0.0)
+                    ]),
+                    center: apex,
+                    startRadius: 1,
+                    endRadius: haloRadius
+                )
+            )
+
+            let diamondHalf: CGFloat = 4.5
+            var diamond = Path()
+            diamond.move(to: CGPoint(x: apex.x, y: apex.y - diamondHalf))
+            diamond.addLine(to: CGPoint(x: apex.x + diamondHalf, y: apex.y))
+            diamond.addLine(to: CGPoint(x: apex.x, y: apex.y + diamondHalf))
+            diamond.addLine(to: CGPoint(x: apex.x - diamondHalf, y: apex.y))
+            diamond.closeSubpath()
+            context.fill(diamond, with: .color(OSTheme.brandOrange.opacity(entrance)))
+            context.stroke(diamond, with: .color(Color.white.opacity(0.75 * entrance)), lineWidth: 0.8)
         }
         .allowsHitTesting(false)
     }
@@ -245,7 +354,7 @@ struct ArcWheelCarouselView: View {
                 if viewModel.currentItemCount > 0 {
                     Text("\(viewModel.selectedIndex + 1)/\(viewModel.currentItemCount)")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.55))
+                        .foregroundStyle(Color.white.opacity(0.58))
                 }
             }
             .padding(.horizontal, 12)
@@ -266,94 +375,127 @@ struct ArcWheelCarouselView: View {
 
             if isRight { Spacer() }
         }
-        .padding(.horizontal, 52)
+        .padding(.horizontal, 58)
     }
 
-    // MARK: - 7-Card Arc Stack (-3 ... +3)
+    // MARK: - 3D Cylindrical Drum Carousel Layer (Real Stable Business IDs)
+
+    private var visibleEntries: [ArcCarouselEntry] {
+        let pos = viewModel.scrollPosition
+        switch viewModel.mode {
+        case .windows:
+            return viewModel.windows.enumerated().compactMap { idx, win in
+                guard abs(Double(idx) - pos) <= 3.6 else { return nil }
+                return ArcCarouselEntry(id: "win-\(win.id)", index: idx, payload: .window(win))
+            }
+        case .aiSessions:
+            return viewModel.sessions.enumerated().compactMap { idx, ses in
+                guard abs(Double(idx) - pos) <= 3.6 else { return nil }
+                return ArcCarouselEntry(id: "ses-\(ses.id)", index: idx, payload: .session(ses))
+            }
+        }
+    }
 
     private var arcCardsLayer: some View {
-        let count = viewModel.currentItemCount
-        let selected = min(max(0, viewModel.selectedIndex), max(0, count - 1))
         let isRight = (viewModel.expandSide == .right)
-        let baseShiftX: CGFloat = isRight ? 26 : -26
-
-        // Draw far cards first and center selected card on top (zIndex = 10 - abs(offset))
-        let visibleOffsets: [Int] = (-3...3).filter { offset in
-            let idx = selected + offset
-            return idx >= 0 && idx < count
-        }
+        let baseShiftX: CGFloat = isRight ? 30 : -30
+        let tuckSign: CGFloat = isRight ? -1.0 : 1.0
+        let entrance = viewModel.entranceProgress
+        let fan = 0.28 + 0.72 * entrance
+        let anchor: UnitPoint = isRight ? .leading : .trailing
+        let introSlideX: CGFloat = (isRight ? -18.0 : 18.0) * CGFloat(1.0 - entrance)
 
         return ZStack {
-            ForEach(visibleOffsets, id: \.self) { offset in
-                let idx = selected + offset
-                let absOffset = abs(offset)
-                let scale = cardScale(for: absOffset)
-                let opacity = cardOpacity(for: absOffset)
-                let tuckSign: CGFloat = isRight ? -1.0 : 1.0
-                let dx = baseShiftX + tuckSign * CGFloat(absOffset) * 20.0
-                let dy = CGFloat(offset) * 74.0
+            ForEach(visibleEntries) { entry in
+                let u = Double(entry.index) - viewModel.scrollPosition
+                let absU = abs(u)
+                let theta = max(-1.28, min(1.28, u * 0.35))
 
-                cardView(at: idx, isCenter: offset == 0)
-                    .scaleEffect(scale, anchor: isRight ? .leading : .trailing)
-                    .opacity(opacity)
+                // 3D cylindrical drum projection
+                let dy = CGFloat(sin(theta) * 214.0 * fan + viewModel.boundaryBumpOffset)
+                let arcDepth = (1.0 - cos(theta)) * 126.0
+                let dx = baseShiftX + introSlideX + tuckSign * CGFloat(arcDepth)
+
+                // Continuous focus weight (0...1), scale, opacity & optical DOF blur
+                let focusWeight = max(0.0, 1.0 - absU)
+                let scale = CGFloat(max(0.68, cos(theta * 0.76)))
+                    * CGFloat(0.90 + 0.10 * entrance)
+                    * CGFloat(1.0 + 0.022 * focusWeight)
+
+                let baseOpacity: Double = {
+                    if absU <= 2.7 {
+                        return max(0.24, 1.0 - (absU / 2.7) * 0.76)
+                    } else {
+                        return 0.24 * max(0.0, 1.0 - (absU - 2.7) / 0.9)
+                    }
+                }()
+                let finalOpacity = baseOpacity * (0.25 + 0.75 * entrance)
+                let dofBlur = CGFloat(max(0.0, (absU - 0.32) * 0.95))
+                let isHovered = (hoveredEntryID == entry.id)
+
+                cardContent(for: entry, focusWeight: focusWeight, isHovered: isHovered)
+                    .scaleEffect(scale, anchor: anchor)
+                    .rotation3DEffect(
+                        .degrees(-u * 13.0 * fan),
+                        axis: (x: 1, y: 0, z: 0),
+                        anchor: anchor,
+                        perspective: 0.50
+                    )
+                    .rotation3DEffect(
+                        .degrees(Double(tuckSign) * min(absU, 3.0) * 3.2),
+                        axis: (x: 0, y: 1, z: 0),
+                        anchor: anchor,
+                        perspective: 0.65
+                    )
+                    .blur(radius: dofBlur)
+                    .opacity(finalOpacity)
                     .offset(x: dx, y: dy)
-                    .zIndex(Double(10 - absOffset))
+                    .zIndex(100.0 - absU * 10.0)
+                    .onHover { inside in
+                        hoveredEntryID = inside ? entry.id : (hoveredEntryID == entry.id ? nil : hoveredEntryID)
+                    }
                     .onTapGesture {
-                        viewModel.selectedIndex = idx
-                        viewModel.confirmSelection()
+                        viewModel.selectAndConfirm(index: entry.index)
                     }
             }
         }
     }
 
-    private func cardScale(for absOffset: Int) -> CGFloat {
-        switch absOffset {
-        case 0: return 1.0
-        case 1: return 0.89
-        case 2: return 0.79
-        default: return 0.70
-        }
-    }
-
-    private func cardOpacity(for absOffset: Int) -> Double {
-        switch absOffset {
-        case 0: return 1.0
-        case 1: return 0.72
-        case 2: return 0.45
-        default: return 0.20
-        }
-    }
-
     @ViewBuilder
-    private func cardView(at index: Int, isCenter: Bool) -> some View {
-        switch viewModel.mode {
-        case .windows:
-            if index < viewModel.windows.count {
-                desktopWindowArcCard(window: viewModel.windows[index], isCenter: isCenter)
-            }
-        case .aiSessions:
-            if index < viewModel.sessions.count {
-                aiSessionArcCard(session: viewModel.sessions[index], isCenter: isCenter)
-            }
+    private func cardContent(
+        for entry: ArcCarouselEntry,
+        focusWeight: Double,
+        isHovered: Bool
+    ) -> some View {
+        switch entry.payload {
+        case .window(let window):
+            desktopWindowArcCard(window: window, focusWeight: focusWeight, isHovered: isHovered)
+        case .session(let session):
+            aiSessionArcCard(session: session, focusWeight: focusWeight, isHovered: isHovered)
         }
     }
 
     // MARK: - Window Card
 
-    private func desktopWindowArcCard(window: DesktopWindowItem, isCenter: Bool) -> some View {
-        arcCardShell(isCenter: isCenter) {
+    private func desktopWindowArcCard(
+        window: DesktopWindowItem,
+        focusWeight: Double,
+        isHovered: Bool
+    ) -> some View {
+        arcCardShell(focusWeight: focusWeight, isHovered: isHovered) {
             HStack(spacing: 13) {
                 windowAppIcon(for: window)
+                    .scaleEffect(1.0 + 0.05 * focusWeight)
 
                 VStack(alignment: .leading, spacing: 3.5) {
                     Text(window.windowTitle)
                         .font(.system(size: 15.5, weight: .bold))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(Color.white.opacity(0.84 + 0.16 * focusWeight))
                         .lineLimit(1)
 
                     Text(window.appName)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.64))
+                        .foregroundStyle(Color.white.opacity(0.56 + 0.14 * focusWeight))
                         .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -384,15 +526,20 @@ struct ArcWheelCarouselView: View {
 
     // MARK: - AI Session Card
 
-    private func aiSessionArcCard(session: AgentSessionItem, isCenter: Bool) -> some View {
-        arcCardShell(isCenter: isCenter) {
+    private func aiSessionArcCard(
+        session: AgentSessionItem,
+        focusWeight: Double,
+        isHovered: Bool
+    ) -> some View {
+        arcCardShell(focusWeight: focusWeight, isHovered: isHovered) {
             HStack(spacing: 13) {
                 platformIconBadge(for: session.platform)
+                    .scaleEffect(1.0 + 0.05 * focusWeight)
 
                 VStack(alignment: .leading, spacing: 3.5) {
                     Text(session.title)
                         .font(.system(size: 15.5, weight: .bold))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(Color.white.opacity(0.84 + 0.16 * focusWeight))
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
@@ -401,7 +548,7 @@ struct ArcWheelCarouselView: View {
                             : "\(session.platform.displayName) · \(session.workspaceName)"
                         Text(subLabel)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.64))
+                            .foregroundStyle(Color.white.opacity(0.56 + 0.14 * focusWeight))
                             .lineLimit(1)
 
                         Text("·")
@@ -410,7 +557,7 @@ struct ArcWheelCarouselView: View {
 
                         Text(relativeTimeString(from: session.lastModified))
                             .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.54))
+                            .foregroundStyle(Color.white.opacity(0.48 + 0.12 * focusWeight))
                             .lineLimit(1)
                             .fixedSize()
                     }
@@ -479,13 +626,23 @@ struct ArcWheelCarouselView: View {
         }
     }
 
-    // MARK: - Dark Frosted Card Shell
+    // MARK: - Continuous Focus-Interpolated Dark Frosted Card Shell
 
     private func arcCardShell<Content: View>(
-        isCenter: Bool,
+        focusWeight: Double,
+        isHovered: Bool,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        content()
+        let clampedFocus = min(1.0, max(0.0, focusWeight))
+        let hoverBoost = isHovered ? 0.16 : 0.0
+        let glow = min(1.0, clampedFocus + hoverBoost)
+
+        let bgRed = (20.0 + 10.0 * glow) / 255.0
+        let bgGreen = (22.0 + 10.0 * glow) / 255.0
+        let bgBlue = (30.0 + 11.0 * glow) / 255.0
+        let bgOpacity = 0.76 + 0.14 * clampedFocus + (isHovered ? 0.04 : 0.0)
+
+        return content()
             .padding(.horizontal, 14)
             .frame(width: cardWidth, height: cardHeight, alignment: .leading)
             .background(
@@ -493,9 +650,19 @@ struct ArcWheelCarouselView: View {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .fill(.ultraThinMaterial)
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(Color(red: bgRed, green: bgGreen, blue: bgBlue).opacity(bgOpacity))
+                    // Subtle warm amber internal top sheen as card rolls into center focus
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .fill(
-                            Color(red: 22 / 255, green: 24 / 255, blue: 32 / 255)
-                                .opacity(isCenter ? 0.88 : 0.78)
+                            LinearGradient(
+                                colors: [
+                                    OSTheme.brandOrange.opacity(0.11 * clampedFocus),
+                                    Color.white.opacity(0.04 * glow),
+                                    Color.clear
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
                         )
                 }
             )
@@ -503,32 +670,33 @@ struct ArcWheelCarouselView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .strokeBorder(
-                        isCenter
-                            ? AnyShapeStyle(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(0.62),
-                                        OSTheme.brandOrange.opacity(0.78),
-                                        Color.white.opacity(0.28)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            : AnyShapeStyle(Color.white.opacity(0.14)),
-                        lineWidth: isCenter ? 1.5 : 1.0
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.13 + 0.52 * glow),
+                                OSTheme.brandOrange.opacity(0.05 + 0.80 * clampedFocus),
+                                Color.white.opacity(0.10 + 0.22 * glow)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.0 + 0.65 * clampedFocus
                     )
             )
             .shadow(
-                color: isCenter ? Color.black.opacity(0.42) : Color.black.opacity(0.22),
-                radius: isCenter ? 22 : 10,
-                y: isCenter ? 10 : 4
+                color: OSTheme.brandOrange.opacity(0.24 * clampedFocus),
+                radius: CGFloat(4.0 + 14.0 * clampedFocus),
+                y: CGFloat(2.0 + 4.0 * clampedFocus)
+            )
+            .shadow(
+                color: Color.black.opacity(0.20 + 0.26 * clampedFocus),
+                radius: CGFloat(10.0 + 14.0 * clampedFocus),
+                y: CGFloat(4.0 + 6.0 * clampedFocus)
             )
             .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
     private var emptyArcCard: some View {
-        arcCardShell(isCenter: true) {
+        arcCardShell(focusWeight: 1.0, isHovered: false) {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 13, style: .continuous)

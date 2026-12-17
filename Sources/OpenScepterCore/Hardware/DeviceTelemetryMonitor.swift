@@ -241,6 +241,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     public static let productID: Int = 0x8001
     public static let vendorUsagePage: Int = 0xFF00
     public static let vendorUsage: Int = 0x01
+    public static let v2MouseWheelReportID: UInt8 = 0x02
     public static let v2ReportID: UInt8 = 0x03
     public static let v2KeyGestureReportID: UInt8 = 0x04
     public static let v2ProtocolVersion: UInt8 = 0x02
@@ -259,6 +260,14 @@ public final class DeviceTelemetryMonitor: ObservableObject {
 
     /// Fires on the main thread whenever a Protocol v2 `Report ID 0x04` hardware button gesture arrives.
     public var onHardwareGesture: ((ScepterKeyGestureEvent) -> Void)?
+
+    /// Thread-safe fast gate checked directly on the IOHID callback thread before parsing `Report ID 0x02`.
+    /// When `false` (switcher hidden), `0x02` mouse/wheel reports are ignored with 0% idle overhead.
+    public var isWheelCaptureActive: (() -> Bool)?
+
+    /// Fires on the main thread with a strictly normalized hardware wheel detent step (`+1` down, `-1` up)
+    /// extracted from Protocol v2 `Report ID 0x02` while `isWheelCaptureActive?() == true`.
+    public var onHardwareWheelStep: ((Int) -> Void)?
 
     /// Called after the official client is gracefully terminated so `AppCoordinator` can
     /// re-verify `HotkeyInterceptor` and `AudioDeviceManager`.
@@ -633,6 +642,38 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         }
 
         return nil
+    }
+
+    /// Parses Protocol v2 HID Report ID 0x02 (Mouse + Wheel) and extracts a strictly normalized
+    /// physical wheel detent step: `+1` for rolling down (next item), `-1` for rolling up (previous item),
+    /// or `nil` if the report is not a wheel detent (e.g. touchpad X/Y movement with wheel == 0, or report 0x03/0x04).
+    public static func parseV2WheelDetent(reportID: UInt32, rawBytes: [UInt8]) -> Int? {
+        if reportID == UInt32(v2ReportID) || reportID == UInt32(v2KeyGestureReportID) {
+            return nil
+        }
+        if reportID == 0 && rawBytes.first != v2MouseWheelReportID {
+            return nil
+        }
+
+        let wheelRaw: Int8
+        if (reportID == UInt32(v2MouseWheelReportID) || reportID == 0),
+           rawBytes.count >= 7,
+           rawBytes[0] == v2MouseWheelReportID {
+            // Form A: 8-byte report with leading 0x02 report ID [0x02, buttons, xLo, xHi, yLo, yHi, wheelInt8, panInt8?]
+            wheelRaw = Int8(bitPattern: rawBytes[6])
+        } else if reportID == UInt32(v2MouseWheelReportID),
+                  rawBytes.first != v2MouseWheelReportID,
+                  rawBytes.count >= 6 {
+            // Form B: 7-byte report with leading report ID stripped by macOS IOHID [buttons, xLo, xHi, yLo, yHi, wheelInt8, panInt8?]
+            wheelRaw = Int8(bitPattern: rawBytes[5])
+        } else {
+            return nil
+        }
+
+        guard wheelRaw != 0 else {
+            return nil
+        }
+        return wheelRaw < 0 ? 1 : -1
     }
 
     /// Builds a 19-byte read-only Protocol v2 HID query frame (op = `0x01` Read).
@@ -1084,6 +1125,19 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     }
 
     private func handleHIDInputReport(reportID: UInt32, bytes: [UInt8]) {
+        // 0. Report ID 0x02: Protocol v2 Mouse + Wheel composite report.
+        // Checked first with zero idle overhead when switcher is hidden; never falls through to 0x03 telemetry.
+        if reportID == UInt32(Self.v2MouseWheelReportID)
+            || (reportID == 0 && bytes.first == Self.v2MouseWheelReportID) {
+            if isWheelCaptureActive?() == true,
+               let step = Self.parseV2WheelDetent(reportID: reportID, rawBytes: bytes) {
+                DispatchQueue.main.async {
+                    self.onHardwareWheelStep?(step)
+                }
+            }
+            return
+        }
+
         // 1. Report ID 0x04: Protocol v2 Hardware Button Gesture Stream
         if reportID == UInt32(Self.v2KeyGestureReportID) || bytes.first == Self.v2KeyGestureReportID {
             let normalized: [UInt8] = (bytes.first == Self.v2KeyGestureReportID)

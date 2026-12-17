@@ -649,6 +649,45 @@ struct KeyBindingPageView: View {
                     }
 
                     if ctrl != .touch {
+                        if ctrl == .wheel {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "dial.medium.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(OSTheme.brandOrange)
+                                    Text("滚轮步进与方向")
+                                        .font(.system(size: 12.5, weight: .bold))
+                                        .foregroundStyle(OSTheme.inkPrimary)
+                                }
+
+                                Text("硬件 HID 1:1 刻度直连：滚轮每拨动 1 格严格切换 1 个会话/窗口（自动免疫系统滚轮加速度）")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(OSTheme.inkSecondary)
+                                    .lineSpacing(2.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                Toggle("反转切换面板滚轮方向", isOn: Binding(
+                                    get: { configStore.config.reverseSwitcherWheelDirection },
+                                    set: { newValue in
+                                        configStore.update { $0.reverseSwitcherWheelDirection = newValue }
+                                        coordinator.applyConfiguration()
+                                    }
+                                ))
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .tint(OSTheme.brandOrange)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(OSTheme.inkPrimary)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
+                            )
+                        }
+
                         if ctrl == .keyB || ctrl == .keyC {
                             HStack(alignment: .top, spacing: 8) {
                                 Text("💡")

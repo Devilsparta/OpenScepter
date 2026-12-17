@@ -37,8 +37,14 @@ public final class SwitcherViewModel: ObservableObject {
     @Published public var windows: [DesktopWindowItem] = []
     @Published public var selectedIndex: Int = 0
     @Published public var isLoading: Bool = false
-    /// Non-zero briefly (`-1` top edge, `+1` bottom edge) to drive rubber-band boundary bounce.
+    /// Non-zero briefly (`-1` top edge, `+1` bottom edge) to indicate edge bounce direction.
     @Published public var boundaryBounceDirection: Int = 0
+
+    // v1.2.0 Continuous 120Hz 3D drum physics state (auto-sleeps at 0% idle CPU when settled)
+    @Published public private(set) var scrollPosition: Double = 0.0
+    @Published public private(set) var scrollVelocity: Double = 0.0
+    @Published public private(set) var entranceProgress: Double = 1.0
+    @Published public private(set) var boundaryBumpOffset: Double = 0.0
 
     /// True while the overlay was invoked via wheel `.longStart` and the wheel is still held down.
     @Published public private(set) var openedViaWheelHold: Bool = false
@@ -49,10 +55,22 @@ public final class SwitcherViewModel: ObservableObject {
     public var onSelectWindow: ((DesktopWindowItem) -> Void)?
     public var onDismiss: (() -> Void)?
 
+    public var isPhysicsRunning: Bool {
+        physicsTimer != nil
+    }
+
     private var hasUserMovedSelection: Bool = false
     private var bounceResetTask: Task<Void, Never>?
+    private var boundaryVelocity: Double = 0.0
+    private var lastPhysicsTickTime: CFAbsoluteTime = 0
+    nonisolated(unsafe) private var physicsTimer: Timer?
 
     public init() {}
+
+    deinit {
+        physicsTimer?.invalidate()
+        physicsTimer = nil
+    }
 
     public var currentItemCount: Int {
         switch mode {
@@ -80,7 +98,8 @@ public final class SwitcherViewModel: ObservableObject {
         mode: SwitcherMode,
         openedViaWheelHold: Bool = false,
         initialWindows: [DesktopWindowItem]? = nil,
-        initialSessions: [AgentSessionItem]? = nil
+        initialSessions: [AgentSessionItem]? = nil,
+        animateEntrance: Bool = true
     ) {
         self.mode = mode
         self.openedViaWheelHold = openedViaWheelHold
@@ -113,6 +132,18 @@ public final class SwitcherViewModel: ObservableObject {
                 self.reloadData()
             }
         }
+
+        self.scrollPosition = Double(self.selectedIndex)
+        self.scrollVelocity = 0.0
+        self.boundaryBumpOffset = 0.0
+        self.boundaryVelocity = 0.0
+        self.entranceProgress = animateEntrance ? 0.0 : 1.0
+
+        if animateEntrance {
+            ensurePhysicsRunning()
+        } else {
+            stopPhysicsTimer()
+        }
     }
 
     public static func defaultInitialIndex(for mode: SwitcherMode, count: Int) -> Int {
@@ -136,9 +167,12 @@ public final class SwitcherViewModel: ObservableObject {
                     self.windows = foundWindows
                     self.isLoading = false
                     if !self.hasUserMovedSelection {
-                        self.selectedIndex = Self.defaultInitialIndex(for: .windows, count: foundWindows.count)
+                        let initial = Self.defaultInitialIndex(for: .windows, count: foundWindows.count)
+                        self.selectedIndex = initial
+                        self.scrollPosition = Double(initial)
                     } else {
                         self.clampSelection()
+                        self.ensurePhysicsRunning()
                     }
                 }
             case .aiSessions:
@@ -149,8 +183,10 @@ public final class SwitcherViewModel: ObservableObject {
                     self.isLoading = false
                     if !self.hasUserMovedSelection {
                         self.selectedIndex = 0
+                        self.scrollPosition = 0.0
                     } else {
                         self.clampSelection()
+                        self.ensurePhysicsRunning()
                     }
                 }
             }
@@ -159,17 +195,21 @@ public final class SwitcherViewModel: ObservableObject {
 
     public func dismiss() {
         guard isVisible else { return }
+        stopPhysicsTimer()
         isVisible = false
         openedViaWheelHold = false
         didScrollWhileHoldingWheel = false
         hasUserMovedSelection = false
         boundaryBounceDirection = 0
+        scrollVelocity = 0.0
+        boundaryBumpOffset = 0.0
+        boundaryVelocity = 0.0
         bounceResetTask?.cancel()
         bounceResetTask = nil
         onDismiss?()
     }
 
-    /// Moves selection by `delta` (`+1` down, `-1` up) with edge bounce feedback.
+    /// Moves selection by `delta` (`+1` down, `-1` up) with smooth 3D drum spring tracking and edge bounce impulse.
     /// Marks `didScrollWhileHoldingWheel = true` if the wheel is currently held from `.longStart`.
     public func moveSelection(by delta: Int) {
         guard delta != 0 else { return }
@@ -194,6 +234,18 @@ public final class SwitcherViewModel: ObservableObject {
         } else {
             selectedIndex = target
         }
+
+        ensurePhysicsRunning()
+    }
+
+    /// Selects a specific item by index (e.g. click or number shortcut 1...9) and confirms immediately.
+    public func selectAndConfirm(index: Int) {
+        let count = currentItemCount
+        guard index >= 0 && index < count else { return }
+        hasUserMovedSelection = true
+        selectedIndex = index
+        scrollPosition = Double(index)
+        confirmSelection()
     }
 
     /// Handles release of the scroll wheel button (`.longEnd`) when the switcher was opened by `.longStart`:
@@ -235,6 +287,80 @@ public final class SwitcherViewModel: ObservableObject {
         }
     }
 
+    // MARK: - 120Hz Continuous Drum Physics Stepper (Zero Idle CPU)
+
+    /// Advances the continuous drum physics simulation by `dt` seconds.
+    /// Exposed publicly so unit tests can deterministically step and verify convergence, velocity, and boundary bounce.
+    public func stepPhysics(dt: Double) {
+        let clampedDt = min(max(dt, 1.0 / 240.0), 0.05)
+        let target = Double(selectedIndex)
+
+        // 1. Exponential spring tracking for continuous scrollPosition
+        let alpha = 1.0 - exp(-20.0 * clampedDt)
+        let prevPos = scrollPosition
+        let nextPos = prevPos + (target - prevPos) * alpha
+
+        // 2. Smoothed instantaneous angular velocity for dynamic arc guide sheen
+        let rawVel = (nextPos - prevPos) / clampedDt
+        let velDecay = exp(-14.0 * clampedDt)
+        let nextVel = scrollVelocity * velDecay + rawVel * (1.0 - velDecay)
+
+        // 3. Smooth fan-out entrance progress (0.0 -> 1.0)
+        let nextEntrance = entranceProgress + (1.0 - entranceProgress) * (1.0 - exp(-16.0 * clampedDt))
+
+        // 4. Underdamped spring-damper boundary bump (stiffness=320, damping=22, clamped to [-18, 18])
+        let stiffness = 320.0
+        let damping = 22.0
+        let accel = -stiffness * boundaryBumpOffset - damping * boundaryVelocity
+        boundaryVelocity += accel * clampedDt
+        let nextBump = min(18.0, max(-18.0, boundaryBumpOffset + boundaryVelocity * clampedDt))
+
+        // 5. Auto-sleep gate: snap cleanly to rest and stop timer (0% idle CPU)
+        if abs(target - nextPos) < 0.0015
+            && abs(nextVel) < 0.01
+            && (1.0 - nextEntrance) < 0.002
+            && abs(nextBump) < 0.08
+            && abs(boundaryVelocity) < 0.5 {
+            scrollPosition = target
+            scrollVelocity = 0.0
+            entranceProgress = 1.0
+            boundaryBumpOffset = 0.0
+            boundaryVelocity = 0.0
+            stopPhysicsTimer()
+            return
+        }
+
+        scrollPosition = nextPos
+        scrollVelocity = nextVel
+        entranceProgress = nextEntrance
+        boundaryBumpOffset = nextBump
+    }
+
+    private func ensurePhysicsRunning() {
+        guard isVisible else { return }
+        guard physicsTimer == nil else { return }
+        lastPhysicsTickTime = CFAbsoluteTimeGetCurrent()
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isVisible else {
+                    self?.stopPhysicsTimer()
+                    return
+                }
+                let now = CFAbsoluteTimeGetCurrent()
+                let dt = max(1.0 / 240.0, now - self.lastPhysicsTickTime)
+                self.lastPhysicsTickTime = now
+                self.stepPhysics(dt: dt)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        physicsTimer = timer
+    }
+
+    private func stopPhysicsTimer() {
+        physicsTimer?.invalidate()
+        physicsTimer = nil
+    }
+
     private func clampSelection() {
         let count = currentItemCount
         if count == 0 {
@@ -246,6 +372,10 @@ public final class SwitcherViewModel: ObservableObject {
 
     private func triggerBoundaryBounce(direction: Int) {
         boundaryBounceDirection = direction
+        // Top edge (direction == -1) bumps downward (+240), bottom edge (direction == +1) bumps upward (-240)
+        let impulse: Double = (direction < 0) ? 240.0 : -240.0
+        boundaryVelocity = min(360.0, max(-360.0, boundaryVelocity + impulse))
+
         bounceResetTask?.cancel()
         bounceResetTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 140_000_000)

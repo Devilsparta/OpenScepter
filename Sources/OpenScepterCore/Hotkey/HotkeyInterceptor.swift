@@ -45,8 +45,10 @@ public final class HotkeyInterceptor: ObservableObject {
 
     /// Switcher overlay hooks: checked with zero allocations on every `.scrollWheel` event.
     public var isSwitcherActive: (() -> Bool)?
-    /// Receives vertical scroll wheel delta when the Switcher overlay is visible.
+    /// Receives vertical scroll wheel delta when the Switcher overlay is visible (legacy 2-arg hook).
     public var onSwitcherScrollDelta: ((Double, Bool) -> Void)?
+    /// Receives full scroll event metadata `(delta, isContinuous, scrollPhase, momentumPhase)` while Switcher is visible.
+    public var onSwitcherScrollEvent: ((Double, Bool, Int64, Int64) -> Void)?
     /// Receives keyDown events while Switcher overlay is visible; return `true` to consume.
     public var onSwitcherKeyDown: ((UInt16) -> Bool)?
 
@@ -519,6 +521,9 @@ public final class HotkeyInterceptor: ObservableObject {
             } else {
                 delta = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
             }
+            let scrollPhase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+            let momentumPhase = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+            onSwitcherScrollEvent?(delta, isContinuous, scrollPhase, momentumPhase)
             onSwitcherScrollDelta?(delta, isContinuous)
             return nil
         }
