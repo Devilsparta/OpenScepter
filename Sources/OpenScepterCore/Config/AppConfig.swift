@@ -291,10 +291,18 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     // ASR settings
     public var asrProvider: ASRProviderType
+    public var preferAppleNativeASR: Bool
     public var volcengineEndpoint: String
     public var volcengineResourceId: String
     public var appleSpeechLocale: String
     public var customVocabulary: [String]
+
+    public static let defaultBuiltInVocabulary: [String] = [
+        "Antigravity", "Playwriter", "Codex", "Claude Code", "Cursor",
+        "OpenScepter", "WhisPrompt", "DeepSeek", "切应用", "窗口切换",
+        "会话切换", "大模型会话", "流式跳字", "智能嘴替", "MCP",
+        "Skill", "Agent", "Prompt", "GitHub", "Melos"
+    ]
 
     // LLM Mouthpiece settings
     public var llmBaseURL: String
@@ -320,10 +328,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         selectedMicrophoneUID: String? = nil,
         preferredMicrophoneKeyword: String = "WhisPrompt",
         asrProvider: ASRProviderType = .volcengine,
+        preferAppleNativeASR: Bool = false,
         volcengineEndpoint: String = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
         volcengineResourceId: String = "volc.seedasr.sauc.duration",
         appleSpeechLocale: String = "zh-CN",
-        customVocabulary: [String] = [],
+        customVocabulary: [String] = AppConfig.defaultBuiltInVocabulary,
         llmBaseURL: String = "https://api.deepseek.com",
         llmModel: String = "deepseek-chat",
         llmDisableThinking: Bool = true,
@@ -349,6 +358,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.selectedMicrophoneUID = selectedMicrophoneUID
         self.preferredMicrophoneKeyword = preferredMicrophoneKeyword
         self.asrProvider = asrProvider
+        self.preferAppleNativeASR = preferAppleNativeASR
         self.volcengineEndpoint = volcengineEndpoint
         self.volcengineResourceId = volcengineResourceId
         self.appleSpeechLocale = appleSpeechLocale
@@ -390,10 +400,12 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.selectedMicrophoneUID = try c.decodeIfPresent(String.self, forKey: .selectedMicrophoneUID)
         self.preferredMicrophoneKeyword = try c.decodeIfPresent(String.self, forKey: .preferredMicrophoneKeyword) ?? d.preferredMicrophoneKeyword
         self.asrProvider = try c.decodeIfPresent(ASRProviderType.self, forKey: .asrProvider) ?? d.asrProvider
+        self.preferAppleNativeASR = try c.decodeIfPresent(Bool.self, forKey: .preferAppleNativeASR) ?? false
         self.volcengineEndpoint = try c.decodeIfPresent(String.self, forKey: .volcengineEndpoint) ?? d.volcengineEndpoint
         self.volcengineResourceId = try c.decodeIfPresent(String.self, forKey: .volcengineResourceId) ?? d.volcengineResourceId
         self.appleSpeechLocale = try c.decodeIfPresent(String.self, forKey: .appleSpeechLocale) ?? d.appleSpeechLocale
-        self.customVocabulary = try c.decodeIfPresent([String].self, forKey: .customVocabulary) ?? d.customVocabulary
+        let decodedVocab = try c.decodeIfPresent([String].self, forKey: .customVocabulary) ?? []
+        self.customVocabulary = decodedVocab.isEmpty ? Self.defaultBuiltInVocabulary : decodedVocab
         self.llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? d.llmBaseURL
         self.llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? d.llmModel
         self.llmDisableThinking = try c.decodeIfPresent(Bool.self, forKey: .llmDisableThinking) ?? d.llmDisableThinking
@@ -425,9 +437,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
             )
         case .wheel:
             return ButtonGestureBindings(
-                single: .aiSessionSwitcher,
-                double: .windowSwitcher,
-                longPress: .none
+                single: .windowSwitcher,
+                double: .none,
+                longPress: .aiSessionSwitcher
             )
         }
     }
@@ -520,12 +532,17 @@ public final class ConfigStore: ObservableObject {
     @Published public var credentials: CredentialsConfig
 
     public let baseDirectory: URL
+    public let whisPromptSupportDirectory: URL
     public var configFileURL: URL { baseDirectory.appendingPathComponent("config.json") }
     public var credentialsFileURL: URL { baseDirectory.appendingPathComponent("credentials.json") }
 
     private let fileManager: FileManager
 
-    public init(baseDirectory: URL? = nil, fileManager: FileManager = .default) {
+    public init(
+        baseDirectory: URL? = nil,
+        whisPromptSupportDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) {
         self.fileManager = fileManager
         if let baseDirectory {
             self.baseDirectory = baseDirectory
@@ -534,6 +551,7 @@ public final class ConfigStore: ObservableObject {
                 ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
             self.baseDirectory = appSupport.appendingPathComponent("OpenScepter", isDirectory: true)
         }
+        self.whisPromptSupportDirectory = whisPromptSupportDirectory ?? VocabularyCorrector.defaultWhisPromptSupportDirectory
 
         self.config = AppConfig()
         self.credentials = CredentialsConfig()
@@ -542,10 +560,11 @@ public final class ConfigStore: ObservableObject {
 
     public func load() {
         let decoder = JSONDecoder()
+        var didMigrate = false
+        let hadExistingConfigFile = fileManager.fileExists(atPath: configFileURL.path)
 
         if let data = try? Data(contentsOf: configFileURL),
            var decoded = try? decoder.decode(AppConfig.self, from: data) {
-            var didMigrate = false
             // Smooth migration from v0.1/v0.2 legacy keyword to match real hardware "WhisPrompt Mic Stream".
             if decoded.preferredMicrophoneKeyword == "WhisPrompt Microphone" {
                 decoded.preferredMicrophoneKeyword = "WhisPrompt"
@@ -557,9 +576,25 @@ public final class ConfigStore: ObservableObject {
                 decoded.llmModel = "deepseek-chat"
                 didMigrate = true
             }
+            // Smooth migration from v0.7.0 wheel default (single=aiSessionSwitcher, double=windowSwitcher, longPress=none)
+            // to v0.8.0 out-of-box default (single=windowSwitcher, double=none, longPress=aiSessionSwitcher).
+            let legacyV070Wheel = ButtonGestureBindings(
+                single: .aiSessionSwitcher,
+                double: .windowSwitcher,
+                longPress: .none
+            )
+            if decoded.bindings(for: .wheel) == legacyV070Wheel {
+                decoded.setBindings(AppConfig.defaultBindings(for: .wheel), for: .wheel)
+                didMigrate = true
+            }
+            if decoded.customVocabulary.isEmpty {
+                decoded.customVocabulary = AppConfig.defaultBuiltInVocabulary
+                didMigrate = true
+            }
             self.config = decoded
-            if didMigrate {
-                saveSilently()
+        } else {
+            if self.config.customVocabulary.isEmpty {
+                self.config.customVocabulary = AppConfig.defaultBuiltInVocabulary
             }
         }
 
@@ -567,9 +602,48 @@ public final class ConfigStore: ObservableObject {
            let decoded = try? decoder.decode(CredentialsConfig.self, from: data) {
             self.credentials = decoded
         }
+
+        // Auto-import approved entries from official WhisPrompt personal vocabulary (read-only, deduplicated).
+        let officialVocab = VocabularyCorrector.loadOfficialPersonalVocabulary(
+            from: whisPromptSupportDirectory,
+            fileManager: fileManager
+        )
+        if !officialVocab.isEmpty {
+            let merged = VocabularyCorrector.mergeVocabulary(
+                base: self.config.customVocabulary,
+                extra: officialVocab
+            )
+            if merged != self.config.customVocabulary {
+                self.config.customVocabulary = merged
+                if hadExistingConfigFile {
+                    didMigrate = true
+                }
+            }
+        }
+
+        // Auto-activate Volcengine Doubao 2.0 when credentials are configured and user has not opted into Apple Native.
+        if reconcileASRProviderWithCredentials() && hadExistingConfigFile {
+            didMigrate = true
+        }
+
+        if didMigrate {
+            saveSilently()
+        }
+    }
+
+    @discardableResult
+    public func reconcileASRProviderWithCredentials() -> Bool {
+        let hasAppKey = !credentials.volcengineAppKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasAccessKey = !credentials.volcengineAccessKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasAppKey && hasAccessKey && !config.preferAppleNativeASR && config.asrProvider != .volcengine {
+            config.asrProvider = .volcengine
+            return true
+        }
+        return false
     }
 
     public func save() throws {
+        _ = reconcileASRProviderWithCredentials()
         try ensureDirectoryExists()
 
         let encoder = JSONEncoder()

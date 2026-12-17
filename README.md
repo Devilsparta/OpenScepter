@@ -29,6 +29,11 @@
 - **Antigravity 等 Chromium 输入框无选区增强 + 无损写回**：
   - 读取 `AXSelectedTextAttribute`；当选区为空且前景应用命中列表（默认包含 `com.google.antigravity`）时，自动完整备份多 UTI 剪贴板 → 合成 `⌘A` → `40ms` → `⌘C` → 捕获整框草稿 → 还原剪贴板；
   - 写回时备份原剪贴板 → 写入结果 → 合成 `⌘V` → `180ms` 后恢复原剪贴板；若权限不足或焦点丢失，顶部胶囊 HUD 保持悬停并提供「复制结果」按钮，绝不丢字。
+- **v0.8.0 原版体验对齐与四大核心升级（开箱即用默认配置 + 光标侧边暗色磨砂弧形滚轮卡片流 + 强前置/防误拉起切换 + 0ms 并行流式跳字）**：
+  - **开箱即用默认配置 + 豆包 2.0 自动优先锁定 + 原版个人词库导入与实时同音纠错（`VocabularyCorrector`）**：出厂滚轮默认绑定 `短按 = 应用窗口切换`、`长按 = 大模型会话切换`（`v0.7.0` 旧默认自动平滑迁移）；配置火山密钥后自动锁定 `volcengine`（新增 `preferAppleNativeASR` 仅在显式选择原生识别时置 `true`）；内置 20 个高频研发热词并只读自动合并原版 `personal-voice-vocabulary.json` 已批准词条，同时注入豆包 2.0 与 Apple 原生 `contextualStrings`，支持 `"误识词=>目标词"` 规则与高频桌面/AI 同音词（如 `大模型绘画 → 大模型会话`、`anti-gravity → Antigravity`）在流式跳字与最终结果上同步实时纠错；
+  - **消除 HID `0x04` 与键盘 `F17~F20` 双通道串台 + 双独立光标侧边暗色磨砂弧形滚轮卡片流**：HID `0xFF00` 在线时静默吞掉键盘通道回声绝不重复触发，纯键盘回退模式按住满 `240ms` 立即弹出 `.longStart`；彻底拆分 `.windows`（默认 MRU 选中 `index = 1` 上一应用实现双击滚轮秒速 `Alt+Tab`，过滤自身/小浮窗/空辅助窗）与 `.aiSessions`（`工作中` 置顶 + 支持「按住拨轮松手即跳」与「长按呼出单击确认」双确认手感）为两个纯粹独立模式，并重构为跟随光标侧边展开的深色磨砂 7 卡圆弧轮盘（`-3...+3` 渐进缩放/透明/发光弧线导轨与边界弹簧回弹）；
+  - **macOS 14+ 强制前置激活 + 严禁 Codex 冷拉起原生客户端 + Antigravity 左侧边栏空间剪枝极速 AX 点击**：统一通过 `NSApp.yieldActivation` + `activateIgnoringOtherApps` + `kAXFrontmostAttribute` 与 `CGWindowID`/标题精准定位多窗口；补齐 Codex `session_meta` 的 `cwd`/`source`，优先激活已打开终端/IDE 窗口，严禁冷启动未运行的 `ChatGPT.app` / `WhisPrompt.app`；Antigravity 支持多窗口直跳及 `maxDepth=28, maxNodes=6000` 右侧主编辑区空间剪枝（`x > winX + 440`）极速左侧边栏点击（`< 15ms`）+ `55ms` 自动 `⌘L` 聚焦；
+  - **0ms 并行零延迟流式采集 + 胶囊实时收音麦克风与引擎微标 + `AXWebArea` 精准过滤**：白瓷聆听胶囊实时显示当前收音设备（`🎙 手持端麦` / `🎧 <设备名>`）与识别引擎（`豆包2.0` / `原生识别`）；`FocusTextBridge` 排除 `AXWebArea` 及 `height > 240pt` 容器回退至屏幕底部居中黄金视线处（`visibleFrame.minY + 72pt`）；已授权麦克风时第 `0ms` 同步启动 `AudioCaptureService` 写入 FIFO `AsyncStream` 队列并与 WebSocket 握手并行，首字跳出更跟手。
 - **v0.7.0 3D 按键修正 + 输入框上方流式字幕 HUD + 全按键自由改键 + 滚轮大模型会话切换（原生攻克 Antigravity！）**：
   - **3D 舞台 `按键 A / B / C` 映射修正（`ABC` 零交叉布局）**：修正 WebGL2 舞台 `PART_NAMES`（`A=按键1`、`B=按键2`、`C=按键3`）、法线与聚焦镜头预设，并采用 1:1 零交叉五组引线布局（左：`按键 B / 按键 C`；右：`按键 A / 滚轮 / 触控板`）；
   - **焦点输入框正上方实时流式字幕 HUD + 严格 FIFO 音频帧管线**：自动查询焦点输入框屏幕坐标（AX 左上角 → AppKit 左下角）并将胶囊 HUD 精准悬浮在输入框正上方 `14pt`（空间不足自动下翻、不可读时优雅回退至 Dock 上方 `54pt`），采用 `HUDTextFormatter.slidingTail` 实时跳字尾窗、明确目标宽度防 `320pt` 初次裁切、`AsyncStream` 严格 FIFO 音频帧发送及火山 ASR 低延迟参数（`end_window_size=600`、`force_to_speech_time=500`）；

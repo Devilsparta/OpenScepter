@@ -64,9 +64,9 @@ struct V070FeaturesTests {
             longPress: .none
         ))
         #expect(defaultCfg.bindings(for: .wheel) == ButtonGestureBindings(
-            single: .aiSessionSwitcher,
-            double: .windowSwitcher,
-            longPress: .none
+            single: .windowSwitcher,
+            double: .none,
+            longPress: .aiSessionSwitcher
         ))
 
         // Customize & round-trip JSON
@@ -97,8 +97,9 @@ struct V070FeaturesTests {
         #expect(migrated.bindings(for: .buttonA).double == .none)
         #expect(migrated.bindings(for: .buttonB) == ButtonGestureBindings())
         #expect(migrated.bindings(for: .buttonC) == ButtonGestureBindings())
-        #expect(migrated.bindings(for: .wheel).single == .aiSessionSwitcher)
-        #expect(migrated.bindings(for: .wheel).double == .windowSwitcher)
+        #expect(migrated.bindings(for: .wheel).single == .windowSwitcher)
+        #expect(migrated.bindings(for: .wheel).double == .none)
+        #expect(migrated.bindings(for: .wheel).longPress == .aiSessionSwitcher)
     }
 
     @Test("CustomKeyShortcut formats keycap badges and CGEventFlags accurately")
@@ -149,13 +150,13 @@ struct V070FeaturesTests {
         let bLong = router.handle(event: ScepterKeyGestureEvent(button: .buttonB, gesture: .longStart, sequence: 2), bindings: bindings)
         #expect(bLong == [.postShortcut(.commandL)])
 
-        // 2. Pure switcher wheel `.trigger` must NOT arm pre-roll; single opens AI switcher, double opens Window switcher
+        // 2. Pure switcher wheel `.trigger` must NOT arm pre-roll; single opens Window switcher, longStart opens AI switcher
         let wTrig = router.handle(event: ScepterKeyGestureEvent(button: .wheel, gesture: .trigger, sequence: 3), bindings: bindings)
         #expect(wTrig.isEmpty)
         let wSingle = router.handle(event: ScepterKeyGestureEvent(button: .wheel, gesture: .single, sequence: 4), bindings: bindings)
-        #expect(wSingle == [.openAISessionSwitcher])
-        let wDouble = router.handle(event: ScepterKeyGestureEvent(button: .wheel, gesture: .double, sequence: 5), bindings: bindings)
-        #expect(wDouble == [.openWindowSwitcher])
+        #expect(wSingle == [.openWindowSwitcher])
+        let wLong = router.handle(event: ScepterKeyGestureEvent(button: .wheel, gesture: .longStart, sequence: 5), bindings: bindings)
+        #expect(wLong == [.openAISessionSwitcher])
 
         // 3. Button C has voiceDictation on single tap -> `.trigger` DOES arm pre-roll, single toggles start & finish!
         let cTrig = router.handle(event: ScepterKeyGestureEvent(button: .buttonC, gesture: .trigger, sequence: 6), bindings: bindings)
@@ -232,14 +233,14 @@ struct V070FeaturesTests {
         let visibleCardTop = belowFrame.maxY - bleed.top
         #expect(abs(visibleCardTop - (topInput.minY - 14)) < 0.5)
 
-        // Fallback when anchorRect is nil -> 54pt above visibleFrame.minY (Dock)
+        // Fallback when anchorRect is nil -> 72pt above visibleFrame.minY (golden sightline above bottom composer)
         let fallbackFrame = HUDAnchorPlacement.computePanelFrame(
             panelSize: panelSize,
             anchorRect: nil,
             visibleFrame: visible,
             bleed: bleed
         )
-        #expect(abs((fallbackFrame.minY + bleed.bottom) - (visible.minY + 54)) < 0.5)
+        #expect(abs((fallbackFrame.minY + bleed.bottom) - (visible.minY + 72)) < 0.5)
     }
 
     // MARK: - 4. AI Session Discovery (SQLite Antigravity, Codex JSONL, Claude Code JSONL) & Activator Title Matching

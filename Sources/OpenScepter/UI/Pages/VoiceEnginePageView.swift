@@ -75,6 +75,7 @@ struct VoiceEnginePageView: View {
         return Button {
             withAnimation(.easeInOut(duration: 0.18)) {
                 configStore.config.asrProvider = provider
+                configStore.config.preferAppleNativeASR = (provider == .appleNative)
             }
             coordinator.saveConfiguration()
         } label: {
@@ -392,7 +393,7 @@ struct VoiceEnginePageView: View {
             appKey: configStore.credentials.volcengineAppKey,
             accessKey: configStore.credentials.volcengineAccessKey,
             resourceId: configStore.config.volcengineResourceId,
-            hotwords: configStore.config.customVocabulary
+            hotwords: VocabularyCorrector.hotwords(from: configStore.config.customVocabulary)
         )
 
         Task {

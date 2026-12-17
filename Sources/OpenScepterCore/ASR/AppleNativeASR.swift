@@ -23,6 +23,7 @@ public enum AppleNativeASRError: LocalizedError {
 /// Accepts the same 16kHz Int16 Mono PCM frames produced by `AudioCaptureService`.
 public final class AppleNativeASR: ASRProvider {
     private let localeIdentifier: String
+    private let contextualStrings: [String]
 
     private let lock = NSLock()
     private var recognizer: SFSpeechRecognizer?
@@ -32,8 +33,9 @@ public final class AppleNativeASR: ASRProvider {
     private var finalContinuation: CheckedContinuation<String, Error>?
     private var terminalResult: Result<String, Error>?
 
-    public init(localeIdentifier: String = "zh-CN") {
+    public init(localeIdentifier: String = "zh-CN", contextualStrings: [String] = []) {
         self.localeIdentifier = localeIdentifier
+        self.contextualStrings = contextualStrings
     }
 
     public static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
@@ -66,6 +68,9 @@ public final class AppleNativeASR: ASRProvider {
 
         let audioRequest = SFSpeechAudioBufferRecognitionRequest()
         audioRequest.shouldReportPartialResults = true
+        if !contextualStrings.isEmpty {
+            audioRequest.contextualStrings = contextualStrings
+        }
         if #available(macOS 13.0, *) {
             audioRequest.addsPunctuation = true
         }

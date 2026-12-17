@@ -33,7 +33,7 @@ public enum HUDAnchorPlacement {
     ///   (horizontally centered on `anchorRect.midX` and clamped inside `visibleFrame.insetBy(dx: 12, dy: 12)`).
     ///   If insufficient room exists above `anchorRect`, flips to 14pt below `anchorRect.minY`.
     /// - When `anchorRect` is `nil`: places the visible card horizontally centered on `visibleFrame`,
-    ///   54pt above `visibleFrame.minY` (comfortably above the Dock).
+    ///   72pt above `visibleFrame.minY` (golden sightline right above Antigravity / IDE bottom composers).
     public static func computePanelFrame(
         panelSize: CGSize,
         anchorRect: NSRect?,
@@ -41,7 +41,7 @@ public enum HUDAnchorPlacement {
         bleed: BleedInsets = BleedInsets(),
         verticalGap: CGFloat = 14,
         screenPadding: CGFloat = 12,
-        fallbackDockOffset: CGFloat = 54
+        fallbackDockOffset: CGFloat = 72
     ) -> NSRect {
         let safeBounds = visibleFrame.insetBy(dx: screenPadding, dy: screenPadding)
         let cardWidth = max(1, panelSize.width - bleed.horizontal * 2)

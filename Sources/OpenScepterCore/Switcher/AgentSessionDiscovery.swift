@@ -1,5 +1,7 @@
+import ApplicationServices
 import Cocoa
 import CoreGraphics
+import Darwin
 import Foundation
 import SQLite3
 
@@ -38,6 +40,7 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
     public let preview: String
     public let workspaceName: String
     public let workspacePath: String
+    public let source: String
     public let lastModified: Date
     public let isRunning: Bool
     public let windowPID: pid_t?
@@ -49,6 +52,7 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
         preview: String = "",
         workspaceName: String = "",
         workspacePath: String = "",
+        source: String = "",
         lastModified: Date = Date(),
         isRunning: Bool = false,
         windowPID: pid_t? = nil
@@ -60,6 +64,7 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
         self.preview = preview
         self.workspaceName = workspaceName
         self.workspacePath = workspacePath
+        self.source = source
         self.lastModified = lastModified
         self.isRunning = isRunning
         self.windowPID = windowPID
@@ -98,9 +103,12 @@ public enum AgentSessionDiscovery {
         (NSHomeDirectory() as NSString).appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
     public static let defaultCodexIndexPath: String =
         (NSHomeDirectory() as NSString).appendingPathComponent(".codex/session_index.jsonl")
+    public static let defaultCodexSessionsDir: String =
+        (NSHomeDirectory() as NSString).appendingPathComponent(".codex/sessions")
     public static let defaultClaudeProjectsDir: String =
         (NSHomeDirectory() as NSString).appendingPathComponent(".claude/projects")
     public static let cursorBundleIdentifier = "com.todesktop.230313mzl4w4u92"
+    public static let openScepterBundleIdentifier = "com.openscepter.app"
 
     // MARK: - 1. Antigravity (Native Read-Only SQLite3)
 
@@ -171,10 +179,23 @@ public enum AgentSessionDiscovery {
         return items
     }
 
-    // MARK: - 2. Codex (`~/.codex/session_index.jsonl`)
+    // MARK: - 2. Codex (`~/.codex/session_index.jsonl` + `~/.codex/sessions` `session_meta`)
+
+    public struct CodexSessionMeta: Equatable, Sendable {
+        public let sessionId: String
+        public let cwd: String
+        public let source: String
+
+        public init(sessionId: String, cwd: String, source: String) {
+            self.sessionId = sessionId
+            self.cwd = cwd
+            self.source = source
+        }
+    }
 
     public static func discoverCodexSessions(
         indexPath: String = defaultCodexIndexPath,
+        sessionsDir: String = defaultCodexSessionsDir,
         limit: Int = 16
     ) -> [AgentSessionItem] {
         guard let content = try? String(contentsOfFile: indexPath, encoding: .utf8) else {
@@ -199,6 +220,7 @@ public enum AgentSessionDiscovery {
             let updatedAtStr = obj["updated_at"] as? String ?? ""
             let updatedAt = parseFlexibleDate(updatedAtStr) ?? Date(timeIntervalSince1970: 0)
             let cwd = (obj["cwd"] as? String) ?? ""
+            let source = (obj["source"] as? String) ?? ""
             let wsName = cwd.isEmpty ? "" : (cwd as NSString).lastPathComponent
 
             let item = AgentSessionItem(
@@ -208,6 +230,7 @@ public enum AgentSessionDiscovery {
                 preview: "",
                 workspaceName: wsName,
                 workspacePath: cwd,
+                source: source,
                 lastModified: updatedAt,
                 isRunning: false
             )
@@ -221,7 +244,7 @@ public enum AgentSessionDiscovery {
             }
         }
 
-        return dedupedByID.values
+        var topItems = dedupedByID.values
             .sorted { lhs, rhs in
                 if lhs.item.lastModified != rhs.item.lastModified {
                     return lhs.item.lastModified > rhs.item.lastModified
@@ -230,6 +253,105 @@ public enum AgentSessionDiscovery {
             }
             .prefix(max(1, limit))
             .map(\.item)
+
+        // Enrich missing workspacePath / source from `~/.codex/sessions/**/rollout-*.jsonl` first-line `session_meta`.
+        let neededIDs = Set(topItems.filter { $0.workspacePath.isEmpty || $0.source.isEmpty }.map(\.sessionId))
+        if !neededIDs.isEmpty {
+            let metaMap = loadCodexSessionMetaMap(sessionsDir: sessionsDir, targetIDs: neededIDs)
+            if !metaMap.isEmpty {
+                topItems = topItems.map { item in
+                    guard let meta = metaMap[item.sessionId] else { return item }
+                    let resolvedCWD = item.workspacePath.isEmpty ? meta.cwd : item.workspacePath
+                    let resolvedWS = resolvedCWD.isEmpty ? item.workspaceName : (resolvedCWD as NSString).lastPathComponent
+                    let resolvedSource = item.source.isEmpty ? meta.source : item.source
+                    return AgentSessionItem(
+                        sessionId: item.sessionId,
+                        platform: item.platform,
+                        title: item.title,
+                        preview: item.preview,
+                        workspaceName: resolvedWS,
+                        workspacePath: resolvedCWD,
+                        source: resolvedSource,
+                        lastModified: item.lastModified,
+                        isRunning: item.isRunning,
+                        windowPID: item.windowPID
+                    )
+                }
+            }
+        }
+
+        return topItems
+    }
+
+    /// Scans recent Codex rollout JSONL files under `sessionsDir` and parses line-1 `session_meta`
+    /// to enrich `cwd` and `source` (`"cli"` / `"vscode"`).
+    public static func loadCodexSessionMetaMap(
+        sessionsDir: String = defaultCodexSessionsDir,
+        targetIDs: Set<String>
+    ) -> [String: CodexSessionMeta] {
+        guard !targetIDs.isEmpty else { return [:] }
+        let fm = FileManager.default
+        let rootURL = URL(fileURLWithPath: sessionsDir, isDirectory: true)
+        guard fm.fileExists(atPath: rootURL.path) else { return [:] }
+
+        var matchedURLs: [URL] = []
+        if let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let fileURL as URL in enumerator {
+                guard fileURL.pathExtension == "jsonl" else { continue }
+                let name = fileURL.lastPathComponent
+                if targetIDs.contains(where: { name.contains($0) }) {
+                    matchedURLs.append(fileURL)
+                    if matchedURLs.count >= targetIDs.count * 2 { break }
+                }
+            }
+        }
+
+        var result: [String: CodexSessionMeta] = [:]
+        for url in matchedURLs {
+            if let meta = parseCodexSessionMetaFirstLine(from: url) {
+                result[meta.sessionId] = meta
+            }
+        }
+        return result
+    }
+
+    public static func parseCodexSessionMetaFirstLine(from url: URL) -> CodexSessionMeta? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 16_384),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        guard let firstLineSub = text.split(whereSeparator: \.isNewline).first else {
+            return nil
+        }
+        let line = firstLineSub.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.hasPrefix("{"),
+              let lineData = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+            return nil
+        }
+
+        let payload = (obj["payload"] as? [String: Any]) ?? obj
+        let sid = (payload["id"] as? String)
+            ?? (payload["session_id"] as? String)
+            ?? (obj["id"] as? String)
+            ?? ""
+        guard !sid.isEmpty else { return nil }
+
+        let cwd = ((payload["cwd"] as? String) ?? (obj["cwd"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = ((payload["source"] as? String)
+            ?? (payload["thread_source"] as? String)
+            ?? (obj["source"] as? String)
+            ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return CodexSessionMeta(sessionId: sid, cwd: cwd, source: source)
     }
 
     // MARK: - 3. Claude Code (`~/.claude/projects/<slug>/*.jsonl`)
@@ -458,7 +580,23 @@ public enum AgentSessionDiscovery {
         let runningApps = Dictionary(
             uniqueKeysWithValues: NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) }
         )
-        let ignoredOwners: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center", "SystemUIServer"]
+        let ignoredOwners: Set<String> = [
+            "Window Server", "Dock", "Control Center", "Notification Center", "SystemUIServer", "OpenScepter"
+        ]
+
+        // Cache AX window metadata per PID when Accessibility is trusted so we can resolve real
+        // window titles even without Screen Recording TCC and reject untitled empty auxiliary windows.
+        let axTrusted = AXIsProcessTrusted()
+        var axWindowCache: [pid_t: [AXWindowDescriptor]] = [:]
+
+        func axWindows(for pid: pid_t) -> [AXWindowDescriptor] {
+            if let cached = axWindowCache[pid] {
+                return cached
+            }
+            let fetched = fetchAXWindowDescriptors(for: pid)
+            axWindowCache[pid] = fetched
+            return fetched
+        }
 
         var results: [DesktopWindowItem] = []
         var seenKeys = Set<String>()
@@ -473,14 +611,23 @@ public enum AgentSessionDiscovery {
             let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
             guard alpha > 0.01 else { continue }
 
+            var cgBounds = CGRect.zero
             if let boundsDict = info[kCGWindowBounds as String] as? [String: Any] {
+                let x = (boundsDict["X"] as? Double) ?? 0
+                let y = (boundsDict["Y"] as? Double) ?? 0
                 let w = (boundsDict["Width"] as? Double) ?? 0
                 let h = (boundsDict["Height"] as? Double) ?? 0
-                guard w >= 80, h >= 60 else { continue }
+                guard w >= 140, h >= 140 else { continue }
+                cgBounds = CGRect(x: x, y: y, width: w, height: h)
+            } else {
+                continue
             }
 
             let app = runningApps[pidNum]
             let bundleID = app?.bundleIdentifier ?? ""
+            if bundleID == openScepterBundleIdentifier {
+                continue
+            }
             if let excludingBundleID, !excludingBundleID.isEmpty, bundleID == excludingBundleID {
                 continue
             }
@@ -492,9 +639,32 @@ public enum AgentSessionDiscovery {
             let rawTitle = ((info[kCGWindowName as String] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let windowNum = CGWindowID((info[kCGWindowNumber as String] as? UInt32) ?? 0)
-            let displayTitle = rawTitle.isEmpty ? ownerName : rawTitle
 
-            // Avoid duplicate blank/overlay windows from the same process with identical title
+            var resolvedTitle = rawTitle
+            var isAuxiliaryUntitled = false
+
+            if resolvedTitle.isEmpty && axTrusted {
+                let descriptors = axWindows(for: pidNum)
+                if let matchedAX = matchAXWindow(cgWindowID: windowNum, cgBounds: cgBounds, candidates: descriptors) {
+                    if !matchedAX.title.isEmpty {
+                        resolvedTitle = matchedAX.title
+                    } else if matchedAX.subrole != (kAXStandardWindowSubrole as String) {
+                        isAuxiliaryUntitled = true
+                    }
+                } else if !descriptors.isEmpty {
+                    // This PID exposes real AX windows, yet this layer-0 CGWindow doesn't correspond to any of them
+                    // (typically an invisible helper/auxiliary/overlay surface).
+                    isAuxiliaryUntitled = true
+                }
+            }
+
+            if isAuxiliaryUntitled { continue }
+            // Drop untitled windows owned by non-regular (background/accessory) helper processes.
+            if resolvedTitle.isEmpty && app?.activationPolicy != .regular {
+                continue
+            }
+
+            let displayTitle = resolvedTitle.isEmpty ? (app?.localizedName ?? ownerName) : resolvedTitle
             let dedupeKey = "\(pidNum)|\(displayTitle)"
             if seenKeys.contains(dedupeKey) { continue }
             seenKeys.insert(dedupeKey)
@@ -511,6 +681,90 @@ public enum AgentSessionDiscovery {
         }
 
         return results
+    }
+
+    private struct AXWindowDescriptor {
+        let windowID: CGWindowID?
+        let title: String
+        let subrole: String
+        let frame: CGRect
+    }
+
+    private static func fetchAXWindowDescriptors(for pid: pid_t) -> [AXWindowDescriptor] {
+        let appElement = AXUIElementCreateApplication(pid)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let axWindows = windowsRef as? [AXUIElement] else {
+            return []
+        }
+
+        var descriptors: [AXWindowDescriptor] = []
+        for win in axWindows {
+            var titleRef: CFTypeRef?
+            let title = (AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success
+                ? (titleRef as? String) : nil)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            var subroleRef: CFTypeRef?
+            let subrole = (AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleRef) == .success
+                ? (subroleRef as? String) : nil) ?? ""
+
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            var point = CGPoint.zero
+            var size = CGSize.zero
+            if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
+               AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeRef) == .success,
+               let p = posRef, let s = sizeRef {
+                // swiftlint:disable force_cast
+                _ = AXValueGetValue(p as! AXValue, .cgPoint, &point)
+                _ = AXValueGetValue(s as! AXValue, .cgSize, &size)
+                // swiftlint:enable force_cast
+            }
+            guard size.width >= 140, size.height >= 140 else { continue }
+
+            let wid = resolveCGWindowID(for: win)
+            descriptors.append(
+                AXWindowDescriptor(
+                    windowID: wid,
+                    title: title,
+                    subrole: subrole,
+                    frame: CGRect(origin: point, size: size)
+                )
+            )
+        }
+        return descriptors
+    }
+
+    private static func matchAXWindow(
+        cgWindowID: CGWindowID,
+        cgBounds: CGRect,
+        candidates: [AXWindowDescriptor]
+    ) -> AXWindowDescriptor? {
+        if cgWindowID != 0, let exactID = candidates.first(where: { $0.windowID == cgWindowID }) {
+            return exactID
+        }
+        return candidates.first { cand in
+            abs(cand.frame.origin.x - cgBounds.origin.x) <= 6 &&
+            abs(cand.frame.origin.y - cgBounds.origin.y) <= 6 &&
+            abs(cand.frame.size.width - cgBounds.size.width) <= 8 &&
+            abs(cand.frame.size.height - cgBounds.size.height) <= 8
+        }
+    }
+
+    /// Dynamically resolves `_AXUIElementGetWindow` via `dlsym` to map an `AXUIElement` window
+    /// to its exact `CGWindowID` without linking private symbols directly.
+    public static func resolveCGWindowID(for element: AXUIElement) -> CGWindowID? {
+        typealias AXGetWindowFunc = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else {
+            return nil
+        }
+        let fn = unsafeBitCast(sym, to: AXGetWindowFunc.self)
+        var wid: CGWindowID = 0
+        guard fn(element, &wid) == .success, wid != 0 else {
+            return nil
+        }
+        return wid
     }
 
     // MARK: - Helpers

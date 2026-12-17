@@ -418,10 +418,53 @@ public final class FocusTextBridge {
         return NSRect(x: axOrigin.x, y: appKitY, width: axSize.width, height: axSize.height)
     }
 
+    /// Compact editable AX roles allowed to anchor the floating HUD directly above the input field.
+    /// Explicitly excludes `AXWebArea` so Electron/Chromium full-page views fall back cleanly to the
+    /// bottom-center golden sightline (`visibleFrame.minY + 72pt`).
+    public static let compactInputAnchorRoles: Set<String> = [
+        kAXTextFieldRole as String,
+        kAXTextAreaRole as String,
+        kAXComboBoxRole as String,
+        "AXSearchField"
+    ]
+
+    /// Maximum height (pt) for a focused AX element to qualify as a compact input anchor.
+    public static let maxCompactInputAnchorHeight: CGFloat = 240
+
+    /// Validates that a focused AX element's role and size represent a compact editable input field
+    /// (excluding `AXWebArea` and tall containers with `height > 240pt`), then converts to AppKit coordinates.
+    public static func validatedFocusedInputAnchorRect(
+        role: String?,
+        axOrigin: CGPoint,
+        axSize: CGSize,
+        primaryScreenMaxY: CGFloat
+    ) -> NSRect? {
+        guard let role, compactInputAnchorRoles.contains(role) else {
+            return nil
+        }
+        guard axSize.height <= maxCompactInputAnchorHeight else {
+            return nil
+        }
+        return convertAXRectToAppKit(
+            axOrigin: axOrigin,
+            axSize: axSize,
+            primaryScreenMaxY: primaryScreenMaxY
+        )
+    }
+
     /// Queries the screen bounding rect (in AppKit bottom-left coordinates) of the foreground app's
-    /// focused UI element (`kAXFocusedUIElementAttribute`), returning `nil` if unavailable or anomalous.
+    /// focused UI element (`kAXFocusedUIElementAttribute`), returning `nil` if unavailable,
+    /// non-compact (`AXWebArea` or `height > 240pt`), or anomalous.
     public func queryFocusedElementScreenRect(primaryScreenMaxY: CGFloat? = nil) -> NSRect? {
         guard let focused = copyFocusedAXElement() else { return nil }
+
+        var roleRef: CFTypeRef?
+        let role = (AXUIElementCopyAttributeValue(focused, kAXRoleAttribute as CFString, &roleRef) == .success)
+            ? (roleRef as? String)
+            : nil
+        guard let role, Self.compactInputAnchorRoles.contains(role) else {
+            return nil
+        }
 
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
@@ -452,7 +495,8 @@ public final class FocusTextBridge {
             return nil
         }
 
-        return Self.convertAXRectToAppKit(
+        return Self.validatedFocusedInputAnchorRect(
+            role: role,
             axOrigin: axPoint,
             axSize: axSize,
             primaryScreenMaxY: maxY

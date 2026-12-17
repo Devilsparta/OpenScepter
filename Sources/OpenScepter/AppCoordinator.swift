@@ -55,13 +55,16 @@ public final class AppCoordinator: ObservableObject {
     private var permissionMonitorTimer: Timer?
     private var appActiveObserver: NSObjectProtocol?
     private var isMainConsoleVisible: Bool = false
+    private var cancellables = Set<AnyCancellable>()
 
-    // Thread-safe fast flag & scroll wheel accumulator for CGEventTap callback
+    // Thread-safe fast flags & scroll wheel accumulator for CGEventTap callback
     private let switcherLock = NSLock()
     private var _isSwitcherActiveFlag: Bool = false
+    private var _isHIDTelemetryConnectedFlag: Bool = false
     private var scrollAccumulator: Double = 0
     private var lastScrollStepTime: CFAbsoluteTime = 0
-    private var fallbackKeyDownTimes: [ScepterHardwareButton: CFAbsoluteTime] = [:]
+    private var fallbackHoldTimers: [ScepterHardwareButton: DispatchWorkItem] = [:]
+    private var fallbackDidFireLongStart: Set<ScepterHardwareButton> = []
     private var fallbackPendingSingleTap: [ScepterHardwareButton: DispatchWorkItem] = [:]
     private var fallbackSequence: UInt64 = 10_000
 
@@ -163,6 +166,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func selectASRProvider(_ provider: ASRProviderType) {
         configStore.config.asrProvider = provider
+        configStore.config.preferAppleNativeASR = (provider == .appleNative)
         saveConfiguration()
     }
 
@@ -395,6 +399,17 @@ public final class AppCoordinator: ObservableObject {
             self?.hudViewModel.presentation = .hidden
         }
 
+        // Mirror Protocol v2 HID connection state into lock-protected fast flag for CGEventTap thread
+        telemetryMonitor.$isHIDTelemetryConnected
+            .sink { [weak self] connected in
+                self?.setHIDTelemetryConnectedFlag(connected)
+            }
+            .store(in: &cancellables)
+
+        hotkeyInterceptor.isHIDTelemetryActive = { [weak self] in
+            self?.getHIDTelemetryConnectedFlag() ?? false
+        }
+
         // Switcher overlay lifecycle & closed-loop scroll/key interception
         switcherViewModel.onSelectSession = { [weak self] session in
             guard let self else { return }
@@ -404,7 +419,7 @@ public final class AppCoordinator: ObservableObject {
                 let result = await self.sessionActivator.activate(session: session)
                 if result == .appNotFound {
                     self.hudViewModel.anchorRect = nil
-                    self.hudViewModel.presentation = .toast(message: "正在打开 \(session.platform.displayName)…")
+                    self.hudViewModel.presentation = .toast(message: "该会话所在终端或客户端当前未打开")
                 }
             }
         }
@@ -453,17 +468,30 @@ public final class AppCoordinator: ObservableObject {
         return v
     }
 
-    public func openSwitcher(tab: SwitcherTab) {
+    private func setHIDTelemetryConnectedFlag(_ connected: Bool) {
+        switcherLock.lock()
+        _isHIDTelemetryConnectedFlag = connected
+        switcherLock.unlock()
+    }
+
+    private func getHIDTelemetryConnectedFlag() -> Bool {
+        switcherLock.lock()
+        let v = _isHIDTelemetryConnectedFlag
+        switcherLock.unlock()
+        return v
+    }
+
+    public func openSwitcher(mode: SwitcherMode, openedViaWheelHold: Bool = false) {
         if switcherViewModel.isVisible {
-            if switcherViewModel.activeTab == tab {
+            if switcherViewModel.mode == mode {
                 switcherViewModel.dismiss()
             } else {
-                switcherViewModel.setTab(tab)
+                switcherViewModel.present(mode: mode, openedViaWheelHold: openedViaWheelHold)
             }
             return
         }
         setSwitcherActiveFlag(true)
-        switcherViewModel.present(tab: tab)
+        switcherViewModel.present(mode: mode, openedViaWheelHold: openedViaWheelHold)
     }
 
     private func handleSwitcherScrollDelta(delta: Double, isContinuous: Bool) {
@@ -504,9 +532,6 @@ public final class AppCoordinator: ObservableObject {
         case KeyCodeNames.returnKey, KeyCodeNames.keypadEnter:
             Task { @MainActor [weak self] in self?.switcherViewModel.confirmSelection() }
             return true
-        case KeyCodeNames.tab, KeyCodeNames.leftArrow, KeyCodeNames.rightArrow:
-            Task { @MainActor [weak self] in self?.switcherViewModel.toggleTab() }
-            return true
         case KeyCodeNames.upArrow:
             Task { @MainActor [weak self] in self?.switcherViewModel.moveSelection(by: -1) }
             return true
@@ -518,34 +543,67 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    /// Keyboard-channel fallback for F17(64)/F18(79)/F19(80)/F20(90) when Protocol v2 HID is not driving them.
+    /// Keyboard-channel fallback for F17(64)/F18(79)/F19(80)/F20(90) ONLY when Protocol v2 HID (`0xFF00`)
+    /// is NOT connected. Starts a `holdThresholdMs` (240ms) timer on `keyDown` so `.longStart` fires
+    /// immediately upon reaching hold threshold (without waiting for release), and release only fires `.longEnd`.
     private func handleFallbackHardwareKey(button: ScepterHardwareButton, isDown: Bool) -> Bool {
-        let now = CFAbsoluteTimeGetCurrent()
+        if getHIDTelemetryConnectedFlag() {
+            return true
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let holdSec = Double(self.configStore.config.holdThresholdMs) / 1000.0
+            guard !self.telemetryMonitor.isHIDTelemetryConnected else { return }
+            let holdSec = Double(max(80, self.configStore.config.holdThresholdMs)) / 1000.0
             self.fallbackSequence += 1
             let seq = self.fallbackSequence
 
             if isDown {
-                self.fallbackKeyDownTimes[button] = now
-                self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .trigger, sequence: seq, isSynthetic: true))
+                self.fallbackHoldTimers[button]?.cancel()
+                self.fallbackHoldTimers[button] = nil
+                self.fallbackDidFireLongStart.remove(button)
+
+                self.handleProtocolV2Gesture(
+                    ScepterKeyGestureEvent(button: button, gesture: .trigger, sequence: seq, isSynthetic: true)
+                )
+
+                let holdWork = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.fallbackHoldTimers[button] = nil
+                    self.fallbackDidFireLongStart.insert(button)
+                    self.fallbackSequence += 1
+                    self.handleProtocolV2Gesture(
+                        ScepterKeyGestureEvent(button: button, gesture: .longStart, sequence: self.fallbackSequence, isSynthetic: true)
+                    )
+                }
+                self.fallbackHoldTimers[button] = holdWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + holdSec, execute: holdWork)
             } else {
-                let elapsed = now - (self.fallbackKeyDownTimes[button] ?? now)
-                self.fallbackKeyDownTimes[button] = nil
-                if elapsed >= holdSec {
-                    self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .longStart, sequence: seq, isSynthetic: true))
-                    self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .longEnd, sequence: seq + 1, isSynthetic: true))
+                self.fallbackHoldTimers[button]?.cancel()
+                self.fallbackHoldTimers[button] = nil
+
+                if self.fallbackDidFireLongStart.remove(button) != nil {
+                    self.handleProtocolV2Gesture(
+                        ScepterKeyGestureEvent(button: button, gesture: .longEnd, sequence: seq, isSynthetic: true)
+                    )
                 } else if let pending = self.fallbackPendingSingleTap[button] {
                     pending.cancel()
                     self.fallbackPendingSingleTap[button] = nil
-                    self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .double, sequence: seq, isSynthetic: true))
+                    self.handleProtocolV2Gesture(
+                        ScepterKeyGestureEvent(button: button, gesture: .double, sequence: seq, isSynthetic: true)
+                    )
+                } else if self.switcherViewModel.isVisible
+                    || self.configStore.config.bindings(for: button).double == .none {
+                    self.handleProtocolV2Gesture(
+                        ScepterKeyGestureEvent(button: button, gesture: .single, sequence: seq, isSynthetic: true)
+                    )
                 } else {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self else { return }
                         self.fallbackPendingSingleTap[button] = nil
                         self.fallbackSequence += 1
-                        self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .single, sequence: self.fallbackSequence, isSynthetic: true))
+                        self.handleProtocolV2Gesture(
+                            ScepterKeyGestureEvent(button: button, gesture: .single, sequence: self.fallbackSequence, isSynthetic: true)
+                        )
                     }
                     self.fallbackPendingSingleTap[button] = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
@@ -588,10 +646,10 @@ public final class AppCoordinator: ObservableObject {
         // 2. Closed-loop hardware control while SwitcherPanel is active
         if switcherViewModel.isVisible {
             switch (event.button, event.gesture) {
+            case (.wheel, .longEnd):
+                _ = switcherViewModel.handleWheelLongEnd()
             case (.wheel, .single), (.buttonB, .single):
                 switcherViewModel.confirmSelection()
-            case (.wheel, .double):
-                switcherViewModel.toggleTab()
             case (.buttonC, .single):
                 switcherViewModel.dismiss()
             default:
@@ -604,13 +662,18 @@ public final class AppCoordinator: ObservableObject {
             event: event,
             bindings: cfg.resolvedHardwareBindings()
         )
+        let openedViaWheelHold = (event.button == .wheel && event.gesture == .longStart)
 
         for command in commands {
-            executeV2Command(command, sourceKeyCode: keyCode)
+            executeV2Command(command, sourceKeyCode: keyCode, openedViaWheelHold: openedViaWheelHold)
         }
     }
 
-    private func executeV2Command(_ command: ProtocolV2GestureCommand, sourceKeyCode: UInt16) {
+    private func executeV2Command(
+        _ command: ProtocolV2GestureCommand,
+        sourceKeyCode: UInt16,
+        openedViaWheelHold: Bool = false
+    ) {
         switch command {
         case .armPreRoll(let timeoutSeconds):
             beginPreRoll()
@@ -654,10 +717,10 @@ public final class AppCoordinator: ObservableObject {
             _ = focusBridge.postKeyPress(keyCode: shortcut.keyCode, flags: shortcut.cgEventFlags)
 
         case .openAISessionSwitcher:
-            openSwitcher(tab: .aiSessions)
+            openSwitcher(mode: .aiSessions, openedViaWheelHold: openedViaWheelHold)
 
         case .openWindowSwitcher:
-            openSwitcher(tab: .windows)
+            openSwitcher(mode: .windows, openedViaWheelHold: openedViaWheelHold)
         }
     }
 
@@ -755,7 +818,7 @@ public final class AppCoordinator: ObservableObject {
         refreshIdleMenuBarState()
     }
 
-    // MARK: - Strict FIFO Audio Frame Pipeline
+    // MARK: - Strict FIFO Audio Frame Pipeline (0ms Zero-Latency Buffering)
 
     private func resetAudioSenderPipeline() {
         audioFrameContinuation?.finish()
@@ -764,20 +827,48 @@ public final class AppCoordinator: ObservableObject {
         audioSenderTask = nil
     }
 
-    private func startAudioSenderPipeline(for asr: ASRProvider) -> AsyncStream<Data>.Continuation {
+    private func createAudioFrameBuffer() -> (stream: AsyncStream<Data>, continuation: AsyncStream<Data>.Continuation) {
         resetAudioSenderPipeline()
         var capturedContinuation: AsyncStream<Data>.Continuation!
         let stream = AsyncStream<Data>(bufferingPolicy: .unbounded) { continuation in
             capturedContinuation = continuation
         }
         audioFrameContinuation = capturedContinuation
+        return (stream, capturedContinuation)
+    }
+
+    private func attachAudioSenderPipeline(stream: AsyncStream<Data>, to asr: ASRProvider) {
+        audioSenderTask?.cancel()
         audioSenderTask = Task {
             for await pcmFrame in stream {
                 if Task.isCancelled { break }
                 try? await asr.sendAudioFrame(pcmFrame)
             }
         }
-        return capturedContinuation
+    }
+
+    private func currentMicAndEngineBadge() -> (micLabel: String, isHandsetMic: Bool, engineLabel: String) {
+        let engineLabel = (configStore.config.asrProvider == .volcengine) ? "豆包2.0" : "原生识别"
+        guard let dev = deviceManager.activeDevice else {
+            return ("🎧 默认麦", false, engineLabel)
+        }
+        if dev.isWhisPrompt {
+            return ("🎙 手持端麦", true, engineLabel)
+        }
+        let raw = dev.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortName: String
+        if raw.localizedCaseInsensitiveContains("MacBook")
+            || raw.localizedCaseInsensitiveContains("Built-in")
+            || raw.contains("内置") {
+            shortName = "内置麦"
+        } else if raw.count > 14 {
+            shortName = String(raw.prefix(14)) + "…"
+        } else if raw.isEmpty {
+            shortName = "默认麦"
+        } else {
+            shortName = raw
+        }
+        return ("🎧 \(shortName)", false, engineLabel)
     }
 
     // MARK: - Dictation Flow
@@ -789,52 +880,38 @@ public final class AppCoordinator: ObservableObject {
     ) {
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
-        resetAudioSenderPipeline()
         activeCapturedContext = nil
         activeTargetApp = focusBridge.currentForegroundApp()
-        // Capture & lock focused input field rect for above-input streaming HUD anchoring
+        // Capture & lock focused input field rect (rejects AXWebArea & height > 240 -> bottom golden zone)
         hudViewModel.anchorRect = focusBridge.queryFocusedElementScreenRect()
         menuBarState = .dictation
         telemetryMonitor.setVoiceSleepInhibit(active: true)
 
         let keyName = triggerDisplayLabel(for: sourceKeyCode ?? configStore.config.triggerKeyCode)
         let tapMode = isTapMode ?? configStore.config.swapHoldAndTapActions
-        hudViewModel.presentation = .dictation(partialText: "", keyName: keyName, isTapMode: tapMode)
+        let badge = currentMicAndEngineBadge()
+        let vocab = configStore.config.customVocabulary
+
+        hudViewModel.presentation = .dictation(
+            partialText: "",
+            keyName: keyName,
+            isTapMode: tapMode,
+            micLabel: badge.micLabel,
+            isHandsetMic: badge.isHandsetMic,
+            engineLabel: badge.engineLabel
+        )
 
         let asr = makeASRProvider()
         activeASR = asr
 
-        activeSessionTask = Task { [weak self] in
-            guard let self else { return }
-            let micGranted = await AudioCaptureService.requestMicrophonePermission()
-            self.isMicrophoneAuthorized = micGranted
-            guard micGranted else {
-                self.abortWithError(AudioCaptureError.microphonePermissionDenied.localizedDescription)
-                return
-            }
-
+        // 0ms zero-latency parallel audio capture into FIFO AsyncStream while WebSocket handshakes
+        let (audioStream, frameContinuation) = createAudioFrameBuffer()
+        var audioStartedImmediately = false
+        if AudioCaptureService.authorizationStatus() == .authorized {
+            isMicrophoneAuthorized = true
+            let activeDev = deviceManager.activeDevice
             do {
-                try await asr.startSession(
-                    onPartial: { [weak self] text in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.menuBarState == .dictation else { return }
-                            self.hudViewModel.presentation = .dictation(
-                                partialText: text,
-                                keyName: keyName,
-                                isTapMode: tapMode
-                            )
-                        }
-                    },
-                    onError: { [weak self] err in
-                        Task { @MainActor [weak self] in
-                            self?.abortWithError(err.localizedDescription)
-                        }
-                    }
-                )
-
-                let frameContinuation = self.startAudioSenderPipeline(for: asr)
-                let activeDev = self.deviceManager.activeDevice
-                try self.audioCapture.startStreaming(
+                try audioCapture.startStreaming(
                     deviceUID: activeDev?.uid,
                     deviceName: activeDev?.name,
                     includePreRoll: includePreRoll,
@@ -847,31 +924,100 @@ public final class AppCoordinator: ObservableObject {
                         }
                     }
                 )
+                audioStartedImmediately = true
             } catch {
-                self.abortWithError(error.localizedDescription)
+                abortWithError(error.localizedDescription)
+                return
+            }
+        }
+
+        activeSessionTask = Task { [weak self] in
+            guard let self else { return }
+            if !audioStartedImmediately {
+                let micGranted = await AudioCaptureService.requestMicrophonePermission()
+                self.isMicrophoneAuthorized = micGranted
+                guard micGranted else {
+                    self.abortWithError(AudioCaptureError.microphonePermissionDenied.localizedDescription)
+                    return
+                }
+                let activeDev = self.deviceManager.activeDevice
+                do {
+                    try self.audioCapture.startStreaming(
+                        deviceUID: activeDev?.uid,
+                        deviceName: activeDev?.name,
+                        includePreRoll: includePreRoll,
+                        onFrame: { pcmFrame in
+                            frameContinuation.yield(pcmFrame)
+                        },
+                        onLevel: { [weak self] level in
+                            Task { @MainActor [weak self] in
+                                self?.hudViewModel.pushAudioLevel(level)
+                            }
+                        }
+                    )
+                } catch {
+                    self.abortWithError(error.localizedDescription)
+                    return
+                }
+            }
+
+            do {
+                try await asr.startSession(
+                    onPartial: { [weak self] text in
+                        let corrected = VocabularyCorrector.apply(to: text, vocabulary: vocab)
+                        Task { @MainActor [weak self] in
+                            guard let self, self.menuBarState == .dictation else { return }
+                            self.hudViewModel.presentation = .dictation(
+                                partialText: corrected,
+                                keyName: keyName,
+                                isTapMode: tapMode,
+                                micLabel: badge.micLabel,
+                                isHandsetMic: badge.isHandsetMic,
+                                engineLabel: badge.engineLabel
+                            )
+                        }
+                    },
+                    onError: { [weak self] err in
+                        Task { @MainActor [weak self] in
+                            self?.abortWithError(err.localizedDescription)
+                        }
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                self.attachAudioSenderPipeline(stream: audioStream, to: asr)
+            } catch {
+                if !Task.isCancelled {
+                    self.abortWithError(error.localizedDescription)
+                }
             }
         }
     }
 
     private func finishDictationSession() {
         cancelPreRollTimeoutTimer()
+        let startupTask = activeSessionTask
         audioCapture.stop(flushRemaining: true)
         audioFrameContinuation?.finish()
         audioFrameContinuation = nil
-        let pendingSender = audioSenderTask
-        audioSenderTask = nil
 
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         menuBarState = .processing
         let asr = activeASR
         let targetApp = activeTargetApp ?? focusBridge.currentForegroundApp()
+        let vocab = configStore.config.customVocabulary
         activeASR = nil
 
         activeSessionTask = Task { [weak self] in
             guard let self else { return }
             do {
+                await startupTask?.value
+                let pendingSender = self.audioSenderTask
+                self.audioSenderTask = nil
                 await pendingSender?.value
-                let finalText = (try await asr?.finishSession() ?? "")
+
+                let rawFinal = (try await asr?.finishSession() ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let finalText = VocabularyCorrector.apply(to: rawFinal, vocabulary: vocab)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !finalText.isEmpty else {
                     self.hudViewModel.presentation = .hidden
@@ -907,71 +1053,26 @@ public final class AppCoordinator: ObservableObject {
     ) {
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
-        resetAudioSenderPipeline()
         menuBarState = .mouthpiece
         telemetryMonitor.setVoiceSleepInhibit(active: true)
 
         let keyName = triggerDisplayLabel(for: sourceKeyCode ?? configStore.config.triggerKeyCode)
         let holdMode = isHoldMode ?? configStore.config.swapHoldAndTapActions
         let cfg = configStore.config
+        let badge = currentMicAndEngineBadge()
+        let vocab = cfg.customVocabulary
 
-        activeSessionTask = Task { [weak self] in
-            guard let self else { return }
+        let asr = makeASRProvider()
+        activeASR = asr
 
-            let micGranted = await AudioCaptureService.requestMicrophonePermission()
-            self.isMicrophoneAuthorized = micGranted
-            guard micGranted else {
-                self.abortWithError(AudioCaptureError.microphonePermissionDenied.localizedDescription)
-                return
-            }
-
-            let captured = await self.focusBridge.captureContextForMouthpiece(
-                autoSelectAllEnabled: cfg.autoSelectAllEnabled,
-                autoSelectAllBundleIDs: cfg.autoSelectAllBundleIDs
-            )
-            self.activeCapturedContext = captured
-            self.activeTargetApp = captured.app
-            // Capture & lock focused input field rect after AX prewarm
-            self.hudViewModel.anchorRect = self.focusBridge.queryFocusedElementScreenRect()
-            let capturedCount = captured.sourceText?.count
-
-            self.hudViewModel.presentation = .mouthpieceRecording(
-                appName: captured.app.name,
-                captureScope: captured.captureScope,
-                capturedCharCount: capturedCount,
-                partialInstruction: "",
-                keyName: keyName,
-                isHoldMode: holdMode
-            )
-
-            let asr = self.makeASRProvider()
-            self.activeASR = asr
-
+        // 0ms zero-latency parallel audio capture into FIFO AsyncStream if mic is already authorized
+        let (audioStream, frameContinuation) = createAudioFrameBuffer()
+        var audioStartedImmediately = false
+        if AudioCaptureService.authorizationStatus() == .authorized {
+            isMicrophoneAuthorized = true
+            let activeDev = deviceManager.activeDevice
             do {
-                try await asr.startSession(
-                    onPartial: { [weak self] text in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.menuBarState == .mouthpiece else { return }
-                            self.hudViewModel.presentation = .mouthpieceRecording(
-                                appName: captured.app.name,
-                                captureScope: captured.captureScope,
-                                capturedCharCount: capturedCount,
-                                partialInstruction: text,
-                                keyName: keyName,
-                                isHoldMode: holdMode
-                            )
-                        }
-                    },
-                    onError: { [weak self] err in
-                        Task { @MainActor [weak self] in
-                            self?.abortWithError(err.localizedDescription)
-                        }
-                    }
-                )
-
-                let frameContinuation = self.startAudioSenderPipeline(for: asr)
-                let activeDev = self.deviceManager.activeDevice
-                try self.audioCapture.startStreaming(
+                try audioCapture.startStreaming(
                     deviceUID: activeDev?.uid,
                     deviceName: activeDev?.name,
                     includePreRoll: includePreRoll,
@@ -984,19 +1085,108 @@ public final class AppCoordinator: ObservableObject {
                         }
                     }
                 )
+                audioStartedImmediately = true
             } catch {
-                self.abortWithError(error.localizedDescription)
+                abortWithError(error.localizedDescription)
+                return
+            }
+        }
+
+        activeSessionTask = Task { [weak self] in
+            guard let self else { return }
+
+            if !audioStartedImmediately {
+                let micGranted = await AudioCaptureService.requestMicrophonePermission()
+                self.isMicrophoneAuthorized = micGranted
+                guard micGranted else {
+                    self.abortWithError(AudioCaptureError.microphonePermissionDenied.localizedDescription)
+                    return
+                }
+                let activeDev = self.deviceManager.activeDevice
+                do {
+                    try self.audioCapture.startStreaming(
+                        deviceUID: activeDev?.uid,
+                        deviceName: activeDev?.name,
+                        includePreRoll: includePreRoll,
+                        onFrame: { pcmFrame in
+                            frameContinuation.yield(pcmFrame)
+                        },
+                        onLevel: { [weak self] level in
+                            Task { @MainActor [weak self] in
+                                self?.hudViewModel.pushAudioLevel(level)
+                            }
+                        }
+                    )
+                } catch {
+                    self.abortWithError(error.localizedDescription)
+                    return
+                }
+            }
+
+            let captured = await self.focusBridge.captureContextForMouthpiece(
+                autoSelectAllEnabled: cfg.autoSelectAllEnabled,
+                autoSelectAllBundleIDs: cfg.autoSelectAllBundleIDs
+            )
+            guard !Task.isCancelled else { return }
+            self.activeCapturedContext = captured
+            self.activeTargetApp = captured.app
+            // Capture & lock focused input field rect after AX prewarm
+            self.hudViewModel.anchorRect = self.focusBridge.queryFocusedElementScreenRect()
+            let capturedCount = captured.sourceText?.count
+
+            self.hudViewModel.presentation = .mouthpieceRecording(
+                appName: captured.app.name,
+                captureScope: captured.captureScope,
+                capturedCharCount: capturedCount,
+                partialInstruction: "",
+                keyName: keyName,
+                isHoldMode: holdMode,
+                micLabel: badge.micLabel,
+                isHandsetMic: badge.isHandsetMic,
+                engineLabel: badge.engineLabel
+            )
+
+            do {
+                try await asr.startSession(
+                    onPartial: { [weak self] text in
+                        let corrected = VocabularyCorrector.apply(to: text, vocabulary: vocab)
+                        Task { @MainActor [weak self] in
+                            guard let self, self.menuBarState == .mouthpiece else { return }
+                            self.hudViewModel.presentation = .mouthpieceRecording(
+                                appName: captured.app.name,
+                                captureScope: captured.captureScope,
+                                capturedCharCount: capturedCount,
+                                partialInstruction: corrected,
+                                keyName: keyName,
+                                isHoldMode: holdMode,
+                                micLabel: badge.micLabel,
+                                isHandsetMic: badge.isHandsetMic,
+                                engineLabel: badge.engineLabel
+                            )
+                        }
+                    },
+                    onError: { [weak self] err in
+                        Task { @MainActor [weak self] in
+                            self?.abortWithError(err.localizedDescription)
+                        }
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                self.attachAudioSenderPipeline(stream: audioStream, to: asr)
+            } catch {
+                if !Task.isCancelled {
+                    self.abortWithError(error.localizedDescription)
+                }
             }
         }
     }
 
     private func finishMouthpieceSession() {
         cancelPreRollTimeoutTimer()
+        let startupTask = activeSessionTask
         audioCapture.stop(flushRemaining: true)
         audioFrameContinuation?.finish()
         audioFrameContinuation = nil
-        let pendingSender = audioSenderTask
-        audioSenderTask = nil
 
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         menuBarState = .processing
@@ -1012,6 +1202,7 @@ public final class AppCoordinator: ObservableObject {
         let targetPID = captured.app.processIdentifier
         let capturedCount = captured.sourceText?.count
         let shouldReplaceWholeField = captured.captureScope.shouldReplaceWholeFieldOnWriteBack
+        let vocab = configStore.config.customVocabulary
 
         hudViewModel.presentation = .mouthpieceThinking(
             capturedCharCount: capturedCount,
@@ -1021,8 +1212,14 @@ public final class AppCoordinator: ObservableObject {
         activeSessionTask = Task { [weak self] in
             guard let self else { return }
             do {
+                await startupTask?.value
+                let pendingSender = self.audioSenderTask
+                self.audioSenderTask = nil
                 await pendingSender?.value
-                let instruction = (try await asr?.finishSession() ?? "")
+
+                let rawInstruction = (try await asr?.finishSession() ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let instruction = VocabularyCorrector.apply(to: rawInstruction, vocabulary: vocab)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !instruction.isEmpty else {
                     self.hudViewModel.presentation = .hidden
@@ -1043,7 +1240,7 @@ public final class AppCoordinator: ObservableObject {
                 let context = MouthpieceContext(
                     appName: captured.app.name,
                     appBundleIdentifier: captured.app.bundleIdentifier,
-                    customVocabulary: cfg.customVocabulary,
+                    customVocabulary: VocabularyCorrector.hotwords(from: cfg.customVocabulary),
                     sourceText: captured.sourceText,
                     voiceInstruction: instruction
                 )
@@ -1152,6 +1349,7 @@ public final class AppCoordinator: ObservableObject {
     private func makeASRProvider() -> ASRProvider {
         let cfg = configStore.config
         let creds = configStore.credentials
+        let effectiveHotwords = VocabularyCorrector.hotwords(from: cfg.customVocabulary)
         switch cfg.asrProvider {
         case .volcengine:
             return VolcengineBigModelASR(
@@ -1160,11 +1358,14 @@ public final class AppCoordinator: ObservableObject {
                     appKey: creds.volcengineAppKey,
                     accessKey: creds.volcengineAccessKey,
                     resourceId: cfg.volcengineResourceId,
-                    hotwords: cfg.customVocabulary
+                    hotwords: effectiveHotwords
                 )
             )
         case .appleNative:
-            return AppleNativeASR(localeIdentifier: cfg.appleSpeechLocale)
+            return AppleNativeASR(
+                localeIdentifier: cfg.appleSpeechLocale,
+                contextualStrings: effectiveHotwords
+            )
         }
     }
 }

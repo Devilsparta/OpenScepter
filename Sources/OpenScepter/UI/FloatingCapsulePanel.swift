@@ -5,14 +5,24 @@ import SwiftUI
 
 public enum HUDPresentation: Equatable {
     case hidden
-    case dictation(partialText: String, keyName: String, isTapMode: Bool)
+    case dictation(
+        partialText: String,
+        keyName: String,
+        isTapMode: Bool,
+        micLabel: String = "🎙 手持端麦",
+        isHandsetMic: Bool = true,
+        engineLabel: String = "豆包2.0"
+    )
     case mouthpieceRecording(
         appName: String,
         captureScope: FocusCaptureScope,
         capturedCharCount: Int?,
         partialInstruction: String,
         keyName: String,
-        isHoldMode: Bool
+        isHoldMode: Bool,
+        micLabel: String = "🎙 手持端麦",
+        isHandsetMic: Bool = true,
+        engineLabel: String = "豆包2.0"
     )
     case mouthpieceThinking(capturedCharCount: Int?, streamingOutput: String)
     case manualCopy(text: String, reason: String)
@@ -37,9 +47,9 @@ public enum HUDPresentation: Equatable {
     /// to prevent NSHostingView `willSet` timing from ever clipping the capsule to 320pt.
     public var targetPanelWidth: CGFloat {
         switch self {
-        case .hidden: return 520
-        case .dictation: return 520
-        case .mouthpieceRecording: return 568
+        case .hidden: return 536
+        case .dictation: return 536
+        case .mouthpieceRecording: return 584
         case .mouthpieceThinking, .manualCopy: return 536
         case .error: return 480
         case .toast: return 340
@@ -256,20 +266,30 @@ struct CapsuleHUDView: View {
             case .hidden:
                 EmptyView()
 
-            case .dictation(let partialText, let keyName, let isTapMode):
-                compactCapsuleShell(width: 472) {
-                    dictationCompactContent(partialText: partialText, keyName: keyName, isTapMode: isTapMode)
+            case .dictation(let partialText, let keyName, let isTapMode, let micLabel, let isHandsetMic, let engineLabel):
+                compactCapsuleShell(width: 488) {
+                    dictationCompactContent(
+                        partialText: partialText,
+                        keyName: keyName,
+                        isTapMode: isTapMode,
+                        micLabel: micLabel,
+                        isHandsetMic: isHandsetMic,
+                        engineLabel: engineLabel
+                    )
                 }
 
-            case .mouthpieceRecording(let appName, let captureScope, let capturedCharCount, let partialInstruction, let keyName, let isHoldMode):
-                compactCapsuleShell(width: 520) {
+            case .mouthpieceRecording(let appName, let captureScope, let capturedCharCount, let partialInstruction, let keyName, let isHoldMode, let micLabel, let isHandsetMic, let engineLabel):
+                compactCapsuleShell(width: 536) {
                     mouthpieceCompactContent(
                         appName: appName,
                         captureScope: captureScope,
                         capturedCharCount: capturedCharCount,
                         partialInstruction: partialInstruction,
                         keyName: keyName,
-                        isHoldMode: isHoldMode
+                        isHoldMode: isHoldMode,
+                        micLabel: micLabel,
+                        isHandsetMic: isHandsetMic,
+                        engineLabel: engineLabel
                     )
                 }
 
@@ -338,7 +358,14 @@ struct CapsuleHUDView: View {
             .shadow(color: Color.black.opacity(0.13), radius: 22, y: 8)
     }
 
-    private func dictationCompactContent(partialText: String, keyName: String, isTapMode: Bool) -> some View {
+    private func dictationCompactContent(
+        partialText: String,
+        keyName: String,
+        isTapMode: Bool,
+        micLabel: String,
+        isHandsetMic: Bool,
+        engineLabel: String
+    ) -> some View {
         HStack(spacing: 12) {
             // Left 32x32 #1A1A1A circular mic indicator + gentle outer pulse
             ZStack {
@@ -359,17 +386,21 @@ struct CapsuleHUDView: View {
                 }
             }
 
-            // Center streaming transcript (sliding tail window + zero spring lag)
-            let displayTranscript = partialText.isEmpty
-                ? (isTapMode ? "正在聆听，再按 \(keyName) 上屏…" : "正在聆听，松开 \(keyName) 上屏…")
-                : HUDTextFormatter.slidingTail(partialText, maxChars: 46)
-            Text(displayTranscript)
-                .font(.system(size: 13.5, weight: partialText.isEmpty ? .regular : .medium))
-                .foregroundStyle(partialText.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
-                .lineLimit(2)
-                .truncationMode(.head)
-                .transaction { $0.animation = nil }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            // Center: compact live Mic & Engine status badge + 46-char sliding tail streaming transcript
+            VStack(alignment: .leading, spacing: 3) {
+                micAndEngineStatusBadge(micLabel: micLabel, isHandsetMic: isHandsetMic, engineLabel: engineLabel)
+
+                let displayTranscript = partialText.isEmpty
+                    ? (isTapMode ? "正在聆听，再按 \(keyName) 上屏…" : "正在聆听，松开 \(keyName) 上屏…")
+                    : HUDTextFormatter.slidingTail(partialText, maxChars: 46)
+                Text(displayTranscript)
+                    .font(.system(size: 13.5, weight: partialText.isEmpty ? .regular : .medium))
+                    .foregroundStyle(partialText.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
+                    .lineLimit(2)
+                    .truncationMode(.head)
+                    .transaction { $0.animation = nil }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             // Right: 7 rounded #FF791B RMS waveform bars + finish (in tap mode) & cancel buttons
             OrangeSevenBarWaveform(bars: viewModel.waveformBars)
@@ -392,7 +423,10 @@ struct CapsuleHUDView: View {
         capturedCharCount: Int?,
         partialInstruction: String,
         keyName: String,
-        isHoldMode: Bool
+        isHoldMode: Bool,
+        micLabel: String,
+        isHandsetMic: Bool,
+        engineLabel: String
     ) -> some View {
         let actionHint = isHoldMode ? "松开\(keyName)完成" : "再按\(keyName)完成"
         let anchorLine: String
@@ -412,16 +446,20 @@ struct CapsuleHUDView: View {
             }
             .frame(width: 36, height: 36)
 
-            VStack(alignment: .leading, spacing: 2) {
-                if !partialInstruction.isEmpty {
-                    Text(
-                        capturedCharCount != nil
-                            ? "已锚定 \(appName.isEmpty ? "当前应用" : appName) (\(capturedCharCount!)字)"
-                            : "空框生成模式"
-                    )
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(OSTheme.brandOrangeDeep)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    micAndEngineStatusBadge(micLabel: micLabel, isHandsetMic: isHandsetMic, engineLabel: engineLabel)
+
+                    if !partialInstruction.isEmpty {
+                        Text(
+                            capturedCharCount != nil
+                                ? "已锚定 \(appName.isEmpty ? "当前应用" : appName) (\(capturedCharCount!)字)"
+                                : "空框生成"
+                        )
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(OSTheme.brandOrangeDeep)
+                        .lineLimit(1)
+                    }
                 }
 
                 let displayInstruction = partialInstruction.isEmpty
@@ -446,6 +484,28 @@ struct CapsuleHUDView: View {
                 viewModel.onCancelSession?()
             }
         }
+    }
+
+    private func micAndEngineStatusBadge(micLabel: String, isHandsetMic: Bool, engineLabel: String) -> some View {
+        HStack(spacing: 4.5) {
+            Circle()
+                .fill(isHandsetMic ? OSTheme.statusGreenText : OSTheme.brandOrange)
+                .frame(width: 6, height: 6)
+            Text("\(micLabel) · \(engineLabel)")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(isHandsetMic ? OSTheme.inkSecondary : OSTheme.brandOrangeDeep)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(
+            Capsule(style: .continuous)
+                .fill(isHandsetMic ? OSTheme.cardSubtleBg : OSTheme.brandOrangeSoftBg)
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(isHandsetMic ? OSTheme.cardBorder : OSTheme.coralButtonBorder, lineWidth: 0.7)
+        )
     }
 
     private func mouthpieceThinkingCompactContent(capturedCharCount: Int?) -> some View {

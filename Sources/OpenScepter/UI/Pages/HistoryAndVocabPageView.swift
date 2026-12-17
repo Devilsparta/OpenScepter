@@ -280,12 +280,12 @@ struct HistoryAndVocabPageView: View {
                         Text("添加专有名词与个人热词")
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(OSTheme.inkPrimary)
-                        Text("词库会自动同步注入火山引擎豆包 ASR（corpus.context 热词）与 DeepSeek 智能嘴替（<custom_vocabulary>），显著提升英文产品名、人名、代码术语准确度。")
+                        Text("词库会自动同步注入豆包流式 2.0（热词）、macOS 原生识别及 DeepSeek 智能嘴替，并支持“误识词=>目标词”实时同音纠错。")
                             .font(.system(size: 12))
                             .foregroundStyle(OSTheme.inkSecondary)
 
                         HStack(spacing: 10) {
-                            PorcelainTextField("输入词汇（支持逗号批量添加），如 Antigravity, OpenScepter", text: $newWordInput)
+                            PorcelainTextField("输入热词或纠错规则（逗号分隔），如 Antigravity, 绘画切换=>会话切换", text: $newWordInput)
                                 .onSubmit { addNewWords() }
 
                             Button("添加热词") {

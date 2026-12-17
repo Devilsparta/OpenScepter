@@ -28,8 +28,13 @@ public final class HotkeyInterceptor: ObservableObject {
     /// enabling real-time 3D press feedback and HID battery wake-up queries.
     public var onHardwareKeyActivity: ((UInt16, Bool) -> Void)?
     /// Optional fallback handler for keyboard-channel F17(64)/F18(79)/F19(80)/F20(90)
-    /// when not handled by `stateMachine.triggerKeyCode`. Return `true` to consume the key event.
+    /// when Protocol v2 Vendor HID (`0xFF00`) is NOT connected. Return `true` to consume the key event.
     public var onFallbackHardwareKey: ((ScepterHardwareButton, Bool) -> Bool)?
+
+    /// Thread-safe check reporting whether Protocol v2 Vendor HID (`0xFF00`) is actively connected.
+    /// When `true`, keyboard-channel `F17(64)/F18(79)/F19(80)/F20(90)` echoes are consumed silently
+    /// (preventing macOS system alert beeps) and NEVER forwarded to `onFallbackHardwareKey`.
+    public var isHIDTelemetryActive: (() -> Bool)?
 
     /// Switcher overlay hooks: checked with zero allocations on every `.scrollWheel` event.
     public var isSwitcherActive: (() -> Bool)?
@@ -326,8 +331,7 @@ public final class HotkeyInterceptor: ObservableObject {
             } else if type == .keyUp {
                 let navKeys: Set<UInt16> = [
                     KeyCodeNames.escape, KeyCodeNames.returnKey, KeyCodeNames.keypadEnter,
-                    KeyCodeNames.tab, KeyCodeNames.upArrow, KeyCodeNames.downArrow,
-                    KeyCodeNames.leftArrow, KeyCodeNames.rightArrow
+                    KeyCodeNames.upArrow, KeyCodeNames.downArrow
                 ]
                 if navKeys.contains(keyCode) {
                     return nil
@@ -339,13 +343,18 @@ public final class HotkeyInterceptor: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // Fallback keyboard channel for F17(64)/F18(79)/F19(80)/F20(90) when distinct from primary stateMachine key.
-        if !isAutorepeat,
-           keyCode != stateMachine.triggerKeyCode,
-           let button = ScepterHardwareButton.exactFrom(virtualKeyCode: keyCode),
-           let handler = onFallbackHardwareKey,
-           handler(button, type == .keyDown) {
-            return nil
+        // When Protocol v2 Vendor HID (0xFF00) is connected, it exclusively drives F17(64)/F18(79)/F19(80)/F20(90).
+        // Still consume keyboard-channel echoes to silence macOS alert beeps, and NEVER invoke onFallbackHardwareKey.
+        if let button = ScepterHardwareButton.exactFrom(virtualKeyCode: keyCode) {
+            if isHIDTelemetryActive?() == true {
+                return nil
+            }
+            if keyCode != stateMachine.triggerKeyCode {
+                if !isAutorepeat, let handler = onFallbackHardwareKey, handler(button, type == .keyDown) {
+                    return nil
+                }
+                return nil
+            }
         }
 
         let input = KeyEventInput(
