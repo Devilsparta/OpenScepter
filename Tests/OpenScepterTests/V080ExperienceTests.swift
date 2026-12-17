@@ -228,9 +228,10 @@ struct V080ExperienceTests {
     @MainActor
     func switcherWheelHoldDualConfirmation() {
         let vm = SwitcherViewModel()
-        let s0 = AgentSessionItem(sessionId: "s0", platform: .antigravity, title: "Session 0", isRunning: true)
-        let s1 = AgentSessionItem(sessionId: "s1", platform: .codex, title: "Session 1", isRunning: false)
-        let s2 = AgentSessionItem(sessionId: "s2", platform: .claudeCode, title: "Session 2", isRunning: false)
+        let now = Date()
+        let s0 = AgentSessionItem(sessionId: "s0", platform: .antigravity, title: "Session 0", lastModified: now, isRunning: true)
+        let s1 = AgentSessionItem(sessionId: "s1", platform: .codex, title: "Session 1", lastModified: now.addingTimeInterval(-10), isRunning: false)
+        let s2 = AgentSessionItem(sessionId: "s2", platform: .claudeCode, title: "Session 2", lastModified: now.addingTimeInterval(-20), isRunning: false)
 
         var chosen: AgentSessionItem?
         vm.onSelectSession = { chosen = $0 }
