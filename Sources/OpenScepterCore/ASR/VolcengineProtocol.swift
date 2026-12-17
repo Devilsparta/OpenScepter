@@ -90,7 +90,7 @@ public struct VolcengineFullClientPayload: Codable, Equatable, Sendable {
             modelName: String = "bigmodel",
             enableITN: Bool = true,
             enablePunc: Bool = true,
-            enableDDC: Bool = true,
+            enableDDC: Bool = false,
             showUtterances: Bool = true,
             resultType: String = "full",
             endWindowSize: Int = 600,
@@ -115,7 +115,8 @@ public struct VolcengineFullClientPayload: Codable, Equatable, Sendable {
 
     public init(
         uid: String = "openscepter-mac",
-        hotwords: [String] = []
+        hotwords: [String] = [],
+        enableDDC: Bool = false
     ) {
         let trimmedWords = hotwords
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -137,7 +138,7 @@ public struct VolcengineFullClientPayload: Codable, Equatable, Sendable {
 
         self.user = UserSection(uid: uid)
         self.audio = AudioSection()
-        self.request = RequestSection(corpus: corpus)
+        self.request = RequestSection(enableDDC: enableDDC, corpus: corpus)
     }
 }
 
@@ -181,9 +182,10 @@ public enum VolcengineProtocol {
 
     public static func encodeFullClientRequest(
         uid: String = "openscepter-mac",
-        hotwords: [String] = []
+        hotwords: [String] = [],
+        enableDDC: Bool = false
     ) throws -> Data {
-        let payloadModel = VolcengineFullClientPayload(uid: uid, hotwords: hotwords)
+        let payloadModel = VolcengineFullClientPayload(uid: uid, hotwords: hotwords, enableDDC: enableDDC)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let jsonData = try encoder.encode(payloadModel)

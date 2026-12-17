@@ -7,6 +7,7 @@ public struct VolcengineASRConfiguration: Equatable, Sendable {
     public let resourceId: String
     public let hotwords: [String]
     public let uid: String
+    public let enableDDC: Bool
 
     public init(
         endpoint: String = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
@@ -14,7 +15,8 @@ public struct VolcengineASRConfiguration: Equatable, Sendable {
         accessKey: String,
         resourceId: String = "volc.seedasr.sauc.duration",
         hotwords: [String] = [],
-        uid: String = "openscepter-mac"
+        uid: String = "openscepter-mac",
+        enableDDC: Bool = false
     ) {
         self.endpoint = endpoint
         self.appKey = appKey
@@ -22,6 +24,7 @@ public struct VolcengineASRConfiguration: Equatable, Sendable {
         self.resourceId = resourceId
         self.hotwords = hotwords
         self.uid = uid
+        self.enableDDC = enableDDC
     }
 }
 
@@ -78,7 +81,8 @@ public final class VolcengineBigModelASR: ASRProvider {
         let request = try Self.makeWebSocketRequest(configuration: configuration)
         let fullClientFrame = try VolcengineProtocol.encodeFullClientRequest(
             uid: configuration.uid,
-            hotwords: configuration.hotwords
+            hotwords: configuration.hotwords,
+            enableDDC: configuration.enableDDC
         )
 
         let task = session.webSocketTask(with: request)

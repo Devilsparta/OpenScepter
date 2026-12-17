@@ -52,6 +52,7 @@ public final class AppCoordinator: ObservableObject {
     private var preRollTimeoutTimer: Timer?
     private var activeASR: ASRProvider?
     private var activeRecordingSessionID: UUID? = nil
+    private var audioSessionGeneration: UInt64 = 0
     private var audioFrameContinuation: AsyncStream<Data>.Continuation?
     private var audioSenderTask: Task<Void, Never>?
     private var activeSessionTask: Task<Void, Never>?
@@ -874,6 +875,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func beginPreRoll() {
+        audioSessionGeneration &+= 1
         telemetryMonitor.setVoiceSleepInhibit(active: true)
         let activeDev = deviceManager.activeDevice
         do {
@@ -960,6 +962,7 @@ public final class AppCoordinator: ObservableObject {
     ) {
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
+        audioSessionGeneration &+= 1
         let sessionID = UUID()
         activeRecordingSessionID = sessionID
         activeCapturedContext = nil
@@ -1094,11 +1097,9 @@ public final class AppCoordinator: ObservableObject {
         cancelPreRollTimeoutTimer()
         activeRecordingSessionID = nil
         let startupTask = activeSessionTask
-        audioCapture.stop(flushRemaining: true)
-        audioFrameContinuation?.finish()
-        audioFrameContinuation = nil
+        let drainGeneration = audioSessionGeneration
+        let capturedContinuation = audioFrameContinuation
 
-        telemetryMonitor.setVoiceSleepInhibit(active: false)
         menuBarState = .processing
         let asr = activeASR
         let targetApp = activeTargetApp ?? focusBridge.currentForegroundApp()
@@ -1113,6 +1114,17 @@ public final class AppCoordinator: ObservableObject {
         activeSessionTask = Task { [weak self] in
             guard let self else { return }
             do {
+                // 110ms wireless RF tail-audio drain so trailing soft particles (e.g. "呢/吗/了") are never clipped.
+                try? await Task.sleep(nanoseconds: 110_000_000)
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else {
+                    capturedContinuation?.finish()
+                    return
+                }
+                self.audioCapture.stop(flushRemaining: true)
+                capturedContinuation?.finish()
+                self.audioFrameContinuation = nil
+                self.telemetryMonitor.setVoiceSleepInhibit(active: false)
+
                 await startupTask?.value
                 let pendingSender = self.audioSenderTask
                 self.audioSenderTask = nil
@@ -1269,6 +1281,7 @@ public final class AppCoordinator: ObservableObject {
     ) {
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
+        audioSessionGeneration &+= 1
         let sessionID = UUID()
         activeRecordingSessionID = sessionID
         menuBarState = .mouthpiece
@@ -1412,11 +1425,9 @@ public final class AppCoordinator: ObservableObject {
         cancelPreRollTimeoutTimer()
         activeRecordingSessionID = nil
         let startupTask = activeSessionTask
-        audioCapture.stop(flushRemaining: true)
-        audioFrameContinuation?.finish()
-        audioFrameContinuation = nil
+        let drainGeneration = audioSessionGeneration
+        let capturedContinuation = audioFrameContinuation
 
-        telemetryMonitor.setVoiceSleepInhibit(active: false)
         menuBarState = .processing
 
         let asr = activeASR
@@ -1440,6 +1451,17 @@ public final class AppCoordinator: ObservableObject {
         activeSessionTask = Task { [weak self] in
             guard let self else { return }
             do {
+                // 110ms wireless RF tail-audio drain so trailing soft particles are captured completely.
+                try? await Task.sleep(nanoseconds: 110_000_000)
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else {
+                    capturedContinuation?.finish()
+                    return
+                }
+                self.audioCapture.stop(flushRemaining: true)
+                capturedContinuation?.finish()
+                self.audioFrameContinuation = nil
+                self.telemetryMonitor.setVoiceSleepInhibit(active: false)
+
                 await startupTask?.value
                 let pendingSender = self.audioSenderTask
                 self.audioSenderTask = nil
@@ -1525,6 +1547,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func cancelActiveSession() {
         cancelPreRollTimeoutTimer()
+        audioSessionGeneration &+= 1
         activeRecordingSessionID = nil
         activeDictationSkill = nil
         v2GestureRouter.reset()
@@ -1568,6 +1591,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func abortWithError(_ message: String) {
         cancelPreRollTimeoutTimer()
+        audioSessionGeneration &+= 1
         activeRecordingSessionID = nil
         activeDictationSkill = nil
         v2GestureRouter.reset()
@@ -1597,7 +1621,8 @@ public final class AppCoordinator: ObservableObject {
                     appKey: creds.volcengineAppKey,
                     accessKey: creds.volcengineAccessKey,
                     resourceId: cfg.volcengineResourceId,
-                    hotwords: effectiveHotwords
+                    hotwords: effectiveHotwords,
+                    enableDDC: cfg.volcengineEnableDDC
                 )
             )
         case .appleNative:

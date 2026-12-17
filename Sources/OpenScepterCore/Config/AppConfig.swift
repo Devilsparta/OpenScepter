@@ -304,6 +304,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var preferAppleNativeASR: Bool
     public var volcengineEndpoint: String
     public var volcengineResourceId: String
+    public var volcengineEnableDDC: Bool
     public var appleSpeechLocale: String
     public var customVocabulary: [String]
 
@@ -353,6 +354,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         preferAppleNativeASR: Bool = false,
         volcengineEndpoint: String = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
         volcengineResourceId: String = "volc.seedasr.sauc.duration",
+        volcengineEnableDDC: Bool = false,
         appleSpeechLocale: String = "zh-CN",
         customVocabulary: [String] = AppConfig.defaultBuiltInVocabulary,
         llmBaseURL: String = "https://api.deepseek.com",
@@ -391,6 +393,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.preferAppleNativeASR = preferAppleNativeASR
         self.volcengineEndpoint = volcengineEndpoint
         self.volcengineResourceId = volcengineResourceId
+        self.volcengineEnableDDC = volcengineEnableDDC
         self.appleSpeechLocale = appleSpeechLocale
         self.customVocabulary = customVocabulary
         self.llmBaseURL = llmBaseURL
@@ -441,6 +444,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.preferAppleNativeASR = try c.decodeIfPresent(Bool.self, forKey: .preferAppleNativeASR) ?? false
         self.volcengineEndpoint = try c.decodeIfPresent(String.self, forKey: .volcengineEndpoint) ?? d.volcengineEndpoint
         self.volcengineResourceId = try c.decodeIfPresent(String.self, forKey: .volcengineResourceId) ?? d.volcengineResourceId
+        self.volcengineEnableDDC = try c.decodeIfPresent(Bool.self, forKey: .volcengineEnableDDC) ?? false
         self.appleSpeechLocale = try c.decodeIfPresent(String.self, forKey: .appleSpeechLocale) ?? d.appleSpeechLocale
         let decodedVocab = try c.decodeIfPresent([String].self, forKey: .customVocabulary) ?? []
         self.customVocabulary = decodedVocab.isEmpty ? Self.defaultBuiltInVocabulary : decodedVocab

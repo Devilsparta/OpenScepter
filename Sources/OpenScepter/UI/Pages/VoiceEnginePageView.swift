@@ -252,6 +252,32 @@ struct VoiceEnginePageView: View {
                     }
                 }
 
+                // Semantic smoothing (DDC) toggle — OFF by default to preserve Chinese modal particles
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("口语去语气词 / 语义顺滑（DDC，默认关闭）")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(OSTheme.inkPrimary)
+                        Text("默认关闭以完整保留‘人呢、行吧、好啊’等语气词；仅在长篇会议纪要场景建议开启")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $configStore.config.volcengineEnableDDC)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(OSTheme.brandOrange)
+                        .onChange(of: configStore.config.volcengineEnableDDC) { _, _ in
+                            coordinator.saveConfiguration()
+                        }
+                }
+                .padding(12)
+                .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
+                )
+
                 Divider().overlay(OSTheme.cardBorder)
 
                 HStack(spacing: 12) {

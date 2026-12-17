@@ -1,6 +1,6 @@
 # OpenScepter
 
-[![CI](https://github.com/Devilsparta/OpenScepter/actions/workflows/ci.yml/badge.svg)](https://github.com/Devilsparta/OpenScepter/actions/workflows/ci.yml)
+[![CI](https://github.com/Devilsparta/OpenScepter/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Devilsparta/OpenScepter/actions/workflows/ci.yml?query=branch%3Amain)
 [![Latest Release](https://img.shields.io/github/v/release/Devilsparta/OpenScepter?display_name=tag&color=F36D1C)](https://github.com/Devilsparta/OpenScepter/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-18181B.svg)](LICENSE)
 

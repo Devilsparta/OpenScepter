@@ -54,7 +54,7 @@ struct VolcengineProtocolTests {
         #expect(req["model_name"] as? String == "bigmodel")
         #expect(req["enable_itn"] as? Bool == true)
         #expect(req["enable_punc"] as? Bool == true)
-        #expect(req["enable_ddc"] as? Bool == true)
+        #expect(req["enable_ddc"] as? Bool == false)
         #expect(req["show_utterances"] as? Bool == true)
         #expect(req["result_type"] as? String == "full")
         #expect(req["end_window_size"] as? Int == 600)
@@ -64,6 +64,21 @@ struct VolcengineProtocolTests {
         let contextStr = try #require(corpus["context"] as? String)
         #expect(contextStr.contains("OpenScepter"))
         #expect(contextStr.contains("Antigravity"))
+
+        // Explicit enableDDC: true serializes enable_ddc == true
+        let ddcOnFrame = try VolcengineProtocol.encodeFullClientRequest(
+            uid: "openscepter-mac",
+            hotwords: [],
+            enableDDC: true
+        )
+        let ddcOnJSON = try GzipCodec.decompress(Data(ddcOnFrame.dropFirst(8)))
+        let ddcOnRoot = try #require(JSONSerialization.jsonObject(with: ddcOnJSON) as? [String: Any])
+        let ddcOnReq = try #require(ddcOnRoot["request"] as? [String: Any])
+        #expect(ddcOnReq["enable_ddc"] as? Bool == true)
+
+        // Default config & ASR configuration keep enableDDC == false
+        #expect(AppConfig().volcengineEnableDDC == false)
+        #expect(VolcengineASRConfiguration(appKey: "a", accessKey: "b").enableDDC == false)
     }
 
     @Test("Audio-only normal chunk and final tail packets")
