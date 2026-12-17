@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: macOS Build & Test (arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Swift toolchain version
+        run: |
+          swift --version
+          xcodebuild -version || true
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Verify Release .app bundle & ad-hoc signature
+        env:
+          CODESIGN_IDENTITY: "-"
+        run: ./scripts/bundle-app.sh

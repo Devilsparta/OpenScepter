@@ -1,5 +1,9 @@
 # OpenScepter
 
+[![CI](https://github.com/Devilsparta/OpenScepter/actions/workflows/ci.yml/badge.svg)](https://github.com/Devilsparta/OpenScepter/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Devilsparta/OpenScepter?display_name=tag&color=F36D1C)](https://github.com/Devilsparta/OpenScepter/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-18181B.svg)](LICENSE)
+
 > **双模开源原生 macOS 语音效率与 AI 编程伴侣**（纯 Swift 5.10+ / SwiftPM，支持 macOS 14+ Apple Silicon）  
 > 既支持 **零外设纯键盘 + 任意麦克风（MacBook 内置麦 / AirPods）** 开箱即用，亦原生兼容驱动 **WhisPrompt USB 无线语音硬件**；接入 **火山引擎 · 豆包流式语音大模型 2.0（V3 SAUC）**、**DeepSeek-Chat 极速非思考智能嘴替**、**每日改词自进化词库**、**按应用挂载场景技能** 与 **跨 AI 工具弧形会话切换器**。
 
@@ -88,6 +92,19 @@
 
 - macOS 14.0 (Sonoma) 或更高版本（推荐 Apple Silicon）
 - Xcode Command Line Tools / Swift 5.10+
+
+---
+
+## 下载预编译安装包（GitHub Releases）
+
+无需安装 Xcode 或命令行工具，普通用户可直接前往 [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest) 下载最新的 `OpenScepter-v*-macos-arm64.dmg`（或 `.zip`）：
+
+1. 双击打开 `.dmg`，将 `OpenScepter.app` 拖入 `Applications`（应用程序）文件夹；
+2. 因社区开源版本暂未购买 Apple 付费公证签名，首次打开若遇 macOS Gatekeeper 提示“无法验证开发者”或“已损坏”，在终端运行一行放行命令即可：
+   ```bash
+   xattr -cr /Applications/OpenScepter.app
+   ```
+3. 启动后可在首页一键切换「**纯键盘免硬件模式**」（仅需麦克风 + 辅助功能，推荐 `右 Option ⌥` 触发语音、`⌥ + S` 切换 AI 会话），或直接插入 WhisPrompt USB 接收器自动锁定。
 
 ---
 
