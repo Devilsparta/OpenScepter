@@ -36,6 +36,25 @@ public enum ScepterHardwareButton: UInt8, CaseIterable, Equatable, Sendable {
         }
     }
 
+    public var configKey: String {
+        switch self {
+        case .buttonA: return "buttonA"
+        case .buttonB: return "buttonB"
+        case .buttonC: return "buttonC"
+        case .wheel: return "wheel"
+        }
+    }
+
+    public static func from(configKey: String) -> ScepterHardwareButton? {
+        switch configKey {
+        case "buttonA": return .buttonA
+        case "buttonB": return .buttonB
+        case "buttonC": return .buttonC
+        case "wheel": return .wheel
+        default: return nil
+        }
+    }
+
     public static func from(triggerKeyCode: UInt16) -> ScepterHardwareButton {
         switch triggerKeyCode {
         case 64: return .buttonA
@@ -43,6 +62,16 @@ public enum ScepterHardwareButton: UInt8, CaseIterable, Equatable, Sendable {
         case 80: return .buttonC
         case 90: return .wheel
         default: return .buttonA
+        }
+    }
+
+    public static func exactFrom(virtualKeyCode: UInt16) -> ScepterHardwareButton? {
+        switch virtualKeyCode {
+        case 64: return .buttonA
+        case 79: return .buttonB
+        case 80: return .buttonC
+        case 90: return .wheel
+        default: return nil
         }
     }
 }

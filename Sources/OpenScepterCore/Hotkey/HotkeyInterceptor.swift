@@ -13,24 +13,37 @@ public enum AccessibilityStatus: Equatable, Sendable {
     case denied
 }
 
-/// Global macOS HID CGEventTap wrapper driving `HotkeyStateMachine`.
-/// Gracefully degrades without crashing when Accessibility permission is not yet granted.
+/// Global macOS HID CGEventTap wrapper driving `HotkeyStateMachine`, shortcut recording,
+/// keyboard-channel fallback for F17–F20, and zero-overhead scroll-wheel interception
+/// while the Switcher overlay is visible.
 public final class HotkeyInterceptor: ObservableObject {
     @Published public private(set) var accessibilityStatus: AccessibilityStatus = .denied
     @Published public private(set) var isTapRunning: Bool = false
     @Published public private(set) var isRecordingHotkey: Bool = false
+    @Published public private(set) var isRecordingShortcut: Bool = false
 
     public var isEnabled: Bool = true
     public var onAction: ((HotkeyAction) -> Void)?
     /// Fires on hardware key down/up for monitored keys (F17/F18/F19/F20 or active trigger key),
     /// enabling real-time 3D press feedback and HID battery wake-up queries.
     public var onHardwareKeyActivity: ((UInt16, Bool) -> Void)?
+    /// Optional fallback handler for keyboard-channel F17(64)/F18(79)/F19(80)/F20(90)
+    /// when not handled by `stateMachine.triggerKeyCode`. Return `true` to consume the key event.
+    public var onFallbackHardwareKey: ((ScepterHardwareButton, Bool) -> Bool)?
+
+    /// Switcher overlay hooks: checked with zero allocations on every `.scrollWheel` event.
+    public var isSwitcherActive: (() -> Bool)?
+    /// Receives vertical scroll wheel delta when the Switcher overlay is visible.
+    public var onSwitcherScrollDelta: ((Double, Bool) -> Void)?
+    /// Receives keyDown events while Switcher overlay is visible; return `true` to consume.
+    public var onSwitcherKeyDown: ((UInt16) -> Bool)?
 
     public let stateMachine: HotkeyStateMachine
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var keyRecordingCompletion: ((UInt16) -> Void)?
+    private var shortcutRecordingCompletion: ((CustomKeyShortcut) -> Void)?
 
     public init(
         triggerKeyCode: UInt16 = KeyCodeNames.f17,
@@ -105,18 +118,40 @@ public final class HotkeyInterceptor: ObservableObject {
         stateMachine.notifySessionEndedExternally()
     }
 
-    /// Starts one-shot key recording in the Settings panel.
+    /// Starts one-shot key recording in the Settings panel (single virtual keyCode).
     public func beginKeyRecording(completion: @escaping (UInt16) -> Void) {
+        shortcutRecordingCompletion = nil
         keyRecordingCompletion = completion
         DispatchQueue.main.async {
+            self.isRecordingShortcut = false
             self.isRecordingHotkey = true
+        }
+    }
+
+    /// Starts one-shot shortcut recording supporting arbitrary `⌘ / ⌥ / ⌃ / ⇧` combinations.
+    /// Bare modifier keys are ignored; pressing `Esc` with no modifiers cancels recording.
+    public func beginShortcutRecording(completion: @escaping (CustomKeyShortcut) -> Void) {
+        keyRecordingCompletion = nil
+        shortcutRecordingCompletion = completion
+        DispatchQueue.main.async {
+            self.isRecordingHotkey = false
+            self.isRecordingShortcut = true
         }
     }
 
     public func cancelKeyRecording() {
         keyRecordingCompletion = nil
+        shortcutRecordingCompletion = nil
         DispatchQueue.main.async {
             self.isRecordingHotkey = false
+            self.isRecordingShortcut = false
+        }
+    }
+
+    public func cancelShortcutRecording() {
+        shortcutRecordingCompletion = nil
+        DispatchQueue.main.async {
+            self.isRecordingShortcut = false
         }
     }
 
@@ -137,7 +172,8 @@ public final class HotkeyInterceptor: ObservableObject {
 
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) |
-            (1 << CGEventType.keyUp.rawValue)
+            (1 << CGEventType.keyUp.rawValue) |
+            (1 << CGEventType.scrollWheel.rawValue)
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -200,6 +236,22 @@ public final class HotkeyInterceptor: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
+        // Fast zero-overhead pass-through for scrollWheel when SwitcherPanel is hidden.
+        if type == .scrollWheel {
+            guard isSwitcherActive?() == true else {
+                return Unmanaged.passUnretained(event)
+            }
+            let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            let delta: Double
+            if isContinuous {
+                delta = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+            } else {
+                delta = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
+            }
+            onSwitcherScrollDelta?(delta, isContinuous)
+            return nil
+        }
+
         guard type == .keyDown || type == .keyUp else {
             return Unmanaged.passUnretained(event)
         }
@@ -217,7 +269,39 @@ public final class HotkeyInterceptor: ObservableObject {
             onHardwareKeyActivity?(keyCode, isDown)
         }
 
-        // Handle Settings hotkey recorder mode first.
+        // Handle full shortcut recorder (`⌘ / ⌥ / ⌃ / ⇧ + Key`) first.
+        if let shortcutCompletion = shortcutRecordingCompletion {
+            if type == .keyDown && !isAutorepeat {
+                if KeyCodeNames.modifierKeyCodes.contains(keyCode) {
+                    return nil
+                }
+                let flags = event.flags
+                let hasCmd = flags.contains(.maskCommand)
+                let hasOpt = flags.contains(.maskAlternate)
+                let hasCtrl = flags.contains(.maskControl)
+                let hasShift = flags.contains(.maskShift)
+
+                if keyCode == KeyCodeNames.escape && !hasCmd && !hasOpt && !hasCtrl && !hasShift {
+                    cancelShortcutRecording()
+                } else {
+                    let captured = CustomKeyShortcut(
+                        keyCode: keyCode,
+                        command: hasCmd,
+                        option: hasOpt,
+                        control: hasCtrl,
+                        shift: hasShift
+                    )
+                    shortcutRecordingCompletion = nil
+                    DispatchQueue.main.async {
+                        self.isRecordingShortcut = false
+                        shortcutCompletion(captured)
+                    }
+                }
+            }
+            return nil
+        }
+
+        // Handle legacy single-key recorder mode.
         if let completion = keyRecordingCompletion {
             if type == .keyDown && !isAutorepeat {
                 if keyCode == KeyCodeNames.escape {
@@ -233,8 +317,35 @@ public final class HotkeyInterceptor: ObservableObject {
             return nil
         }
 
+        // Handle keyboard navigation while Switcher overlay is visible.
+        if isSwitcherActive?() == true {
+            if type == .keyDown {
+                if onSwitcherKeyDown?(keyCode) == true {
+                    return nil
+                }
+            } else if type == .keyUp {
+                let navKeys: Set<UInt16> = [
+                    KeyCodeNames.escape, KeyCodeNames.returnKey, KeyCodeNames.keypadEnter,
+                    KeyCodeNames.tab, KeyCodeNames.upArrow, KeyCodeNames.downArrow,
+                    KeyCodeNames.leftArrow, KeyCodeNames.rightArrow
+                ]
+                if navKeys.contains(keyCode) {
+                    return nil
+                }
+            }
+        }
+
         guard isEnabled else {
             return Unmanaged.passUnretained(event)
+        }
+
+        // Fallback keyboard channel for F17(64)/F18(79)/F19(80)/F20(90) when distinct from primary stateMachine key.
+        if !isAutorepeat,
+           keyCode != stateMachine.triggerKeyCode,
+           let button = ScepterHardwareButton.exactFrom(virtualKeyCode: keyCode),
+           let handler = onFallbackHardwareKey,
+           handler(button, type == .keyDown) {
+            return nil
         }
 
         let input = KeyEventInput(

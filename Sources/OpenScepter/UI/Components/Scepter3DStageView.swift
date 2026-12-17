@@ -522,18 +522,18 @@ private enum ScepterWebGL2StageTemplate {
     screen: '屏幕',
     glass: 'AG玻璃',
     touch: '触控版',
-    C: '按键1',
+    A: '按键1',
     B: '按键2',
-    A: '按键3',
+    C: '按键3',
     wheel: '金属滑轮',
     acoustic: '声学网',
     typec: 'typec接口金属边缘',
   };
 
   const CONTROL_NORMALS = {
-    A: [1, 0, 0],
+    A: [-1, 0, 0],
     B: [0, 1, 0],
-    C: [-1, 0, 0],
+    C: [1, 0, 0],
     Wheel: [-1, 0, 0],
     Touch: (() => { const l = Math.hypot(0, 0.86, -0.5); return [0, 0.86 / l, -0.5 / l]; })(),
   };
@@ -546,9 +546,9 @@ private enum ScepterWebGL2StageTemplate {
     lx: 0, ly: 0, dx: 0, dy: 0
   };
   const FOCUS_PRESETS = {
-    A:     { rx: Os,    ry: R,             rz: 0, cx: -1.75, cy: 2.25, cz: 6.55, lx: 0, ly: 0,    dx: 0,     dy: -0.46 },
+    A:     { rx: 0.16,  ry: Math.PI - 1.15,rz: 0, cx: -1.75, cy: 2.25, cz: 6.55, lx: 0, ly: 0,    dx: -0.30, dy: -0.42 },
     B:     { rx: Os,    ry: R - deg2rad(8),rz: 0, cx: -1.50, cy: 2.52, cz: 6.35, lx: 0, ly: 0.08, dx: 0,     dy: -0.48 },
-    C:     { rx: 0.16,  ry: Math.PI - 1.15,rz: 0, cx: -1.75, cy: 2.25, cz: 6.55, lx: 0, ly: 0,    dx: -0.30, dy: -0.42 },
+    C:     { rx: Os,    ry: R,             rz: 0, cx: -1.75, cy: 2.25, cz: 6.55, lx: 0, ly: 0,    dx: 0,     dy: -0.46 },
     Wheel: { rx: 0.02,  ry: Math.PI - 1.32,rz: 0, cx: -1.75, cy: 2.25, cz: 6.45, lx: 0, ly: 0,    dx: -0.30, dy: -0.34 },
     Touch: { rx: -0.03, ry: Math.PI - 0.18,rz: 0, cx: -1.75, cy: 2.25, cz: 7.35, lx: 0, ly: 0,    dx: 0,     dy: -0.08 },
   };
@@ -894,9 +894,9 @@ private enum ScepterWebGL2StageTemplate {
       { name: PART_NAMES.screen,   ...makeRoundedBox(37.5, 57.0, 48.9, 85.4, -7.2, -5.0, 0.8, 2) },
       { name: PART_NAMES.glass,    ...makeRoundedBox(37.0, 57.7, 18.5, 96.5, -7.55, -6.2, 1.1, 2) },
       { name: PART_NAMES.touch,    ...makeRoundedBox(2.2, 35.4, 38.0, 86.8, -7.5, -5.2, 1.2, 3) },
-      { name: PART_NAMES.C,        ...makeRoundedBox(2.3, 13.4, 89.2, 101.2, -2.7, 2.0, 1.1, 2) },
+      { name: PART_NAMES.A,        ...makeRoundedBox(2.3, 13.4, 89.2, 101.2, -2.7, 2.0, 1.1, 2) },
       { name: PART_NAMES.B,        ...makeRoundedBox(38.4, 53.1, 92.7, 98.2, -2.8, 1.9, 1.1, 2) },
-      { name: PART_NAMES.A,        ...makeRoundedBox(57.3, 59.6, 69.4, 84.2, -2.75, 1.95, 0.9, 2) },
+      { name: PART_NAMES.C,        ...makeRoundedBox(57.3, 59.6, 69.4, 84.2, -2.75, 1.95, 0.9, 2) },
       { name: PART_NAMES.wheel,    ...makeWheelCylinder(5.8, 77.3, -0.75, 8.0, 3.0, 32) },
       { name: PART_NAMES.acoustic, ...makeRoundedBox(12.3, 37.1, 90.4, 100.8, -7.2, -5.6, 0.6, 2) },
       { name: PART_NAMES.typec,    ...makeRoundedBox(30.5, 38.5, 16.4, 19.2, -2.2, 2.2, 0.6, 2) },

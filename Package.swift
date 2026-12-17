@@ -22,6 +22,7 @@ let package = Package(
             path: "Sources/OpenScepterCore",
             linkerSettings: [
                 .linkedLibrary("z"),
+                .linkedLibrary("sqlite3"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreAudio"),

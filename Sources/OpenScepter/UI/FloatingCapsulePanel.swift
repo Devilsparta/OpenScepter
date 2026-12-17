@@ -18,6 +18,33 @@ public enum HUDPresentation: Equatable {
     case manualCopy(text: String, reason: String)
     case error(message: String)
     case toast(message: String)
+
+    /// Coarse presentation mode key so SwiftUI only animates mode transitions,
+    /// never delaying high-frequency streaming `partialText` / `partialInstruction` updates.
+    public var modeAnimationKey: String {
+        switch self {
+        case .hidden: return "hidden"
+        case .dictation: return "dictation"
+        case .mouthpieceRecording: return "mouthpieceRecording"
+        case .mouthpieceThinking(_, let output): return output.isEmpty ? "mouthpieceThinkingCompact" : "mouthpieceThinkingExpanded"
+        case .manualCopy: return "manualCopy"
+        case .error: return "error"
+        case .toast: return "toast"
+        }
+    }
+
+    /// Explicit target panel width (including horizontal transparent shadow bleed)
+    /// to prevent NSHostingView `willSet` timing from ever clipping the capsule to 320pt.
+    public var targetPanelWidth: CGFloat {
+        switch self {
+        case .hidden: return 520
+        case .dictation: return 520
+        case .mouthpieceRecording: return 568
+        case .mouthpieceThinking, .manualCopy: return 536
+        case .error: return 480
+        case .toast: return 340
+        }
+    }
 }
 
 @MainActor
@@ -26,6 +53,8 @@ public final class HUDViewModel: ObservableObject {
     /// 7 rounded dynamic waveform bars driven by real microphone RMS.
     @Published public var waveformBars: [CGFloat] = [0.16, 0.22, 0.18, 0.26, 0.18, 0.22, 0.16]
     @Published public var copiedFeedback: Bool = false
+    /// Screen rect (AppKit bottom-left coordinates) of the active input field captured at session start.
+    public var anchorRect: NSRect? = nil
 
     public var onCopyResult: ((String) -> Void)?
     public var onFinishSession: (() -> Void)?
@@ -60,9 +89,10 @@ public final class FloatingCapsulePanel: NSPanel {
     private let hostingView: NSHostingView<AnyView>
     private var cancellables = Set<AnyCancellable>()
     private var autoHideWorkItem: DispatchWorkItem?
+    private var lastAppliedPresentation: HUDPresentation = .hidden
 
-    /// Extra transparent bleed around the SwiftUI card so soft 22pt shadow never clips.
-    private let shadowBleed: CGFloat = 28
+    /// Transparent bleed insets matching `CapsuleHUDView` outer padding so soft shadows never clip.
+    private let bleedInsets = HUDAnchorPlacement.BleedInsets(horizontal: 24, top: 16, bottom: 30)
 
     @MainActor
     public init(viewModel: HUDViewModel) {
@@ -108,45 +138,75 @@ public final class FloatingCapsulePanel: NSPanel {
     private func applyPresentation(_ state: HUDPresentation) {
         autoHideWorkItem?.cancel()
         autoHideWorkItem = nil
+        lastAppliedPresentation = state
 
         switch state {
         case .hidden:
             orderOut(nil)
             return
         case .toast:
-            showAndResize()
+            showAndResize(for: state)
             scheduleAutoHide(after: 1.3)
         case .error:
-            showAndResize()
+            showAndResize(for: state)
             scheduleAutoHide(after: 5.5)
         case .dictation, .mouthpieceRecording, .mouthpieceThinking, .manualCopy:
-            showAndResize()
+            showAndResize(for: state)
         }
     }
 
     @MainActor
-    private func showAndResize() {
+    private func showAndResize(for state: HUDPresentation) {
+        layoutAndPositionPanel(for: state, animateFadeIn: !isVisible)
+
+        // Re-verify fittingSize on the next main RunLoop tick after SwiftUI commits the new body
+        // so `@Published` willSet timing can never clip the panel to a stale 320pt frame.
+        let expectedMode = state.modeAnimationKey
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.lastAppliedPresentation != .hidden,
+                  self.lastAppliedPresentation.modeAnimationKey == expectedMode else {
+                return
+            }
+            self.layoutAndPositionPanel(for: self.lastAppliedPresentation, animateFadeIn: false)
+        }
+    }
+
+    @MainActor
+    private func layoutAndPositionPanel(for state: HUDPresentation, animateFadeIn: Bool) {
+        let targetWidth = state.targetPanelWidth
+        if abs(hostingView.frame.width - targetWidth) > 0.5 {
+            hostingView.frame = NSRect(x: 0, y: 0, width: targetWidth, height: max(hostingView.frame.height, 112))
+        }
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
-        let width = min(max(fitting.width, 320), 600)
-        let height = min(max(fitting.height, 96), 440)
+        let width: CGFloat
+        if case .toast = state {
+            width = min(max(fitting.width, targetWidth), 520)
+        } else {
+            width = max(targetWidth, min(fitting.width, 600))
+        }
+        let height = min(max(fitting.height, 102), 440)
 
-        let screen = targetScreen()
-        let fullFrame = screen.frame
-        let x = fullFrame.midX - (width / 2.0)
-        // Top of visible card sits ~44pt below top of screen (accounting for top shadow bleed).
-        let topMargin: CGFloat = 44
-        let y = fullFrame.maxY - topMargin - (height - shadowBleed)
+        let anchor = viewModel.anchorRect
+        let screen = targetScreen(for: anchor)
+        let targetFrame = HUDAnchorPlacement.computePanelFrame(
+            panelSize: CGSize(width: width, height: height),
+            anchorRect: anchor,
+            visibleFrame: screen.visibleFrame,
+            bleed: bleedInsets
+        )
 
-        setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
-        if !isVisible {
+        setFrame(targetFrame, display: true)
+        if animateFadeIn {
             alphaValue = 0
             orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
+                ctx.duration = 0.14
                 self.animator().alphaValue = 1.0
             }
         } else {
+            alphaValue = 1.0
             orderFrontRegardless()
         }
     }
@@ -169,7 +229,13 @@ public final class FloatingCapsulePanel: NSPanel {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
-    private func targetScreen() -> NSScreen {
+    private func targetScreen(for anchorRect: NSRect? = nil) -> NSScreen {
+        if let anchorRect {
+            let center = NSPoint(x: anchorRect.midX, y: anchorRect.midY)
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) || $0.frame.intersects(anchorRect) }) {
+                return screen
+            }
+        }
         let mouseLocation = NSEvent.mouseLocation
         if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) {
             return screen
@@ -191,7 +257,7 @@ struct CapsuleHUDView: View {
                 EmptyView()
 
             case .dictation(let partialText, let keyName, let isTapMode):
-                compactCapsuleShell {
+                compactCapsuleShell(width: 472) {
                     dictationCompactContent(partialText: partialText, keyName: keyName, isTapMode: isTapMode)
                 }
 
@@ -209,7 +275,7 @@ struct CapsuleHUDView: View {
 
             case .mouthpieceThinking(let capturedCharCount, let streamingOutput):
                 if streamingOutput.isEmpty {
-                    compactCapsuleShell {
+                    compactCapsuleShell(width: 488) {
                         mouthpieceThinkingCompactContent(capturedCharCount: capturedCharCount)
                     }
                 } else {
@@ -234,7 +300,7 @@ struct CapsuleHUDView: View {
                 )
 
             case .error(let message):
-                compactCapsuleShell {
+                compactCapsuleShell(width: 432) {
                     errorCompactContent(message: message)
                 }
 
@@ -245,7 +311,7 @@ struct CapsuleHUDView: View {
         .padding(.horizontal, 24)
         .padding(.top, 16)
         .padding(.bottom, 30)
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: viewModel.presentation)
+        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: viewModel.presentation.modeAnimationKey)
         .preferredColorScheme(.light)
     }
 
@@ -293,16 +359,17 @@ struct CapsuleHUDView: View {
                 }
             }
 
-            // Center streaming transcript
-            Text(
-                partialText.isEmpty
-                    ? (isTapMode ? "正在聆听，再按 \(keyName) 上屏…" : "正在聆听，松开 \(keyName) 上屏…")
-                    : partialText
-            )
-            .font(.system(size: 13.5, weight: partialText.isEmpty ? .regular : .medium))
-            .foregroundStyle(partialText.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
-            .lineLimit(2)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            // Center streaming transcript (sliding tail window + zero spring lag)
+            let displayTranscript = partialText.isEmpty
+                ? (isTapMode ? "正在聆听，再按 \(keyName) 上屏…" : "正在聆听，松开 \(keyName) 上屏…")
+                : HUDTextFormatter.slidingTail(partialText, maxChars: 46)
+            Text(displayTranscript)
+                .font(.system(size: 13.5, weight: partialText.isEmpty ? .regular : .medium))
+                .foregroundStyle(partialText.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
+                .lineLimit(2)
+                .truncationMode(.head)
+                .transaction { $0.animation = nil }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             // Right: 7 rounded #FF791B RMS waveform bars + finish (in tap mode) & cancel buttons
             OrangeSevenBarWaveform(bars: viewModel.waveformBars)
@@ -357,10 +424,15 @@ struct CapsuleHUDView: View {
                     .lineLimit(1)
                 }
 
-                Text(partialInstruction.isEmpty ? anchorLine : partialInstruction)
+                let displayInstruction = partialInstruction.isEmpty
+                    ? anchorLine
+                    : HUDTextFormatter.slidingTail(partialInstruction, maxChars: 46)
+                Text(displayInstruction)
                     .font(.system(size: 13, weight: partialInstruction.isEmpty ? .regular : .medium))
                     .foregroundStyle(partialInstruction.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
                     .lineLimit(2)
+                    .truncationMode(.head)
+                    .transaction { $0.animation = nil }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -520,7 +592,7 @@ struct CapsuleHUDView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
-        .frame(width: 460, alignment: .leading)
+        .frame(width: 488, alignment: .leading)
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: 26, style: .continuous)

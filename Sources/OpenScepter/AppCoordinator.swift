@@ -36,20 +36,34 @@ public final class AppCoordinator: ObservableObject {
     public let hotkeyInterceptor: HotkeyInterceptor
     public let focusBridge: FocusTextBridge
     public let hudViewModel: HUDViewModel
+    public let switcherViewModel: SwitcherViewModel
 
     private var hudPanel: FloatingCapsulePanel!
+    private var switcherPanel: SwitcherPanel!
+    private var sessionActivator: AgentSessionActivator!
     private var statusBarController: StatusBarController!
     private var mainConsoleController: MainConsoleWindowController!
 
     private let v2GestureRouter = ProtocolV2GestureRouter()
     private var preRollTimeoutTimer: Timer?
     private var activeASR: ASRProvider?
+    private var audioFrameContinuation: AsyncStream<Data>.Continuation?
+    private var audioSenderTask: Task<Void, Never>?
     private var activeSessionTask: Task<Void, Never>?
     private var activeTargetApp: ForegroundAppInfo?
     private var activeCapturedContext: CapturedFocusContext?
     private var permissionMonitorTimer: Timer?
     private var appActiveObserver: NSObjectProtocol?
     private var isMainConsoleVisible: Bool = false
+
+    // Thread-safe fast flag & scroll wheel accumulator for CGEventTap callback
+    private let switcherLock = NSLock()
+    private var _isSwitcherActiveFlag: Bool = false
+    private var scrollAccumulator: Double = 0
+    private var lastScrollStepTime: CFAbsoluteTime = 0
+    private var fallbackKeyDownTimes: [ScepterHardwareButton: CFAbsoluteTime] = [:]
+    private var fallbackPendingSingleTap: [ScepterHardwareButton: DispatchWorkItem] = [:]
+    private var fallbackSequence: UInt64 = 10_000
 
     public init() {
         self.configStore = ConfigStore()
@@ -69,9 +83,12 @@ public final class AppCoordinator: ObservableObject {
         )
         self.focusBridge = FocusTextBridge()
         self.hudViewModel = HUDViewModel()
+        self.switcherViewModel = SwitcherViewModel()
+        self.sessionActivator = AgentSessionActivator(focusBridge: focusBridge)
 
         setupCallbacks()
         self.hudPanel = FloatingCapsulePanel(viewModel: hudViewModel)
+        self.switcherPanel = SwitcherPanel(viewModel: switcherViewModel)
         self.statusBarController = StatusBarController(coordinator: self)
         self.mainConsoleController = MainConsoleWindowController(coordinator: self)
 
@@ -377,6 +394,165 @@ public final class AppCoordinator: ObservableObject {
         hudViewModel.onDismiss = { [weak self] in
             self?.hudViewModel.presentation = .hidden
         }
+
+        // Switcher overlay lifecycle & closed-loop scroll/key interception
+        switcherViewModel.onSelectSession = { [weak self] session in
+            guard let self else { return }
+            self.setSwitcherActiveFlag(false)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let result = await self.sessionActivator.activate(session: session)
+                if result == .appNotFound {
+                    self.hudViewModel.anchorRect = nil
+                    self.hudViewModel.presentation = .toast(message: "正在打开 \(session.platform.displayName)…")
+                }
+            }
+        }
+
+        switcherViewModel.onSelectWindow = { [weak self] window in
+            guard let self else { return }
+            self.setSwitcherActiveFlag(false)
+            _ = self.sessionActivator.activate(window: window)
+        }
+
+        switcherViewModel.onDismiss = { [weak self] in
+            self?.setSwitcherActiveFlag(false)
+        }
+
+        hotkeyInterceptor.isSwitcherActive = { [weak self] in
+            self?.getSwitcherActiveFlag() ?? false
+        }
+
+        hotkeyInterceptor.onSwitcherScrollDelta = { [weak self] delta, isContinuous in
+            self?.handleSwitcherScrollDelta(delta: delta, isContinuous: isContinuous)
+        }
+
+        hotkeyInterceptor.onSwitcherKeyDown = { [weak self] keyCode in
+            self?.handleSwitcherKeyDown(keyCode: keyCode) ?? false
+        }
+
+        hotkeyInterceptor.onFallbackHardwareKey = { [weak self] button, isDown in
+            self?.handleFallbackHardwareKey(button: button, isDown: isDown) ?? false
+        }
+    }
+
+    private func setSwitcherActiveFlag(_ active: Bool) {
+        switcherLock.lock()
+        _isSwitcherActiveFlag = active
+        if !active {
+            scrollAccumulator = 0
+            lastScrollStepTime = 0
+        }
+        switcherLock.unlock()
+    }
+
+    private func getSwitcherActiveFlag() -> Bool {
+        switcherLock.lock()
+        let v = _isSwitcherActiveFlag
+        switcherLock.unlock()
+        return v
+    }
+
+    public func openSwitcher(tab: SwitcherTab) {
+        if switcherViewModel.isVisible {
+            if switcherViewModel.activeTab == tab {
+                switcherViewModel.dismiss()
+            } else {
+                switcherViewModel.setTab(tab)
+            }
+            return
+        }
+        setSwitcherActiveFlag(true)
+        switcherViewModel.present(tab: tab)
+    }
+
+    private func handleSwitcherScrollDelta(delta: Double, isContinuous: Bool) {
+        guard abs(delta) > 0.001 else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+
+        switcherLock.lock()
+        let stepThreshold: Double = isContinuous ? 18.0 : 1.0
+        let minStepInterval: CFTimeInterval = isContinuous ? 0.065 : 0.045
+
+        // Reset accumulator if direction reversed
+        if (scrollAccumulator > 0 && delta < 0) || (scrollAccumulator < 0 && delta > 0) {
+            scrollAccumulator = 0
+        }
+        scrollAccumulator += delta
+
+        var stepDirection = 0
+        if abs(scrollAccumulator) >= stepThreshold && (now - lastScrollStepTime) >= minStepInterval {
+            // Natural scroll down (negative delta) moves selection down (+1); scroll up (positive delta) moves up (-1)
+            stepDirection = scrollAccumulator < 0 ? 1 : -1
+            scrollAccumulator = 0
+            lastScrollStepTime = now
+        }
+        switcherLock.unlock()
+
+        if stepDirection != 0 {
+            Task { @MainActor [weak self] in
+                self?.switcherViewModel.moveSelection(by: stepDirection)
+            }
+        }
+    }
+
+    private func handleSwitcherKeyDown(keyCode: UInt16) -> Bool {
+        switch keyCode {
+        case KeyCodeNames.escape:
+            Task { @MainActor [weak self] in self?.switcherViewModel.dismiss() }
+            return true
+        case KeyCodeNames.returnKey, KeyCodeNames.keypadEnter:
+            Task { @MainActor [weak self] in self?.switcherViewModel.confirmSelection() }
+            return true
+        case KeyCodeNames.tab, KeyCodeNames.leftArrow, KeyCodeNames.rightArrow:
+            Task { @MainActor [weak self] in self?.switcherViewModel.toggleTab() }
+            return true
+        case KeyCodeNames.upArrow:
+            Task { @MainActor [weak self] in self?.switcherViewModel.moveSelection(by: -1) }
+            return true
+        case KeyCodeNames.downArrow:
+            Task { @MainActor [weak self] in self?.switcherViewModel.moveSelection(by: 1) }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Keyboard-channel fallback for F17(64)/F18(79)/F19(80)/F20(90) when Protocol v2 HID is not driving them.
+    private func handleFallbackHardwareKey(button: ScepterHardwareButton, isDown: Bool) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let holdSec = Double(self.configStore.config.holdThresholdMs) / 1000.0
+            self.fallbackSequence += 1
+            let seq = self.fallbackSequence
+
+            if isDown {
+                self.fallbackKeyDownTimes[button] = now
+                self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .trigger, sequence: seq, isSynthetic: true))
+            } else {
+                let elapsed = now - (self.fallbackKeyDownTimes[button] ?? now)
+                self.fallbackKeyDownTimes[button] = nil
+                if elapsed >= holdSec {
+                    self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .longStart, sequence: seq, isSynthetic: true))
+                    self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .longEnd, sequence: seq + 1, isSynthetic: true))
+                } else if let pending = self.fallbackPendingSingleTap[button] {
+                    pending.cancel()
+                    self.fallbackPendingSingleTap[button] = nil
+                    self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .double, sequence: seq, isSynthetic: true))
+                } else {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.fallbackPendingSingleTap[button] = nil
+                        self.fallbackSequence += 1
+                        self.handleProtocolV2Gesture(ScepterKeyGestureEvent(button: button, gesture: .single, sequence: self.fallbackSequence, isSynthetic: true))
+                    }
+                    self.fallbackPendingSingleTap[button] = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+                }
+            }
+        }
+        return true
     }
 
     private func refreshIdleMenuBarState() {
@@ -409,13 +585,24 @@ public final class AppCoordinator: ObservableObject {
         let cfg = configStore.config
         guard cfg.isEnabled else { return }
 
-        let primaryButton = ScepterHardwareButton.from(triggerKeyCode: cfg.triggerKeyCode)
+        // 2. Closed-loop hardware control while SwitcherPanel is active
+        if switcherViewModel.isVisible {
+            switch (event.button, event.gesture) {
+            case (.wheel, .single), (.buttonB, .single):
+                switcherViewModel.confirmSelection()
+            case (.wheel, .double):
+                switcherViewModel.toggleTab()
+            case (.buttonC, .single):
+                switcherViewModel.dismiss()
+            default:
+                break
+            }
+            return
+        }
+
         let commands = v2GestureRouter.handle(
             event: event,
-            primaryButton: primaryButton,
-            swapHoldAndTapActions: cfg.swapHoldAndTapActions,
-            doubleTapAvoidanceEnabled: cfg.doubleTapAvoidanceEnabled,
-            enableCompanionButtons: cfg.enableCompanionButtons
+            bindings: cfg.resolvedHardwareBindings()
         )
 
         for command in commands {
@@ -437,19 +624,19 @@ public final class AppCoordinator: ObservableObject {
             cancelPreRollSilently()
 
         case .startHoldDictation(let includePreRoll):
-            startDictationSession(isTapMode: false, includePreRoll: includePreRoll)
+            startDictationSession(isTapMode: false, includePreRoll: includePreRoll, sourceKeyCode: sourceKeyCode)
 
         case .startTapDictation(let includePreRoll):
-            startDictationSession(isTapMode: true, includePreRoll: includePreRoll)
+            startDictationSession(isTapMode: true, includePreRoll: includePreRoll, sourceKeyCode: sourceKeyCode)
 
         case .finishDictation:
             finishDictationSession()
 
         case .startHoldMouthpiece(let includePreRoll):
-            startMouthpieceSession(isHoldMode: true, includePreRoll: includePreRoll)
+            startMouthpieceSession(isHoldMode: true, includePreRoll: includePreRoll, sourceKeyCode: sourceKeyCode)
 
         case .startTapMouthpiece(let includePreRoll):
-            startMouthpieceSession(isHoldMode: false, includePreRoll: includePreRoll)
+            startMouthpieceSession(isHoldMode: false, includePreRoll: includePreRoll, sourceKeyCode: sourceKeyCode)
 
         case .finishMouthpiece:
             finishMouthpieceSession()
@@ -462,6 +649,15 @@ public final class AppCoordinator: ObservableObject {
             if commandFlag { flags.insert(.maskCommand) }
             if optionFlag { flags.insert(.maskAlternate) }
             _ = focusBridge.postKeyPress(keyCode: code, flags: flags)
+
+        case .postShortcut(let shortcut):
+            _ = focusBridge.postKeyPress(keyCode: shortcut.keyCode, flags: shortcut.cgEventFlags)
+
+        case .openAISessionSwitcher:
+            openSwitcher(tab: .aiSessions)
+
+        case .openWindowSwitcher:
+            openSwitcher(tab: .windows)
         }
     }
 
@@ -559,17 +755,49 @@ public final class AppCoordinator: ObservableObject {
         refreshIdleMenuBarState()
     }
 
+    // MARK: - Strict FIFO Audio Frame Pipeline
+
+    private func resetAudioSenderPipeline() {
+        audioFrameContinuation?.finish()
+        audioFrameContinuation = nil
+        audioSenderTask?.cancel()
+        audioSenderTask = nil
+    }
+
+    private func startAudioSenderPipeline(for asr: ASRProvider) -> AsyncStream<Data>.Continuation {
+        resetAudioSenderPipeline()
+        var capturedContinuation: AsyncStream<Data>.Continuation!
+        let stream = AsyncStream<Data>(bufferingPolicy: .unbounded) { continuation in
+            capturedContinuation = continuation
+        }
+        audioFrameContinuation = capturedContinuation
+        audioSenderTask = Task {
+            for await pcmFrame in stream {
+                if Task.isCancelled { break }
+                try? await asr.sendAudioFrame(pcmFrame)
+            }
+        }
+        return capturedContinuation
+    }
+
     // MARK: - Dictation Flow
 
-    private func startDictationSession(isTapMode: Bool? = nil, includePreRoll: Bool = true) {
+    private func startDictationSession(
+        isTapMode: Bool? = nil,
+        includePreRoll: Bool = true,
+        sourceKeyCode: UInt16? = nil
+    ) {
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
+        resetAudioSenderPipeline()
         activeCapturedContext = nil
         activeTargetApp = focusBridge.currentForegroundApp()
+        // Capture & lock focused input field rect for above-input streaming HUD anchoring
+        hudViewModel.anchorRect = focusBridge.queryFocusedElementScreenRect()
         menuBarState = .dictation
         telemetryMonitor.setVoiceSleepInhibit(active: true)
 
-        let keyName = primaryTriggerDisplayLabel()
+        let keyName = triggerDisplayLabel(for: sourceKeyCode ?? configStore.config.triggerKeyCode)
         let tapMode = isTapMode ?? configStore.config.swapHoldAndTapActions
         hudViewModel.presentation = .dictation(partialText: "", keyName: keyName, isTapMode: tapMode)
 
@@ -604,16 +832,14 @@ public final class AppCoordinator: ObservableObject {
                     }
                 )
 
+                let frameContinuation = self.startAudioSenderPipeline(for: asr)
                 let activeDev = self.deviceManager.activeDevice
                 try self.audioCapture.startStreaming(
                     deviceUID: activeDev?.uid,
                     deviceName: activeDev?.name,
                     includePreRoll: includePreRoll,
-                    onFrame: { [weak self] pcmFrame in
-                        Task { @MainActor [weak self] in
-                            guard let provider = self?.activeASR else { return }
-                            try? await provider.sendAudioFrame(pcmFrame)
-                        }
+                    onFrame: { pcmFrame in
+                        frameContinuation.yield(pcmFrame)
                     },
                     onLevel: { [weak self] level in
                         Task { @MainActor [weak self] in
@@ -630,6 +856,11 @@ public final class AppCoordinator: ObservableObject {
     private func finishDictationSession() {
         cancelPreRollTimeoutTimer()
         audioCapture.stop(flushRemaining: true)
+        audioFrameContinuation?.finish()
+        audioFrameContinuation = nil
+        let pendingSender = audioSenderTask
+        audioSenderTask = nil
+
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         menuBarState = .processing
         let asr = activeASR
@@ -639,6 +870,7 @@ public final class AppCoordinator: ObservableObject {
         activeSessionTask = Task { [weak self] in
             guard let self else { return }
             do {
+                await pendingSender?.value
                 let finalText = (try await asr?.finishSession() ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !finalText.isEmpty else {
@@ -668,13 +900,18 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: - Mouthpiece Flow
 
-    private func startMouthpieceSession(isHoldMode: Bool? = nil, includePreRoll: Bool = true) {
+    private func startMouthpieceSession(
+        isHoldMode: Bool? = nil,
+        includePreRoll: Bool = true,
+        sourceKeyCode: UInt16? = nil
+    ) {
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
+        resetAudioSenderPipeline()
         menuBarState = .mouthpiece
         telemetryMonitor.setVoiceSleepInhibit(active: true)
 
-        let keyName = primaryTriggerDisplayLabel()
+        let keyName = triggerDisplayLabel(for: sourceKeyCode ?? configStore.config.triggerKeyCode)
         let holdMode = isHoldMode ?? configStore.config.swapHoldAndTapActions
         let cfg = configStore.config
 
@@ -694,6 +931,8 @@ public final class AppCoordinator: ObservableObject {
             )
             self.activeCapturedContext = captured
             self.activeTargetApp = captured.app
+            // Capture & lock focused input field rect after AX prewarm
+            self.hudViewModel.anchorRect = self.focusBridge.queryFocusedElementScreenRect()
             let capturedCount = captured.sourceText?.count
 
             self.hudViewModel.presentation = .mouthpieceRecording(
@@ -730,16 +969,14 @@ public final class AppCoordinator: ObservableObject {
                     }
                 )
 
+                let frameContinuation = self.startAudioSenderPipeline(for: asr)
                 let activeDev = self.deviceManager.activeDevice
                 try self.audioCapture.startStreaming(
                     deviceUID: activeDev?.uid,
                     deviceName: activeDev?.name,
                     includePreRoll: includePreRoll,
-                    onFrame: { [weak self] pcmFrame in
-                        Task { @MainActor [weak self] in
-                            guard let provider = self?.activeASR else { return }
-                            try? await provider.sendAudioFrame(pcmFrame)
-                        }
+                    onFrame: { pcmFrame in
+                        frameContinuation.yield(pcmFrame)
                     },
                     onLevel: { [weak self] level in
                         Task { @MainActor [weak self] in
@@ -756,6 +993,11 @@ public final class AppCoordinator: ObservableObject {
     private func finishMouthpieceSession() {
         cancelPreRollTimeoutTimer()
         audioCapture.stop(flushRemaining: true)
+        audioFrameContinuation?.finish()
+        audioFrameContinuation = nil
+        let pendingSender = audioSenderTask
+        audioSenderTask = nil
+
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         menuBarState = .processing
 
@@ -779,6 +1021,7 @@ public final class AppCoordinator: ObservableObject {
         activeSessionTask = Task { [weak self] in
             guard let self else { return }
             do {
+                await pendingSender?.value
                 let instruction = (try await asr?.finishSession() ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !instruction.isEmpty else {
@@ -839,13 +1082,13 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func primaryTriggerDisplayLabel() -> String {
-        switch configStore.config.triggerKeyCode {
+    private func triggerDisplayLabel(for keyCode: UInt16) -> String {
+        switch keyCode {
         case 64: return "按键 A"
         case 79: return "按键 B"
         case 80: return "按键 C"
         case 90: return "滚轮"
-        default: return KeyCodeNames.name(for: configStore.config.triggerKeyCode)
+        default: return KeyCodeNames.name(for: keyCode)
         }
     }
 
@@ -854,6 +1097,7 @@ public final class AppCoordinator: ObservableObject {
         v2GestureRouter.reset()
         activeSessionTask?.cancel()
         activeSessionTask = nil
+        resetAudioSenderPipeline()
         audioCapture.stop(flushRemaining: false)
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         let asr = activeASR
@@ -891,6 +1135,7 @@ public final class AppCoordinator: ObservableObject {
     private func abortWithError(_ message: String) {
         cancelPreRollTimeoutTimer()
         v2GestureRouter.reset()
+        resetAudioSenderPipeline()
         audioCapture.stop(flushRemaining: false)
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         hotkeyInterceptor.notifySessionEndedExternally()

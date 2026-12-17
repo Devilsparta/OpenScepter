@@ -1,6 +1,68 @@
 import OpenScepterCore
 import SwiftUI
 
+private enum DrawerGestureSlot: String, CaseIterable, Identifiable {
+    case single
+    case double
+    case longPress
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .single: return "单击"
+        case .double: return "双击"
+        case .longPress: return "长按"
+        }
+    }
+
+    var dotKind: GestureDotPrefix.Kind {
+        switch self {
+        case .single: return .single
+        case .double: return .double
+        case .longPress: return .long
+        }
+    }
+}
+
+private enum BoundActionCategory: String, CaseIterable, Identifiable {
+    case voiceDictation = "语音输入"
+    case mouthpiece = "智能嘴替"
+    case aiSessionSwitcher = "大模型会话切换"
+    case windowSwitcher = "应用窗口切换"
+    case keyboardShortcut = "自定义快捷键"
+    case none = "无动作"
+
+    var id: String { rawValue }
+
+    var iconName: String {
+        switch self {
+        case .voiceDictation: return "mic.fill"
+        case .mouthpiece: return "sparkles"
+        case .aiSessionSwitcher: return "rectangle.stack.badge.play"
+        case .windowSwitcher: return "macwindow.on.rectangle"
+        case .keyboardShortcut: return "keyboard"
+        case .none: return "minus.circle"
+        }
+    }
+
+    static func from(_ action: ScepterBoundAction) -> BoundActionCategory {
+        switch action {
+        case .voiceDictation: return .voiceDictation
+        case .mouthpiece: return .mouthpiece
+        case .aiSessionSwitcher: return .aiSessionSwitcher
+        case .windowSwitcher: return .windowSwitcher
+        case .keyboardShortcut: return .keyboardShortcut
+        case .none: return .none
+        }
+    }
+}
+
+private struct RecordingTarget: Equatable {
+    let control: ScepterControlID
+    let slot: DrawerGestureSlot
+}
+
 struct KeyBindingPageView: View {
     @ObservedObject var coordinator: AppCoordinator
     @ObservedObject var configStore: ConfigStore
@@ -16,6 +78,7 @@ struct KeyBindingPageView: View {
     @State private var swapRotation: Double = 0
     @State private var liveSignalText: String?
     @State private var liveSignalWorkItem: DispatchWorkItem?
+    @State private var recordingTarget: RecordingTarget? = nil
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -24,17 +87,8 @@ struct KeyBindingPageView: View {
         self.telemetryMonitor = coordinator.telemetryMonitor
     }
 
-    private var primaryControl: ScepterControlID {
-        ScepterControlID.from(keyCode: configStore.config.triggerKeyCode) ?? .keyA
-    }
-
     private var boundActionCount: Int {
-        var count = 0
-        if configStore.config.isEnabled { count += 2 } // Hold + Tap on primary button
-        if configStore.config.doubleTapAvoidanceEnabled { count += 1 } // Double-tap ⌘A
-        if configStore.config.enableCompanionButtons { count += 4 } // B single/double + C single/double
-        if configStore.config.touchpadEnabled { count += 1 } // Touchpad active
-        return count
+        configStore.config.totalActiveBindingCount
     }
 
     var body: some View {
@@ -54,11 +108,13 @@ struct KeyBindingPageView: View {
                     hardwarePulse: coordinator.lastHardwareKeyPulse,
                     simulatedPressToken: simulatedPressToken,
                     onSelectControl: { ctrl in
+                        stopShortcutRecordingIfNeeded()
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                             drawerControl = ctrl
                         }
                     },
                     onClickBackground: {
+                        stopShortcutRecordingIfNeeded()
                         if drawerControl != nil {
                             withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                                 drawerControl = nil
@@ -106,7 +162,7 @@ struct KeyBindingPageView: View {
                         )
 
                         // 8pt vibrant orange dot + 2.5pt pure white outer ring right on 3D surface anchor
-                        let outerDiameter: CGFloat = 13.0 // 8pt core + 2.5pt ring on each side
+                        let outerDiameter: CGFloat = 13.0
                         let innerDiameter: CGFloat = 8.0
                         let outerRect = CGRect(
                             x: anchor.point.x - outerDiameter / 2,
@@ -133,18 +189,18 @@ struct KeyBindingPageView: View {
                 }
                 .allowsHitTesting(false)
 
-                // 3. Five Open Borderless Annotation Groups directly on #F4F5F7
-                // Left-Top: Button B | Left-Bottom: Button A (matches real CAD pose G!)
+                // 3. Five Open Borderless Annotation Groups directly on #F4F5F7 (zero crossing layout)
+                // Left-Top: Button B | Left-Bottom: Button C (stay visible when right drawer opens)
                 annotationGroup(for: .keyB)
                     .position(annotationCenter(for: .keyB, in: size))
 
-                annotationGroup(for: .keyA)
-                    .position(annotationCenter(for: .keyA, in: size))
+                annotationGroup(for: .keyC)
+                    .position(annotationCenter(for: .keyC, in: size))
 
-                // Right-Side Annotations (fade smoothly when slide-over drawer opens)
+                // Right-Side Annotations: Button A (top), Wheel (middle), Touchpad (bottom)
                 if !isDrawerOpen {
-                    annotationGroup(for: .keyC)
-                        .position(annotationCenter(for: .keyC, in: size))
+                    annotationGroup(for: .keyA)
+                        .position(annotationCenter(for: .keyA, in: size))
                         .transition(.opacity)
 
                     annotationGroup(for: .wheel)
@@ -156,7 +212,7 @@ struct KeyBindingPageView: View {
                         .transition(.opacity)
                 }
 
-                // 4. Top-Center Floating White Capsule Toolbar
+                // 4. Top-Center Floating White Capsule Toolbar & Bottom 4-Colorway Dock
                 VStack {
                     topFloatingToolbar
                         .padding(.top, 22)
@@ -165,10 +221,10 @@ struct KeyBindingPageView: View {
                         .padding(.bottom, 22)
                 }
                 .frame(maxWidth: .infinity)
-                .offset(x: isDrawerOpen ? -140 : 0)
+                .offset(x: isDrawerOpen ? -146 : 0)
                 .animation(.spring(response: 0.34, dampingFraction: 0.85), value: isDrawerOpen)
 
-                // 5. Right Slide-Over Inspector Drawer (Hidden by default!)
+                // 5. Right Slide-Over Inspector Drawer
                 if let activeControl = drawerControl {
                     HStack {
                         Spacer()
@@ -192,6 +248,14 @@ struct KeyBindingPageView: View {
             liveSignalWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: work)
         }
+        .onChange(of: hotkeyInterceptor.isRecordingShortcut) { _, isRec in
+            if !isRec {
+                recordingTarget = nil
+            }
+        }
+        .onDisappear {
+            stopShortcutRecordingIfNeeded()
+        }
     }
 
     // MARK: - Top Floating White Capsule Toolbar
@@ -208,7 +272,7 @@ struct KeyBindingPageView: View {
                     Text("//")
                         .font(.system(size: 12, weight: .black, design: .monospaced))
                         .foregroundStyle(OSTheme.brandOrange)
-                    Text("已绑定 \(boundActionCount)/8")
+                    Text("已绑定 \(boundActionCount)/13")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(OSTheme.inkPrimary)
                 }
@@ -282,11 +346,21 @@ struct KeyBindingPageView: View {
 
     // MARK: - Five Open Borderless Annotation Groups
 
+    private func hardwareButton(for ctrl: ScepterControlID) -> ScepterHardwareButton? {
+        switch ctrl {
+        case .keyA: return .buttonA
+        case .keyB: return .buttonB
+        case .keyC: return .buttonC
+        case .wheel: return .wheel
+        case .touch: return nil
+        }
+    }
+
     private func annotationGroup(for ctrl: ScepterControlID) -> some View {
         let isHovered = hoveredControl == ctrl
         let isSelected = drawerControl == ctrl
 
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: 6) {
             // Header row: geometric orange icon + 18pt semibold title (+ black switch for touchpad)
             HStack(spacing: 8) {
                 controlGeometricIcon(for: ctrl)
@@ -302,80 +376,19 @@ struct KeyBindingPageView: View {
                 }
             }
 
-            // Action detail rows
-            switch ctrl {
-            case .keyB:
-                if primaryControl == .keyB {
-                    primaryVoiceAnnotationRows(includeDoubleA: false)
-                } else if configStore.config.enableCompanionButtons {
-                    HStack(spacing: 6) {
-                        GestureDotPrefix(.single)
-                        KeycapBadge("Enter")
-                    }
-                    HStack(spacing: 6) {
-                        GestureDotPrefix(.double)
-                        KeycapBadge("⌥")
-                        KeycapBadge("Enter")
-                    }
-                } else {
-                    Text("副键快捷动作未启用")
-                        .font(.system(size: 12))
-                        .foregroundStyle(OSTheme.inkMuted)
-                }
-
-            case .keyC:
-                if primaryControl == .keyC {
-                    primaryVoiceAnnotationRows(includeDoubleA: false)
-                } else if configStore.config.enableCompanionButtons {
-                    HStack(spacing: 6) {
-                        GestureDotPrefix(.single)
-                        KeycapBadge("delete")
-                    }
-                    HStack(spacing: 6) {
-                        GestureDotPrefix(.double)
-                        KeycapBadge("⌘")
-                        KeycapBadge("Z")
-                    }
-                } else {
-                    Text("副键快捷动作未启用")
-                        .font(.system(size: 12))
-                        .foregroundStyle(OSTheme.inkMuted)
-                }
-
-            case .keyA:
-                if primaryControl == .keyA {
-                    primaryVoiceAnnotationRows(includeDoubleA: true)
-                } else {
-                    HStack(spacing: 6) {
-                        GestureDotPrefix(.single)
-                        Text("点击设为语音主键")
-                            .font(.system(size: 12))
-                            .foregroundStyle(OSTheme.inkSecondary)
-                    }
-                }
-
-            case .wheel:
-                if primaryControl == .wheel {
-                    primaryVoiceAnnotationRows(includeDoubleA: false)
-                } else {
-                    HStack(spacing: 6) {
-                        GestureDotPrefix(.single)
-                        Text("滚动浏览 / 快捷触发")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(OSTheme.inkSecondary)
-                    }
-                }
-                settingsChevronLink(for: .wheel)
-
-            case .touch:
+            if let hwBtn = hardwareButton(for: ctrl) {
+                let bindings = configStore.config.bindings(for: hwBtn)
+                dynamicButtonAnnotationRows(bindings: bindings, control: ctrl)
+            } else {
                 settingsChevronLink(for: .touch)
             }
         }
-        .frame(width: ctrl == .keyA ? 228 : 178, alignment: .leading)
+        .frame(width: ctrl == .keyA ? 214 : 186, alignment: .leading)
         .padding(.vertical, 6)
         .padding(.horizontal, 8)
         .contentShape(Rectangle())
         .onTapGesture {
+            stopShortcutRecordingIfNeeded()
             withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                 drawerControl = ctrl
             }
@@ -386,30 +399,55 @@ struct KeyBindingPageView: View {
     }
 
     @ViewBuilder
-    private func primaryVoiceAnnotationRows(includeDoubleA: Bool) -> some View {
-        let swapped = configStore.config.swapHoldAndTapActions
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                GestureDotPrefix(swapped ? .single : .long)
-                // Mini dark mic circle + 语音输入
+    private func dynamicButtonAnnotationRows(bindings: ButtonGestureBindings, control: ScepterControlID) -> some View {
+        let orderedSlots: [(DrawerGestureSlot, ScepterBoundAction)] = {
+            if control == .keyA {
+                // Show longPress first on A (voice dictation), then single (mouthpiece), then double (⌘A)
+                return [
+                    (.longPress, bindings.longPress),
+                    (.single, bindings.single),
+                    (.double, bindings.double)
+                ]
+            }
+            return [
+                (.single, bindings.single),
+                (.double, bindings.double),
+                (.longPress, bindings.longPress)
+            ]
+        }()
+
+        let activeSlots = orderedSlots.filter { $0.1 != .none }
+        if activeSlots.isEmpty {
+            Text("点击配置自定义改键")
+                .font(.system(size: 12))
+                .foregroundStyle(OSTheme.inkMuted)
+        } else {
+            VStack(alignment: .leading, spacing: 5.5) {
+                ForEach(activeSlots, id: \.0.id) { slot, action in
+                    annotationActionRow(slot: slot, action: action)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func annotationActionRow(slot: DrawerGestureSlot, action: ScepterBoundAction) -> some View {
+        HStack(spacing: 5.5) {
+            GestureDotPrefix(slot.dotKind)
+            switch action {
+            case .voiceDictation:
                 ZStack {
                     Circle().fill(OSTheme.inkPrimary).frame(width: 16, height: 16)
                     Image(systemName: "mic.fill")
                         .font(.system(size: 8.5, weight: .bold))
                         .foregroundStyle(.white)
                 }
-                Text(swapped ? "语音输入 (单击)" : "语音输入 (长按)")
+                Text("语音输入 (\(slot.title))")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(OSTheme.inkPrimary)
                     .fixedSize()
-            }
 
-            HStack(spacing: 5) {
-                Text("+")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(OSTheme.inkMuted)
-                    .frame(width: 14, alignment: .center)
-                // Mini orange robot icon + 智能嘴替
+            case .mouthpiece:
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(OSTheme.brandOrange)
                     .frame(width: 16, height: 16)
@@ -424,18 +462,48 @@ struct KeyBindingPageView: View {
                                 }
                             )
                     )
-                Text(swapped ? "智能嘴替 (长按)" : "智能嘴替 (单击)")
+                Text("智能嘴替 (\(slot.title))")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(OSTheme.inkPrimary)
                     .fixedSize()
-            }
 
-            if includeDoubleA {
-                HStack(spacing: 6) {
-                    GestureDotPrefix(.double)
-                    KeycapBadge("⌘", dimmed: !configStore.config.doubleTapAvoidanceEnabled)
-                    KeycapBadge("A", dimmed: !configStore.config.doubleTapAvoidanceEnabled)
+            case .aiSessionSwitcher:
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(OSTheme.auraBlue.opacity(0.16))
+                        .frame(width: 16, height: 16)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(OSTheme.auraBlue)
                 }
+                Text("大模型会话")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                    .fixedSize()
+
+            case .windowSwitcher:
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(OSTheme.inkPrimary.opacity(0.08))
+                        .frame(width: 16, height: 16)
+                    Image(systemName: "macwindow.on.rectangle")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+                }
+                Text("应用窗口切换")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                    .fixedSize()
+
+            case .keyboardShortcut(let shortcut):
+                HStack(spacing: 4) {
+                    ForEach(Array(shortcut.keycapBadges.enumerated()), id: \.offset) { _, badge in
+                        KeycapBadge(badge)
+                    }
+                }
+
+            case .none:
+                EmptyView()
             }
         }
     }
@@ -462,27 +530,23 @@ struct KeyBindingPageView: View {
     private func controlGeometricIcon(for ctrl: ScepterControlID) -> some View {
         switch ctrl {
         case .keyB:
-            // Sloped roof keycap
             RoundedRectangle(cornerRadius: 3.5, style: .continuous)
                 .fill(OSTheme.brandOrange)
                 .frame(width: 16, height: 8)
                 .rotationEffect(.degrees(-18))
                 .frame(width: 18, height: 18)
         case .keyC:
-            // Vertical left-wall capsule keycap
             Capsule(style: .continuous)
                 .fill(OSTheme.brandOrange)
                 .frame(width: 7, height: 16)
                 .frame(width: 18, height: 18)
         case .keyA:
-            // 45° upper-right shoulder sloped keycap
             RoundedRectangle(cornerRadius: 3.5, style: .continuous)
                 .fill(OSTheme.brandOrange)
                 .frame(width: 16, height: 8)
                 .rotationEffect(.degrees(42))
                 .frame(width: 18, height: 18)
         case .wheel:
-            // Half-disc protruding scroll wheel icon
             Circle()
                 .trim(from: 0.25, to: 0.75)
                 .fill(OSTheme.brandOrange)
@@ -490,7 +554,6 @@ struct KeyBindingPageView: View {
                 .frame(width: 15, height: 15)
                 .frame(width: 18, height: 18)
         case .touch:
-            // Rounded rectangle touchpad icon
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .strokeBorder(OSTheme.brandOrange, lineWidth: 2)
                 .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(OSTheme.brandOrange.opacity(0.18)))
@@ -499,30 +562,27 @@ struct KeyBindingPageView: View {
         }
     }
 
-    // MARK: - Spatial Annotation Coordinates & Leader Stub Geometry
+    // MARK: - Spatial Annotation Coordinates & Leader Stub Geometry (Official 1:1 Zero-Crossing Layout)
 
     private func isRightAnnotation(_ ctrl: ScepterControlID) -> Bool {
-        switch ctrl {
-        case .keyB, .keyA: return false
-        case .keyC, .wheel, .touch: return true
-        }
+        ScepterStageLayoutSpec.isRightAnnotation(stageKey: ctrl.stageControlKey)
     }
 
     private func annotationCenter(for ctrl: ScepterControlID, in size: CGSize) -> CGPoint {
-        let leftX = max(124, size.width * 0.16)
-        let rightX = min(size.width - 118, size.width * 0.84)
+        let leftX = max(126, size.width * 0.16)
+        let rightX = min(size.width - 122, size.width * 0.84)
 
         switch ctrl {
         case .keyB:
             return CGPoint(x: leftX, y: size.height * 0.25)
-        case .keyA:
-            return CGPoint(x: leftX + 12, y: size.height * 0.63)
         case .keyC:
-            return CGPoint(x: rightX, y: size.height * 0.24)
+            return CGPoint(x: leftX, y: size.height * 0.63)
+        case .keyA:
+            return CGPoint(x: rightX - 6, y: size.height * 0.24)
         case .wheel:
-            return CGPoint(x: rightX, y: size.height * 0.49)
+            return CGPoint(x: rightX, y: size.height * 0.51)
         case .touch:
-            return CGPoint(x: rightX, y: size.height * 0.74)
+            return CGPoint(x: rightX, y: size.height * 0.76)
         }
     }
 
@@ -530,37 +590,36 @@ struct KeyBindingPageView: View {
         let center = annotationCenter(for: ctrl, in: size)
         switch ctrl {
         case .keyB:
-            return CGPoint(x: center.x + 82, y: center.y - 18)
-        case .keyA:
-            return CGPoint(x: center.x + 106, y: center.y - 30)
+            return CGPoint(x: center.x + 86, y: center.y - 18)
         case .keyC:
-            return CGPoint(x: center.x - 84, y: center.y - 18)
+            return CGPoint(x: center.x + 86, y: center.y - 18)
+        case .keyA:
+            return CGPoint(x: center.x - 102, y: center.y - 22)
         case .wheel:
-            return CGPoint(x: center.x - 84, y: center.y - 16)
+            return CGPoint(x: center.x - 90, y: center.y - 14)
         case .touch:
-            return CGPoint(x: center.x - 84, y: center.y - 10)
+            return CGPoint(x: center.x - 90, y: center.y - 10)
         }
     }
 
-    // MARK: - Right Slide-Over Inspector Drawer (310pt pure white floating card)
+    // MARK: - Right Slide-Over Inspector Drawer (324pt pure white floating card)
 
     private func slideOverInspectorDrawer(for ctrl: ScepterControlID) -> some View {
-        let isPrimary = (primaryControl == ctrl)
-
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             // Drawer Header
             HStack(spacing: 10) {
                 controlGeometricIcon(for: ctrl)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("\(ctrl.label) 设置")
+                    Text("\(ctrl.label) 自定义改键")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(OSTheme.inkPrimary)
-                    Text(isPrimary ? "当前主语音与智能嘴替触发键（\(ctrl.keyBadge)）" : "物理硬件映射：\(ctrl.keyBadge)")
+                    Text(ctrl == .touch ? "正面电容触控区域" : "全手势自由映射 · 备用键码 \(ctrl.keyBadge)")
                         .font(.system(size: 11))
                         .foregroundStyle(OSTheme.inkSecondary)
                 }
                 Spacer()
                 Button {
+                    stopShortcutRecordingIfNeeded()
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                         drawerControl = nil
                     }
@@ -580,16 +639,13 @@ struct KeyBindingPageView: View {
             Divider().overlay(OSTheme.cardBorder)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if ctrl == .touch {
-                        touchpadDrawerSection
-                    } else if isPrimary {
-                        primaryVoiceDrawerSection
+                VStack(alignment: .leading, spacing: 14) {
+                    if let hwBtn = hardwareButton(for: ctrl) {
+                        buttonGestureEditorSection(for: ctrl, button: hwBtn)
                     } else {
-                        secondaryButtonDrawerSection(for: ctrl)
+                        touchpadDrawerSection
                     }
 
-                    // 3D Press Preview button for every interactive button
                     if ctrl != .touch {
                         Button {
                             simulatedPressToken = UUID()
@@ -606,7 +662,7 @@ struct KeyBindingPageView: View {
                 .padding(18)
             }
         }
-        .frame(width: 310)
+        .frame(width: 324)
         .frame(maxHeight: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -619,217 +675,337 @@ struct KeyBindingPageView: View {
         .shadow(color: Color.black.opacity(0.08), radius: 22, y: 6)
     }
 
-    private var primaryVoiceDrawerSection: some View {
-        let swapped = configStore.config.swapHoldAndTapActions
-        let keyName = KeyCodeNames.name(for: configStore.config.triggerKeyCode)
+    private func buttonGestureEditorSection(for ctrl: ScepterControlID, button: ScepterHardwareButton) -> some View {
+        let bindings = configStore.config.bindings(for: button)
 
-        return VStack(alignment: .leading, spacing: 14) {
-            // Dual-Action 180° Swap Card
-            VStack(alignment: .leading, spacing: 10) {
-                Text("语音输入 ⇄ 智能嘴替")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(OSTheme.inkPrimary)
+        return VStack(alignment: .leading, spacing: 12) {
+            ForEach(DrawerGestureSlot.allCases) { slot in
+                gestureConfigCard(control: ctrl, button: button, slot: slot, action: action(for: slot, in: bindings))
+            }
 
-                ZStack {
-                    VStack(spacing: 8) {
-                        drawerActionTile(
-                            badge: "长按 \(keyName)",
-                            title: swapped ? "智能嘴替（按住指令）" : "语音输入（按住直输）",
-                            icon: swapped ? "sparkles" : "mic.fill",
-                            tint: swapped ? OSTheme.auraPurple : OSTheme.brandOrange
-                        )
-                        drawerActionTile(
-                            badge: "单击 \(keyName)",
-                            title: swapped ? "语音输入（单击直输）" : "智能嘴替（改写/生成）",
-                            icon: swapped ? "mic.fill" : "sparkles",
-                            tint: swapped ? OSTheme.brandOrange : OSTheme.auraPurple
-                        )
+            if bindings.hasBothVoiceAndMouthpiece {
+                Button {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
+                        swapRotation += 180
+                        var updated = configStore.config.bindings(for: button)
+                        updated.swapVoiceAndMouthpiece()
+                        updateButtonBindings(updated, for: button)
                     }
-
-                    Button {
-                        withAnimation(.spring(response: 0.36, dampingFraction: 0.72)) {
-                            swapRotation += 180
-                            configStore.config.swapHoldAndTapActions.toggle()
-                        }
-                        coordinator.saveConfiguration()
-                    } label: {
+                } label: {
+                    HStack(spacing: 6) {
                         Image(systemName: "arrow.up.arrow.down")
                             .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(OSTheme.brandOrangeDeep)
                             .rotationEffect(.degrees(swapRotation))
-                            .frame(width: 30, height: 30)
-                            .background(Color.white, in: Circle())
-                            .overlay(Circle().strokeBorder(OSTheme.coralButtonBorder, lineWidth: 1.2))
-                            .shadow(color: OSTheme.brandOrange.opacity(0.18), radius: 6, y: 2)
+                        Text("一键互换语音输入 ⇄ 智能嘴替")
+                            .font(.system(size: 12, weight: .semibold))
                     }
-                    .buttonStyle(.plain)
-                    .help("一键互换长按与单击功能")
+                    .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(CoralPillButtonStyle())
             }
 
-            Divider().overlay(OSTheme.cardBorder)
-
-            Toggle("启用全局语音/嘴替拦截", isOn: $configStore.config.isEnabled)
-                .toggleStyle(.switch)
-                .tint(OSTheme.brandOrange)
-                .font(.system(size: 12.5, weight: .medium))
-                .onChange(of: configStore.config.isEnabled) { _, _ in
-                    coordinator.saveConfiguration()
-                }
-
-            Toggle(isOn: $configStore.config.doubleTapAvoidanceEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("双击 ⌘A 全选支持与避让")
-                        .font(.system(size: 12.5, weight: .medium))
-                    Text("按键 A 双击合成 ⌘A 全选")
-                        .font(.system(size: 11))
-                        .foregroundStyle(OSTheme.inkSecondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .tint(OSTheme.brandOrange)
-            .onChange(of: configStore.config.doubleTapAvoidanceEnabled) { _, _ in
-                coordinator.saveConfiguration()
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("长按判定阈值")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(OSTheme.inkPrimary)
-                    Spacer()
-                    Text("\(configStore.config.holdThresholdMs) ms")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(OSTheme.brandOrangeDeep)
-                }
-                Slider(
-                    value: Binding(
-                        get: { Double(min(400, max(150, configStore.config.holdThresholdMs))) },
-                        set: {
-                            configStore.config.holdThresholdMs = Int($0)
-                            coordinator.saveConfiguration()
-                        }
-                    ),
-                    in: 150...400,
-                    step: 10
-                )
-                .tint(OSTheme.brandOrange)
-            }
-
-            Divider().overlay(OSTheme.cardBorder)
-
-            // Custom keyboard trigger recorder
-            VStack(alignment: .leading, spacing: 8) {
-                Text("自定义键盘备用触发键")
-                    .font(.system(size: 12, weight: .medium))
+            HStack(spacing: 8) {
+                Button {
+                    stopShortcutRecordingIfNeeded()
+                    updateButtonBindings(AppConfig.defaultBindings(for: button), for: button)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("恢复此键默认")
+                            .font(.system(size: 12, weight: .medium))
+                    }
                     .foregroundStyle(OSTheme.inkSecondary)
-                HStack {
-                    Text(
-                        hotkeyInterceptor.isRecordingHotkey
-                            ? "请按键 (Esc 取消)…"
-                            : "\(KeyCodeNames.name(for: configStore.config.triggerKeyCode)) (\(configStore.config.triggerKeyCode))"
-                    )
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(OSTheme.inkPrimary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(OSTheme.cardBorder, lineWidth: 1))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(OSTheme.cardSubtleBg, in: Capsule())
+                    .overlay(Capsule().strokeBorder(OSTheme.cardBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
 
-                    Spacer()
+                Spacer()
+            }
 
-                    Button(hotkeyInterceptor.isRecordingHotkey ? "取消" : "录制改键") {
-                        if hotkeyInterceptor.isRecordingHotkey {
-                            hotkeyInterceptor.cancelKeyRecording()
-                        } else {
-                            hotkeyInterceptor.beginKeyRecording { newCode in
-                                configStore.config.triggerKeyCode = newCode
+            if ctrl == .keyA || bindings.hasVoiceOrMouthpiece {
+                Divider().overlay(OSTheme.cardBorder)
+
+                Toggle("启用全局按键与手势监听", isOn: $configStore.config.isEnabled)
+                    .toggleStyle(.switch)
+                    .tint(OSTheme.brandOrange)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .onChange(of: configStore.config.isEnabled) { _, _ in
+                        coordinator.saveConfiguration()
+                    }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("键盘通道长按阈值")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(OSTheme.inkPrimary)
+                        Spacer()
+                        Text("\(configStore.config.holdThresholdMs) ms")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(OSTheme.brandOrangeDeep)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(min(400, max(150, configStore.config.holdThresholdMs))) },
+                            set: {
+                                configStore.config.holdThresholdMs = Int($0)
                                 coordinator.saveConfiguration()
                             }
+                        ),
+                        in: 150...400,
+                        step: 10
+                    )
+                    .tint(OSTheme.brandOrange)
+                }
+
+                if ctrl == .keyA {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("键盘通道备用语音触发键")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                        HStack {
+                            Text(
+                                hotkeyInterceptor.isRecordingHotkey
+                                    ? "请按键 (Esc 取消)…"
+                                    : "\(KeyCodeNames.name(for: configStore.config.triggerKeyCode)) (\(configStore.config.triggerKeyCode))"
+                            )
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(OSTheme.inkPrimary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(OSTheme.cardBorder, lineWidth: 1))
+
+                            Spacer()
+
+                            Button(hotkeyInterceptor.isRecordingHotkey ? "取消" : "录制") {
+                                if hotkeyInterceptor.isRecordingHotkey {
+                                    hotkeyInterceptor.cancelKeyRecording()
+                                } else {
+                                    recordingTarget = nil
+                                    hotkeyInterceptor.beginKeyRecording { newCode in
+                                        configStore.config.triggerKeyCode = newCode
+                                        coordinator.saveConfiguration()
+                                    }
+                                }
+                            }
+                            .buttonStyle(CoralPillButtonStyle())
                         }
                     }
-                    .buttonStyle(CoralPillButtonStyle())
                 }
             }
         }
     }
 
-    private func secondaryButtonDrawerSection(for ctrl: ScepterControlID) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("当前手势映射")
-                    .font(.system(size: 13, weight: .semibold))
+    private func gestureConfigCard(
+        control: ScepterControlID,
+        button: ScepterHardwareButton,
+        slot: DrawerGestureSlot,
+        action: ScepterBoundAction
+    ) -> some View {
+        let currentCategory = BoundActionCategory.from(action)
+        let isRecordingThisSlot = recordingTarget == RecordingTarget(control: control, slot: slot)
+            && hotkeyInterceptor.isRecordingShortcut
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                GestureDotPrefix(slot.dotKind)
+                Text(slot.title)
+                    .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(OSTheme.inkPrimary)
 
-                switch ctrl {
-                case .keyB:
-                    HStack(spacing: 8) {
-                        Text("单击").font(.system(size: 12)).foregroundStyle(OSTheme.inkSecondary).frame(width: 34, alignment: .leading)
-                        KeycapBadge("Enter")
-                        Text("确认 / 换行").font(.system(size: 11.5)).foregroundStyle(OSTheme.inkMuted)
-                    }
-                    HStack(spacing: 8) {
-                        Text("双击").font(.system(size: 12)).foregroundStyle(OSTheme.inkSecondary).frame(width: 34, alignment: .leading)
-                        KeycapBadge("⌥")
-                        KeycapBadge("Enter")
-                        Text("软换行").font(.system(size: 11.5)).foregroundStyle(OSTheme.inkMuted)
-                    }
-                case .keyC:
-                    HStack(spacing: 8) {
-                        Text("单击").font(.system(size: 12)).foregroundStyle(OSTheme.inkSecondary).frame(width: 34, alignment: .leading)
-                        KeycapBadge("delete")
-                        Text("退格删除").font(.system(size: 11.5)).foregroundStyle(OSTheme.inkMuted)
-                    }
-                    HStack(spacing: 8) {
-                        Text("双击").font(.system(size: 12)).foregroundStyle(OSTheme.inkSecondary).frame(width: 34, alignment: .leading)
-                        KeycapBadge("⌘")
-                        KeycapBadge("Z")
-                        Text("撤销上一步").font(.system(size: 11.5)).foregroundStyle(OSTheme.inkMuted)
-                    }
-                case .wheel:
-                    Text("默认用于页面自然滚动浏览；也可以将其一键设为主语音/智能嘴替触发键。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(OSTheme.inkSecondary)
-                case .keyA, .touch:
-                    EmptyView()
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                Spacer()
 
-            if ctrl == .keyB || ctrl == .keyC {
-                Toggle(isOn: $configStore.config.enableCompanionButtons) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("启用机身副键快捷动作")
-                            .font(.system(size: 12.5, weight: .medium))
-                        Text("B 键回车 · C 键退格与 ⌘Z 撤销")
-                            .font(.system(size: 11))
-                            .foregroundStyle(OSTheme.inkSecondary)
+                Menu {
+                    ForEach(BoundActionCategory.allCases) { category in
+                        Button {
+                            stopShortcutRecordingIfNeeded()
+                            let nextAction = defaultAction(for: category, existing: action)
+                            setAction(nextAction, for: slot, on: button)
+                        } label: {
+                            Label(category.rawValue, systemImage: category.iconName)
+                        }
                     }
-                }
-                .toggleStyle(.switch)
-                .tint(OSTheme.brandOrange)
-                .onChange(of: configStore.config.enableCompanionButtons) { _, _ in
-                    coordinator.saveConfiguration()
-                }
-            }
-
-            Divider().overlay(OSTheme.cardBorder)
-
-            if let targetCode = ctrl.keyCode {
-                Button {
-                    configStore.config.triggerKeyCode = targetCode
-                    coordinator.saveConfiguration()
                 } label: {
-                    HStack {
-                        Image(systemName: "mic.badge.plus")
-                        Text("将此实体键设为主语音/嘴替触发键")
+                    HStack(spacing: 4) {
+                        Image(systemName: currentCategory.iconName)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(categoryAccent(currentCategory))
+                        Text(currentCategory.rawValue)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(OSTheme.inkPrimary)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(OSTheme.inkMuted)
                     }
-                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(OSTheme.keycapBorder, lineWidth: 1))
                 }
-                .buttonStyle(BrandOrangePillButtonStyle())
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             }
+
+            // Detail section for Custom Keyboard Shortcut
+            if case .keyboardShortcut(let shortcut) = action {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        ForEach(Array(shortcut.keycapBadges.enumerated()), id: \.offset) { _, badge in
+                            KeycapBadge(badge)
+                        }
+                    }
+                    Spacer()
+                    Button {
+                        if isRecordingThisSlot {
+                            stopShortcutRecordingIfNeeded()
+                        } else {
+                            recordingTarget = RecordingTarget(control: control, slot: slot)
+                            hotkeyInterceptor.beginShortcutRecording { captured in
+                                setAction(.keyboardShortcut(captured), for: slot, on: button)
+                                recordingTarget = nil
+                            }
+                        }
+                    } label: {
+                        Text(isRecordingThisSlot ? "请按键 (Esc取消)…" : "点击录制…")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(isRecordingThisSlot ? .white : OSTheme.brandOrangeDeep)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isRecordingThisSlot ? OSTheme.brandOrange : OSTheme.coralButtonBg)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(isRecordingThisSlot ? OSTheme.brandOrange : OSTheme.coralButtonBorder, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Quick preset pills
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 48), spacing: 5)],
+                    alignment: .leading,
+                    spacing: 5
+                ) {
+                    ForEach(CustomKeyShortcut.commonPresets, id: \.label) { preset in
+                        let isActivePreset = (shortcut == preset.shortcut)
+                        Button {
+                            stopShortcutRecordingIfNeeded()
+                            setAction(.keyboardShortcut(preset.shortcut), for: slot, on: button)
+                        } label: {
+                            Text(preset.label)
+                                .font(.system(size: 10.5, weight: isActivePreset ? .bold : .medium, design: .rounded))
+                                .foregroundStyle(isActivePreset ? OSTheme.brandOrangeDeep : OSTheme.inkSecondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(isActivePreset ? OSTheme.brandOrangeSoftBg : Color.white)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(isActivePreset ? OSTheme.coralButtonBorder : OSTheme.keycapBorder, lineWidth: 0.9)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else if action == .voiceDictation {
+                Text(slot == .longPress ? "按住说话，松开自动上屏" : "点按开始聆听，再按一次上屏")
+                    .font(.system(size: 11))
+                    .foregroundStyle(OSTheme.inkSecondary)
+            } else if action == .mouthpiece {
+                Text(slot == .longPress ? "按住口述修改/生成指令，松开执行" : "点按提取当前草稿，再按一次改写上屏")
+                    .font(.system(size: 11))
+                    .foregroundStyle(OSTheme.inkSecondary)
+            } else if action == .aiSessionSwitcher {
+                Text("呼出 Antigravity / Codex / Claude / Cursor 会话切换面板，滚轮直选跳转")
+                    .font(.system(size: 11))
+                    .foregroundStyle(OSTheme.inkSecondary)
+            } else if action == .windowSwitcher {
+                Text("呼出桌面应用窗口切换面板，滚轮快速置顶目标窗口")
+                    .font(.system(size: 11))
+                    .foregroundStyle(OSTheme.inkSecondary)
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isRecordingThisSlot ? OSTheme.brandOrange : OSTheme.cardBorder, lineWidth: isRecordingThisSlot ? 1.4 : 1)
+        )
+    }
+
+    private func categoryAccent(_ category: BoundActionCategory) -> Color {
+        switch category {
+        case .voiceDictation: return OSTheme.inkPrimary
+        case .mouthpiece: return OSTheme.brandOrange
+        case .aiSessionSwitcher: return OSTheme.auraBlue
+        case .windowSwitcher: return OSTheme.inkPrimary
+        case .keyboardShortcut: return OSTheme.brandOrangeDeep
+        case .none: return OSTheme.inkMuted
+        }
+    }
+
+    private func action(for slot: DrawerGestureSlot, in bindings: ButtonGestureBindings) -> ScepterBoundAction {
+        switch slot {
+        case .single: return bindings.single
+        case .double: return bindings.double
+        case .longPress: return bindings.longPress
+        }
+    }
+
+    private func defaultAction(for category: BoundActionCategory, existing: ScepterBoundAction) -> ScepterBoundAction {
+        switch category {
+        case .voiceDictation: return .voiceDictation
+        case .mouthpiece: return .mouthpiece
+        case .aiSessionSwitcher: return .aiSessionSwitcher
+        case .windowSwitcher: return .windowSwitcher
+        case .keyboardShortcut:
+            if case .keyboardShortcut(let prev) = existing {
+                return .keyboardShortcut(prev)
+            }
+            return .keyboardShortcut(.returnKey)
+        case .none:
+            return .none
+        }
+    }
+
+    private func setAction(_ action: ScepterBoundAction, for slot: DrawerGestureSlot, on button: ScepterHardwareButton) {
+        var updated = configStore.config.bindings(for: button)
+        switch slot {
+        case .single: updated.single = action
+        case .double: updated.double = action
+        case .longPress: updated.longPress = action
+        }
+        updateButtonBindings(updated, for: button)
+    }
+
+    private func updateButtonBindings(_ updated: ButtonGestureBindings, for button: ScepterHardwareButton) {
+        configStore.config.setBindings(updated, for: button)
+        // Keep legacy summary fields synchronized for keyboard-channel fallback consistency
+        if button == .buttonA {
+            if updated.longPress == .mouthpiece && updated.single == .voiceDictation {
+                configStore.config.swapHoldAndTapActions = true
+            } else if updated.longPress == .voiceDictation && updated.single == .mouthpiece {
+                configStore.config.swapHoldAndTapActions = false
+            }
+            configStore.config.doubleTapAvoidanceEnabled = (updated.double == .keyboardShortcut(.commandA))
+        }
+        coordinator.saveConfiguration()
+    }
+
+    private func stopShortcutRecordingIfNeeded() {
+        if recordingTarget != nil || hotkeyInterceptor.isRecordingShortcut || hotkeyInterceptor.isRecordingHotkey {
+            recordingTarget = nil
+            hotkeyInterceptor.cancelKeyRecording()
         }
     }
 
@@ -859,29 +1035,8 @@ struct KeyBindingPageView: View {
         }
     }
 
-    private func drawerActionTile(badge: String, title: String, icon: String, tint: Color) -> some View {
-        HStack(spacing: 9) {
-            Image(systemName: icon)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 28, height: 28)
-                .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(badge)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(OSTheme.brandOrangeDeep)
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(OSTheme.inkPrimary)
-            }
-            Spacer()
-        }
-        .padding(10)
-        .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(OSTheme.cardBorder, lineWidth: 1))
-    }
-
     private func resetAllBindings() {
+        stopShortcutRecordingIfNeeded()
         configStore.config.triggerKeyCode = KeyCodeNames.f17
         configStore.config.swapHoldAndTapActions = false
         configStore.config.doubleTapAvoidanceEnabled = true
@@ -890,6 +1045,7 @@ struct KeyBindingPageView: View {
         configStore.config.enableCompanionButtons = true
         configStore.config.touchpadEnabled = true
         configStore.config.isEnabled = true
+        configStore.config.buttonBindings = AppConfig.defaultButtonBindings()
         coordinator.saveConfiguration()
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
             drawerControl = nil

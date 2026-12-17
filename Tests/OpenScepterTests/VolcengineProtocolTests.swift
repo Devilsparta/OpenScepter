@@ -57,8 +57,8 @@ struct VolcengineProtocolTests {
         #expect(req["enable_ddc"] as? Bool == true)
         #expect(req["show_utterances"] as? Bool == true)
         #expect(req["result_type"] as? String == "full")
-        #expect(req["end_window_size"] as? Int == 800)
-        #expect(req["force_to_speech_time"] as? Int == 1000)
+        #expect(req["end_window_size"] as? Int == 600)
+        #expect(req["force_to_speech_time"] as? Int == 500)
 
         let corpus = try #require(req["corpus"] as? [String: Any])
         let contextStr = try #require(corpus["context"] as? String)

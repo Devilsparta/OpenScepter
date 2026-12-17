@@ -29,6 +29,11 @@
 - **Antigravity 等 Chromium 输入框无选区增强 + 无损写回**：
   - 读取 `AXSelectedTextAttribute`；当选区为空且前景应用命中列表（默认包含 `com.google.antigravity`）时，自动完整备份多 UTI 剪贴板 → 合成 `⌘A` → `40ms` → `⌘C` → 捕获整框草稿 → 还原剪贴板；
   - 写回时备份原剪贴板 → 写入结果 → 合成 `⌘V` → `180ms` 后恢复原剪贴板；若权限不足或焦点丢失，顶部胶囊 HUD 保持悬停并提供「复制结果」按钮，绝不丢字。
+- **v0.7.0 3D 按键修正 + 输入框上方流式字幕 HUD + 全按键自由改键 + 滚轮大模型会话切换（原生攻克 Antigravity！）**：
+  - **3D 舞台 `按键 A / B / C` 映射修正（`ABC` 零交叉布局）**：修正 WebGL2 舞台 `PART_NAMES`（`A=按键1`、`B=按键2`、`C=按键3`）、法线与聚焦镜头预设，并采用 1:1 零交叉五组引线布局（左：`按键 B / 按键 C`；右：`按键 A / 滚轮 / 触控板`）；
+  - **焦点输入框正上方实时流式字幕 HUD + 严格 FIFO 音频帧管线**：自动查询焦点输入框屏幕坐标（AX 左上角 → AppKit 左下角）并将胶囊 HUD 精准悬浮在输入框正上方 `14pt`（空间不足自动下翻、不可读时优雅回退至 Dock 上方 `54pt`），采用 `HUDTextFormatter.slidingTail` 实时跳字尾窗、明确目标宽度防 `320pt` 初次裁切、`AsyncStream` 严格 FIFO 音频帧发送及火山 ASR 低延迟参数（`end_window_size=600`、`force_to_speech_time=500`）；
+  - **全按键（`A / B / C / 滚轮`）× 全手势（`单击 / 双击 / 长按`）自由改键**：支持任意绑定「语音输入 / 智能嘴替 / 大模型会话切换 / 应用窗口切换 / 自定义组合快捷键 / 无动作」，内置 `⌘/⌥/⌃/⇧` 实时录制与常用预设胶囊、纯快捷键零麦克风误唤醒及旧版 `v0.6.0` 配置无损自动迁移；
+  - **滚轮全大模型会话切换 + 桌面窗口切换**：直接只读 SQLite3 查询 Antigravity `conversation_summaries.db`（识别 `Running` 运行中会话）、Codex `session_index.jsonl`、Claude Code `.jsonl`（排除 `-antigravity-bridge`）、Cursor 与桌面窗口；内置 **Antigravity 双保险原生直跳**（通道 A `<40ms` AX 侧边栏直点 + `⌘L`；通道 B `⌘K` 搜索粘贴 + `Return` + `⌘L` 并无损还原剪贴板）与物理滚轮闭环接管。
 - **v0.6.0 系统性架构对齐与原厂级 WebGL2 3D 舞台重做**（详见 `docs/OFFICIAL_REVERSE_SPEC.md`）：
   - **Protocol v2 硬件手势状态机修复 + 无线麦克风防休眠 `voice_inhibit`**：`Report ID 0x04` 的 `.trigger (5)` 仅启动音频预录 `Pre-Roll`、发送 19 字节 `voice_inhibit (field=0x0A)` 唤醒无线 RF 麦并挂载 `2.0s` 孤儿超时保护，彻底解决长按不能输入与单击嘴替闪退；
   - **`AVCaptureSession` 音频采集引擎 + Stereo→Mono 混音 + `tanh` 软限幅数字增益 AGC**：通过 `AVCaptureDevice(uniqueID:)` 精确绑定 `WhisPrompt Mic Stream`，混合全部有效声道并对无线麦低电平（`~0.6% RMS`）施加 `4.8x` 平滑软限幅数字增益；

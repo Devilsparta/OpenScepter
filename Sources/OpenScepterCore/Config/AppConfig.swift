@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public enum ASRProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -71,6 +72,202 @@ public struct MouthpiecePrompts: Codable, Equatable, Sendable {
     """
 }
 
+public struct CustomKeyShortcut: Codable, Equatable, Sendable {
+    public var keyCode: UInt16
+    public var command: Bool
+    public var option: Bool
+    public var control: Bool
+    public var shift: Bool
+
+    public init(
+        keyCode: UInt16,
+        command: Bool = false,
+        option: Bool = false,
+        control: Bool = false,
+        shift: Bool = false
+    ) {
+        self.keyCode = keyCode
+        self.command = command
+        self.option = option
+        self.control = control
+        self.shift = shift
+    }
+
+    public var keycapBadges: [String] {
+        var badges: [String] = []
+        if control { badges.append("⌃") }
+        if option { badges.append("⌥") }
+        if shift { badges.append("⇧") }
+        if command { badges.append("⌘") }
+        badges.append(KeyCodeNames.keycapLabel(for: keyCode))
+        return badges
+    }
+
+    public var cgEventFlags: CGEventFlags {
+        var flags: CGEventFlags = []
+        if command { flags.insert(.maskCommand) }
+        if option { flags.insert(.maskAlternate) }
+        if control { flags.insert(.maskControl) }
+        if shift { flags.insert(.maskShift) }
+        return flags
+    }
+
+    public var displayString: String {
+        keycapBadges.joined()
+    }
+
+    public static let returnKey = CustomKeyShortcut(keyCode: KeyCodeNames.returnKey)
+    public static let optionReturn = CustomKeyShortcut(keyCode: KeyCodeNames.returnKey, option: true)
+    public static let deleteKey = CustomKeyShortcut(keyCode: KeyCodeNames.deleteKey)
+    public static let commandZ = CustomKeyShortcut(keyCode: KeyCodeNames.keyZ, command: true)
+    public static let commandA = CustomKeyShortcut(keyCode: KeyCodeNames.keyA, command: true)
+    public static let commandC = CustomKeyShortcut(keyCode: KeyCodeNames.keyC, command: true)
+    public static let commandV = CustomKeyShortcut(keyCode: KeyCodeNames.keyV, command: true)
+    public static let commandK = CustomKeyShortcut(keyCode: KeyCodeNames.keyK, command: true)
+    public static let commandL = CustomKeyShortcut(keyCode: KeyCodeNames.keyL, command: true)
+
+    public static let commonPresets: [(label: String, shortcut: CustomKeyShortcut)] = [
+        ("Enter", .returnKey),
+        ("⌥Enter", .optionReturn),
+        ("Delete", .deleteKey),
+        ("⌘Z", .commandZ),
+        ("⌘A", .commandA),
+        ("⌘C", .commandC),
+        ("⌘V", .commandV),
+        ("⌘K", .commandK),
+        ("⌘L", .commandL)
+    ]
+}
+
+public enum ScepterBoundAction: Codable, Equatable, Sendable {
+    case none
+    case voiceDictation
+    case mouthpiece
+    case aiSessionSwitcher
+    case windowSwitcher
+    case keyboardShortcut(CustomKeyShortcut)
+
+    public var isVoiceOrMouthpiece: Bool {
+        self == .voiceDictation || self == .mouthpiece
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .none:
+            return "无动作"
+        case .voiceDictation:
+            return "语音输入"
+        case .mouthpiece:
+            return "智能嘴替"
+        case .aiSessionSwitcher:
+            return "大模型会话切换"
+        case .windowSwitcher:
+            return "应用窗口切换"
+        case .keyboardShortcut(let shortcut):
+            return "自定义快捷键 (\(shortcut.displayString))"
+        }
+    }
+
+    public var compactLabel: String {
+        switch self {
+        case .none: return "未绑定"
+        case .voiceDictation: return "语音输入"
+        case .mouthpiece: return "智能嘴替"
+        case .aiSessionSwitcher: return "大模型会话"
+        case .windowSwitcher: return "窗口切换"
+        case .keyboardShortcut(let shortcut): return shortcut.displayString
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case shortcut
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .type)
+        switch kind {
+        case "none":
+            self = .none
+        case "voiceDictation":
+            self = .voiceDictation
+        case "mouthpiece":
+            self = .mouthpiece
+        case "aiSessionSwitcher":
+            self = .aiSessionSwitcher
+        case "windowSwitcher":
+            self = .windowSwitcher
+        case "keyboardShortcut":
+            let shortcut = try c.decode(CustomKeyShortcut.self, forKey: .shortcut)
+            self = .keyboardShortcut(shortcut)
+        default:
+            self = .none
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .none:
+            try c.encode("none", forKey: .type)
+        case .voiceDictation:
+            try c.encode("voiceDictation", forKey: .type)
+        case .mouthpiece:
+            try c.encode("mouthpiece", forKey: .type)
+        case .aiSessionSwitcher:
+            try c.encode("aiSessionSwitcher", forKey: .type)
+        case .windowSwitcher:
+            try c.encode("windowSwitcher", forKey: .type)
+        case .keyboardShortcut(let shortcut):
+            try c.encode("keyboardShortcut", forKey: .type)
+            try c.encode(shortcut, forKey: .shortcut)
+        }
+    }
+}
+
+public struct ButtonGestureBindings: Codable, Equatable, Sendable {
+    public var single: ScepterBoundAction
+    public var double: ScepterBoundAction
+    public var longPress: ScepterBoundAction
+
+    public init(
+        single: ScepterBoundAction = .none,
+        double: ScepterBoundAction = .none,
+        longPress: ScepterBoundAction = .none
+    ) {
+        self.single = single
+        self.double = double
+        self.longPress = longPress
+    }
+
+    public var hasVoiceOrMouthpiece: Bool {
+        single.isVoiceOrMouthpiece || double.isVoiceOrMouthpiece || longPress.isVoiceOrMouthpiece
+    }
+
+    public var hasBothVoiceAndMouthpiece: Bool {
+        let actions = [single, double, longPress]
+        return actions.contains(.voiceDictation) && actions.contains(.mouthpiece)
+    }
+
+    public var activeCount: Int {
+        [single, double, longPress].filter { $0 != .none }.count
+    }
+
+    public mutating func swapVoiceAndMouthpiece() {
+        func swapped(_ action: ScepterBoundAction) -> ScepterBoundAction {
+            switch action {
+            case .voiceDictation: return .mouthpiece
+            case .mouthpiece: return .voiceDictation
+            default: return action
+            }
+        }
+        single = swapped(single)
+        double = swapped(double)
+        longPress = swapped(longPress)
+    }
+}
+
 public struct AppConfig: Codable, Equatable, Sendable {
     public var isEnabled: Bool
     public var triggerKeyCode: UInt16
@@ -85,6 +282,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var enableCompanionButtons: Bool
     /// Controls the front touchpad visual/active toggle shown on the 3D binding stage.
     public var touchpadEnabled: Bool
+    /// Per-button full gesture bindings keyed by `"buttonA"`, `"buttonB"`, `"buttonC"`, `"wheel"`.
+    public var buttonBindings: [String: ButtonGestureBindings]
 
     /// Empty string or nil means auto-select ("WhisPrompt Microphone" priority -> system default).
     public var selectedMicrophoneUID: String?
@@ -117,6 +316,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         swapHoldAndTapActions: Bool = false,
         enableCompanionButtons: Bool = true,
         touchpadEnabled: Bool = true,
+        buttonBindings: [String: ButtonGestureBindings]? = nil,
         selectedMicrophoneUID: String? = nil,
         preferredMicrophoneKeyword: String = "WhisPrompt",
         asrProvider: ASRProviderType = .volcengine,
@@ -140,6 +340,12 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.swapHoldAndTapActions = swapHoldAndTapActions
         self.enableCompanionButtons = enableCompanionButtons
         self.touchpadEnabled = touchpadEnabled
+        self.buttonBindings = buttonBindings ?? Self.migratedButtonBindings(
+            triggerKeyCode: triggerKeyCode,
+            swapHoldAndTapActions: swapHoldAndTapActions,
+            doubleTapAvoidanceEnabled: doubleTapAvoidanceEnabled,
+            enableCompanionButtons: enableCompanionButtons
+        )
         self.selectedMicrophoneUID = selectedMicrophoneUID
         self.preferredMicrophoneKeyword = preferredMicrophoneKeyword
         self.asrProvider = asrProvider
@@ -167,6 +373,20 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.swapHoldAndTapActions = try c.decodeIfPresent(Bool.self, forKey: .swapHoldAndTapActions) ?? d.swapHoldAndTapActions
         self.enableCompanionButtons = try c.decodeIfPresent(Bool.self, forKey: .enableCompanionButtons) ?? d.enableCompanionButtons
         self.touchpadEnabled = try c.decodeIfPresent(Bool.self, forKey: .touchpadEnabled) ?? d.touchpadEnabled
+        if var decodedBindings = try c.decodeIfPresent([String: ButtonGestureBindings].self, forKey: .buttonBindings) {
+            let defaults = Self.defaultButtonBindings()
+            for (k, v) in defaults where decodedBindings[k] == nil {
+                decodedBindings[k] = v
+            }
+            self.buttonBindings = decodedBindings
+        } else {
+            self.buttonBindings = Self.migratedButtonBindings(
+                triggerKeyCode: self.triggerKeyCode,
+                swapHoldAndTapActions: self.swapHoldAndTapActions,
+                doubleTapAvoidanceEnabled: self.doubleTapAvoidanceEnabled,
+                enableCompanionButtons: self.enableCompanionButtons
+            )
+        }
         self.selectedMicrophoneUID = try c.decodeIfPresent(String.self, forKey: .selectedMicrophoneUID)
         self.preferredMicrophoneKeyword = try c.decodeIfPresent(String.self, forKey: .preferredMicrophoneKeyword) ?? d.preferredMicrophoneKeyword
         self.asrProvider = try c.decodeIfPresent(ASRProviderType.self, forKey: .asrProvider) ?? d.asrProvider
@@ -181,6 +401,97 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.prompts = try c.decodeIfPresent(MouthpiecePrompts.self, forKey: .prompts) ?? d.prompts
         self.autoSelectAllEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSelectAllEnabled) ?? d.autoSelectAllEnabled
         self.autoSelectAllBundleIDs = try c.decodeIfPresent([String].self, forKey: .autoSelectAllBundleIDs) ?? d.autoSelectAllBundleIDs
+    }
+
+    public static func defaultBindings(for button: ScepterHardwareButton) -> ButtonGestureBindings {
+        switch button {
+        case .buttonA:
+            return ButtonGestureBindings(
+                single: .mouthpiece,
+                double: .keyboardShortcut(.commandA),
+                longPress: .voiceDictation
+            )
+        case .buttonB:
+            return ButtonGestureBindings(
+                single: .keyboardShortcut(.returnKey),
+                double: .keyboardShortcut(.optionReturn),
+                longPress: .none
+            )
+        case .buttonC:
+            return ButtonGestureBindings(
+                single: .keyboardShortcut(.deleteKey),
+                double: .keyboardShortcut(.commandZ),
+                longPress: .none
+            )
+        case .wheel:
+            return ButtonGestureBindings(
+                single: .aiSessionSwitcher,
+                double: .windowSwitcher,
+                longPress: .none
+            )
+        }
+    }
+
+    public static func defaultButtonBindings() -> [String: ButtonGestureBindings] {
+        [
+            "buttonA": defaultBindings(for: .buttonA),
+            "buttonB": defaultBindings(for: .buttonB),
+            "buttonC": defaultBindings(for: .buttonC),
+            "wheel": defaultBindings(for: .wheel)
+        ]
+    }
+
+    /// Generates `buttonBindings` from legacy v0.6.0 top-level toggle fields so existing user configs migrate losslessly.
+    public static func migratedButtonBindings(
+        triggerKeyCode: UInt16,
+        swapHoldAndTapActions: Bool,
+        doubleTapAvoidanceEnabled: Bool,
+        enableCompanionButtons: Bool
+    ) -> [String: ButtonGestureBindings] {
+        var result: [String: ButtonGestureBindings] = [
+            "buttonA": ButtonGestureBindings(
+                single: .none,
+                double: doubleTapAvoidanceEnabled ? .keyboardShortcut(.commandA) : .none,
+                longPress: .none
+            ),
+            "buttonB": enableCompanionButtons ? defaultBindings(for: .buttonB) : ButtonGestureBindings(),
+            "buttonC": enableCompanionButtons ? defaultBindings(for: .buttonC) : ButtonGestureBindings(),
+            "wheel": defaultBindings(for: .wheel)
+        ]
+
+        let primaryButton = ScepterHardwareButton.from(triggerKeyCode: triggerKeyCode)
+        let primaryKey = primaryButton.configKey
+        var primaryBindings = result[primaryKey] ?? ButtonGestureBindings()
+        primaryBindings.longPress = swapHoldAndTapActions ? .mouthpiece : .voiceDictation
+        primaryBindings.single = swapHoldAndTapActions ? .voiceDictation : .mouthpiece
+        if primaryButton == .buttonA {
+            primaryBindings.double = doubleTapAvoidanceEnabled ? .keyboardShortcut(.commandA) : .none
+        }
+        result[primaryKey] = primaryBindings
+        return result
+    }
+
+    public func bindings(for button: ScepterHardwareButton) -> ButtonGestureBindings {
+        buttonBindings[button.configKey] ?? Self.defaultBindings(for: button)
+    }
+
+    public mutating func setBindings(_ bindings: ButtonGestureBindings, for button: ScepterHardwareButton) {
+        buttonBindings[button.configKey] = bindings
+    }
+
+    public func resolvedHardwareBindings() -> [ScepterHardwareButton: ButtonGestureBindings] {
+        var map: [ScepterHardwareButton: ButtonGestureBindings] = [:]
+        for btn in ScepterHardwareButton.allCases {
+            map[btn] = bindings(for: btn)
+        }
+        return map
+    }
+
+    public var totalActiveBindingCount: Int {
+        let btnCount = ScepterHardwareButton.allCases.reduce(0) { acc, btn in
+            acc + bindings(for: btn).activeCount
+        }
+        return btnCount + (touchpadEnabled ? 1 : 0)
     }
 }
 

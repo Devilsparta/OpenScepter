@@ -61,6 +61,7 @@ build_via_swiftc_fallback() {
         -L "${FALLBACK_OUT}" \
         -lOpenScepterCore \
         -lz \
+        -lsqlite3 \
         -lcompression \
         -framework Cocoa \
         -framework SwiftUI \
@@ -130,9 +131,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.6.0</string>
+    <string>0.7.0</string>
     <key>CFBundleVersion</key>
-    <string>7</string>
+    <string>8</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

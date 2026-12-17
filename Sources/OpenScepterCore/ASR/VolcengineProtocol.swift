@@ -93,8 +93,8 @@ public struct VolcengineFullClientPayload: Codable, Equatable, Sendable {
             enableDDC: Bool = true,
             showUtterances: Bool = true,
             resultType: String = "full",
-            endWindowSize: Int = 800,
-            forceToSpeechTime: Int = 1000,
+            endWindowSize: Int = 600,
+            forceToSpeechTime: Int = 500,
             corpus: CorpusSection? = nil
         ) {
             self.modelName = modelName

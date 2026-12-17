@@ -398,6 +398,67 @@ public final class FocusTextBridge {
         return .pastedAutomatically
     }
 
+    /// Pure coordinate transform from macOS Accessibility top-left screen coordinates
+    /// (origin at primary screen top-left, Y increasing downward) to AppKit bottom-left screen coordinates.
+    /// Rejects anomalous/non-input frames (width < 20, height < 10, or height > 600).
+    public static func convertAXRectToAppKit(
+        axOrigin: CGPoint,
+        axSize: CGSize,
+        primaryScreenMaxY: CGFloat
+    ) -> NSRect? {
+        guard axOrigin.x.isFinite, axOrigin.y.isFinite,
+              axSize.width.isFinite, axSize.height.isFinite,
+              primaryScreenMaxY.isFinite else {
+            return nil
+        }
+        guard axSize.width >= 20, axSize.height >= 10, axSize.height <= 600 else {
+            return nil
+        }
+        let appKitY = primaryScreenMaxY - axOrigin.y - axSize.height
+        return NSRect(x: axOrigin.x, y: appKitY, width: axSize.width, height: axSize.height)
+    }
+
+    /// Queries the screen bounding rect (in AppKit bottom-left coordinates) of the foreground app's
+    /// focused UI element (`kAXFocusedUIElementAttribute`), returning `nil` if unavailable or anomalous.
+    public func queryFocusedElementScreenRect(primaryScreenMaxY: CGFloat? = nil) -> NSRect? {
+        guard let focused = copyFocusedAXElement() else { return nil }
+
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(focused, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef,
+              let sizeVal = sizeRef else {
+            return nil
+        }
+
+        var axPoint = CGPoint.zero
+        var axSize = CGSize.zero
+        // swiftlint:disable force_cast
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &axPoint),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &axSize) else {
+            return nil
+        }
+        // swiftlint:enable force_cast
+
+        let maxY: CGFloat
+        if let explicit = primaryScreenMaxY {
+            maxY = explicit
+        } else if let primary = NSScreen.screens.first(where: { abs($0.frame.origin.x) < 1 && abs($0.frame.origin.y) < 1 }) {
+            maxY = primary.frame.maxY
+        } else if let first = NSScreen.screens.first {
+            maxY = first.frame.maxY
+        } else {
+            return nil
+        }
+
+        return Self.convertAXRectToAppKit(
+            axOrigin: axPoint,
+            axSize: axSize,
+            primaryScreenMaxY: maxY
+        )
+    }
+
     // MARK: - Accessibility Helpers
 
     private func copyFocusedAXElement() -> AXUIElement? {
