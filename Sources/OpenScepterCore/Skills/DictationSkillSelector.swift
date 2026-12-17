@@ -173,7 +173,7 @@ public struct DictationSkillSelector: Equatable, Sendable {
 
     /// Builds a compact centered pill strip around `previewIndex` for HUD marquee display.
     /// Returns `nil` when the preview ring is not open.
-    public func hudPreviewPills(maxVisible: Int = 4) -> [HUDQuickSkillPill]? {
+    public func hudPreviewPills(maxVisible: Int = 3) -> [HUDQuickSkillPill]? {
         guard let pIdx = previewIndex, options.indices.contains(pIdx) else {
             return nil
         }
@@ -201,6 +201,110 @@ public struct DictationSkillSelector: Equatable, Sendable {
                 isPreviewHighlighted: (idx == pIdx),
                 isCurrentlyConfirmed: (opt == confirmedOption)
             )
+        }
+    }
+}
+
+/// 0ms `.trigger`-driven gesture tracker for chorded Button C / Button B skill switching
+/// while holding Button A during dictation (eliminates 250ms `.single` delay, handles heavy
+/// `.longStart` presses on C/B, and accurately restores pre-double-tap snapshots on C `.double`).
+public struct ChordedSkillGestureTracker: Equatable, Sendable {
+    public var doubleTapWindow: TimeInterval
+
+    private var snapshotBeforeCTapSequence: DictationSkillSelector? = nil
+    private var lastCTriggerTime: TimeInterval? = nil
+    private var cCycleHandledOnTrigger: Bool = false
+    private var bConfirmHandledOnTrigger: Bool = false
+
+    public init(doubleTapWindow: TimeInterval = 0.36) {
+        self.doubleTapWindow = doubleTapWindow
+    }
+
+    public mutating func reset() {
+        snapshotBeforeCTapSequence = nil
+        lastCTriggerTime = nil
+        cCycleHandledOnTrigger = false
+        bConfirmHandledOnTrigger = false
+    }
+
+    /// Processes a chord companion button gesture (`buttonC` or `buttonB`) against `selector`.
+    /// Returns `true` when `selector` was updated and HUD should refresh.
+    @discardableResult
+    public mutating func handle(
+        button: ScepterHardwareButton,
+        gesture: ScepterHardwareGesture,
+        now: TimeInterval,
+        selector: inout DictationSkillSelector
+    ) -> Bool {
+        switch button {
+        case .buttonC:
+            switch gesture {
+            case .trigger:
+                let isSecondRapidTap = lastCTriggerTime.map { (now - $0) <= doubleTapWindow } ?? false
+                if !isSecondRapidTap {
+                    snapshotBeforeCTapSequence = selector
+                    selector.cycleNext()
+                    lastCTriggerTime = now
+                    cCycleHandledOnTrigger = true
+                    return true
+                } else {
+                    // Second rapid tap of a potential double-tap: keep original snapshot & do NOT advance yet.
+                    lastCTriggerTime = now
+                    cCycleHandledOnTrigger = false
+                    return false
+                }
+
+            case .single, .longStart:
+                if cCycleHandledOnTrigger {
+                    cCycleHandledOnTrigger = false
+                    return false
+                }
+                selector.cycleNext()
+                return true
+
+            case .double:
+                if let snap = snapshotBeforeCTapSequence {
+                    selector = snap
+                }
+                selector.confirmPreviewSelection()
+                snapshotBeforeCTapSequence = nil
+                cCycleHandledOnTrigger = false
+                lastCTriggerTime = nil
+                return true
+
+            case .longEnd:
+                return false
+            }
+
+        case .buttonB:
+            switch gesture {
+            case .trigger:
+                selector.confirmPreviewSelection()
+                bConfirmHandledOnTrigger = true
+                return true
+
+            case .single, .longStart:
+                if bConfirmHandledOnTrigger {
+                    bConfirmHandledOnTrigger = false
+                    return false
+                }
+                selector.confirmPreviewSelection()
+                return true
+
+            case .double:
+                if !bConfirmHandledOnTrigger && !selector.wasManuallyConfirmed {
+                    selector.confirmPreviewSelection()
+                    return true
+                }
+                bConfirmHandledOnTrigger = false
+                return false
+
+            case .longEnd:
+                return false
+            }
+
+        case .buttonA, .wheel:
+            return false
         }
     }
 }

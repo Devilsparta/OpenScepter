@@ -65,6 +65,19 @@ public final class ProtocolV2GestureRouter {
         preRollButton = nil
     }
 
+    /// Immediately promotes an armed dictation pre-roll into active `.holdDictation`
+    /// when the user presses a chord companion button (C or B) before the 240-300ms hold threshold expires.
+    /// Subsequent trailing `.longStart` from the same `activeButton` remains an idempotent no-op.
+    @discardableResult
+    public func promotePreRollToHoldDictationIfArmed() -> Bool {
+        guard isPreRollArmed else { return false }
+        activeButton = preRollButton ?? .buttonA
+        activeOrigin = .holdDictation
+        isPreRollArmed = false
+        preRollButton = nil
+        return true
+    }
+
     /// Handles an orphan pre-roll watchdog expiration (2.0s after `.trigger` with no follow-up gesture).
     public func handlePreRollTimeout() -> [ProtocolV2GestureCommand] {
         guard activeOrigin == .none && isPreRollArmed else {
@@ -113,6 +126,9 @@ public final class ProtocolV2GestureRouter {
                 activeOrigin = .none
                 activeButton = nil
                 commands.append(.finishDictation)
+            case .holdDictation where activeButton == event.button:
+                // Idempotent no-op when pre-roll was already promoted early by chorded C/B press.
+                return []
             case .tapMouthpiece, .tapDictation, .holdDictation, .holdMouthpiece:
                 // Allow non-voice actions on other buttons even while idle check doesn't apply;
                 // ignore conflicting voice actions while another recording session is active.
@@ -169,6 +185,15 @@ public final class ProtocolV2GestureRouter {
                         hadPreRoll: hadPreRoll
                     )
                 )
+            case .holdDictation where activeButton == event.button:
+                // If pre-roll was promoted early via chorded C/B press and the user releases A
+                // before the 240ms hold threshold, firmware emits `.single` instead of `.longEnd`;
+                // cleanly finish dictation so the session never hangs.
+                activeOrigin = .none
+                activeButton = nil
+                isPreRollArmed = false
+                preRollButton = nil
+                return [.cancelPreRollTimeout, .finishDictation]
             case .tapMouthpiece, .tapDictation, .holdDictation, .holdMouthpiece:
                 if !buttonBindings.single.isVoiceOrMouthpiece {
                     commands.append(contentsOf: dispatchNonVoiceAction(buttonBindings.single))

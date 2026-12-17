@@ -133,6 +133,16 @@ public final class HotkeyStateMachine {
         state = .idle
     }
 
+    /// Promotes a `.pendingHold` pre-roll immediately into `.dictationActive` (cancelling the pending hold timer)
+    /// when a chord companion key (C/B) arrives before `holdThresholdMs` expires.
+    @discardableResult
+    public func promotePendingHoldToDictationIfArmed() -> Bool {
+        guard state == .pendingHold else { return false }
+        cancelTimers()
+        state = .dictationActive
+        return true
+    }
+
     @discardableResult
     public func handle(_ event: KeyEventInput) -> KeyEventOutcome {
         // Ignore system key-repeat events entirely.

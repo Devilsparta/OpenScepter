@@ -59,6 +59,8 @@ public final class AppCoordinator: ObservableObject {
     private var activeTargetApp: ForegroundAppInfo?
     private var dictationSkillSelector: DictationSkillSelector?
     private var preRollSkillSelector: DictationSkillSelector?
+    private var chordedSkillTracker = ChordedSkillGestureTracker()
+    private var isKeyboardF17PreRollActive: Bool = false
     private var activeDictationHUDMeta: (
         partialText: String,
         keyName: String,
@@ -78,6 +80,7 @@ public final class AppCoordinator: ObservableObject {
     private var _isSwitcherActiveFlag: Bool = false
     private var _isHIDTelemetryConnectedFlag: Bool = false
     private var _reverseWheelDirectionFlag: Bool = false
+    private var _isHardwareDictationChordActiveFlag: Bool = false
     private var scrollQuantizer = SwitcherScrollQuantizer()
     private var fallbackHoldTimers: [ScepterHardwareButton: DispatchWorkItem] = [:]
     private var fallbackDidFireLongStart: Set<ScepterHardwareButton> = []
@@ -508,6 +511,18 @@ public final class AppCoordinator: ObservableObject {
             self?.getHIDTelemetryConnectedFlag() ?? false
         }
 
+        hotkeyInterceptor.isHardwareDictationChordActive = { [weak self] in
+            self?.getHardwareDictationChordActiveFlag() ?? false
+        }
+
+        hotkeyInterceptor.onChordCompanionKeyDuringHardwareHold = { [weak self] button, gesture in
+            guard let self else { return false }
+            Task { @MainActor [weak self] in
+                self?.handleKeyboardChordCompanionKey(button: button, gesture: gesture)
+            }
+            return true
+        }
+
         // Hardware Report ID 0x02 1:1 physical wheel detent hook (zero idle CPU when switcher hidden)
         telemetryMonitor.isWheelCaptureActive = { [weak self] in
             self?.getSwitcherActiveFlag() ?? false
@@ -596,6 +611,30 @@ public final class AppCoordinator: ObservableObject {
         switcherLock.lock()
         _reverseWheelDirectionFlag = reversed
         switcherLock.unlock()
+    }
+
+    private func refreshHardwareDictationChordFlag() {
+        let cfg = configStore.config
+        let isHardwareCapable = !cfg.standaloneKeyboardMode || (cfg.triggerKeyCode == KeyCodeNames.f17)
+        let isV2PreRollForDictation = v2GestureRouter.isPreRollArmed
+            && (v2GestureRouter.preRollButton.map { cfg.bindings(for: $0).longPress == .voiceDictation } ?? false)
+        let active = isHardwareCapable && (
+            (menuBarState == .dictation)
+                || (v2GestureRouter.activeOrigin == .holdDictation)
+                || (v2GestureRouter.activeOrigin == .tapDictation)
+                || isV2PreRollForDictation
+                || isKeyboardF17PreRollActive
+        )
+        switcherLock.lock()
+        _isHardwareDictationChordActiveFlag = active
+        switcherLock.unlock()
+    }
+
+    private func getHardwareDictationChordActiveFlag() -> Bool {
+        switcherLock.lock()
+        let v = _isHardwareDictationChordActiveFlag
+        switcherLock.unlock()
+        return v
     }
 
     public func openSwitcher(mode: SwitcherMode, openedViaWheelHold: Bool = false) {
@@ -763,6 +802,7 @@ public final class AppCoordinator: ObservableObject {
             isEnabled: configStore.config.isEnabled,
             forceExitActiveSession: forceExitActiveSession
         )
+        refreshHardwareDictationChordFlag()
     }
 
     // MARK: - Protocol v2 Hardware Gesture Closed-Loop (Report ID 0x04)
@@ -800,7 +840,7 @@ public final class AppCoordinator: ObservableObject {
             return
         }
 
-        // 2.5 v1.1.0 Chorded live skill switching while holding dictation button (incl. Pre-Roll early press)
+        // 2.5 v1.2.1 Chorded live skill switching while holding dictation button (0ms .trigger + Pre-Roll early promotion)
         let isDictationActive = (menuBarState == .dictation)
             || (v2GestureRouter.activeOrigin == .holdDictation)
             || (v2GestureRouter.activeOrigin == .tapDictation)
@@ -812,15 +852,18 @@ public final class AppCoordinator: ObservableObject {
         if (isDictationActive || isDictationPreRoll)
             && (event.button == .buttonC || event.button == .buttonB)
             && !isTriggeringDictationButton {
-            switch (event.button, event.gesture) {
-            case (.buttonC, .single):
-                handleChordedSkillCycle(isPreRoll: !isDictationActive)
-            case (.buttonC, .double), (.buttonB, .single):
-                handleChordedSkillConfirm(isPreRoll: !isDictationActive)
-            default:
-                // Swallow .trigger / .longStart / .longEnd / buttonB .double so no Delete/Enter leaks into focused input
-                break
+            if isDictationPreRoll && !isDictationActive && event.gesture != .longEnd {
+                let promotedButton = v2GestureRouter.preRollButton ?? .buttonA
+                if v2GestureRouter.promotePreRollToHoldDictationIfArmed() {
+                    cancelPreRollTimeoutTimer()
+                    startDictationSession(
+                        isTapMode: false,
+                        includePreRoll: true,
+                        sourceKeyCode: promotedButton.virtualKeyCode
+                    )
+                }
             }
+            applyChordedSkillGesture(button: event.button, gesture: event.gesture)
             return
         }
 
@@ -828,11 +871,13 @@ public final class AppCoordinator: ObservableObject {
             event: event,
             bindings: cfg.resolvedHardwareBindings()
         )
+        refreshHardwareDictationChordFlag()
         let openedViaWheelHold = (event.button == .wheel && event.gesture == .longStart)
 
         for command in commands {
             executeV2Command(command, sourceKeyCode: keyCode, openedViaWheelHold: openedViaWheelHold)
         }
+        refreshHardwareDictationChordFlag()
     }
 
     private func executeV2Command(
@@ -917,27 +962,44 @@ public final class AppCoordinator: ObservableObject {
         let swapped = configStore.config.swapHoldAndTapActions
         switch action {
         case .startPreRoll:
+            if configStore.config.triggerKeyCode == KeyCodeNames.f17 {
+                isKeyboardF17PreRollActive = true
+                refreshHardwareDictationChordFlag()
+            }
             beginPreRoll()
         case .cancelPreRollSilently:
+            isKeyboardF17PreRollActive = false
+            refreshHardwareDictationChordFlag()
             cancelPreRollSilently()
         case .enterDictation:
+            isKeyboardF17PreRollActive = false
             cancelPreRollTimeoutTimer()
+            if menuBarState == .dictation && activeRecordingSessionID != nil {
+                // Already promoted early during F17 pre-roll by chorded C/B press; keep current session & skill selector.
+                refreshHardwareDictationChordFlag()
+                return
+            }
             v2GestureRouter.activeOrigin = swapped ? .tapDictation : .holdDictation
             startDictationSession(isTapMode: swapped, includePreRoll: true)
         case .finishDictation:
+            isKeyboardF17PreRollActive = false
             v2GestureRouter.reset()
             finishDictationSession()
         case .enterMouthpiece:
+            isKeyboardF17PreRollActive = false
             cancelPreRollTimeoutTimer()
             v2GestureRouter.activeOrigin = swapped ? .holdMouthpiece : .tapMouthpiece
             startMouthpieceSession(isHoldMode: swapped, includePreRoll: true)
         case .finishMouthpiece:
+            isKeyboardF17PreRollActive = false
             v2GestureRouter.reset()
             finishMouthpieceSession()
         case .cancelActiveSession:
+            isKeyboardF17PreRollActive = false
             v2GestureRouter.reset()
             cancelActiveSession()
         }
+        refreshHardwareDictationChordFlag()
     }
 
     private func finishActiveSessionFromHUD() {
@@ -980,7 +1042,9 @@ public final class AppCoordinator: ObservableObject {
 
     private func cancelPreRollSilently() {
         guard activeRecordingSessionID == nil else { return }
+        isKeyboardF17PreRollActive = false
         preRollSkillSelector = nil
+        chordedSkillTracker.reset()
         audioCapture.stop(flushRemaining: false)
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         hudViewModel.resetWaveform()
@@ -1009,24 +1073,55 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func handleChordedSkillCycle(isPreRoll: Bool) {
-        ensureDictationSkillSelector(isPreRoll: isPreRoll)
-        if isPreRoll {
-            preRollSkillSelector?.cycleNext()
-        } else {
-            dictationSkillSelector?.cycleNext()
+    private func applyChordedSkillGesture(button: ScepterHardwareButton, gesture: ScepterHardwareGesture) {
+        ensureDictationSkillSelector(isPreRoll: false)
+        guard var selector = dictationSkillSelector else { return }
+        let changed = chordedSkillTracker.handle(
+            button: button,
+            gesture: gesture,
+            now: CFAbsoluteTimeGetCurrent(),
+            selector: &selector
+        )
+        dictationSkillSelector = selector
+        if changed {
             refreshDictationHUDPresentation()
         }
     }
 
-    private func handleChordedSkillConfirm(isPreRoll: Bool) {
-        ensureDictationSkillSelector(isPreRoll: isPreRoll)
-        if isPreRoll {
-            preRollSkillSelector?.confirmPreviewSelection()
-        } else {
-            dictationSkillSelector?.confirmPreviewSelection()
-            refreshDictationHUDPresentation()
+    private func handleKeyboardChordCompanionKey(button: ScepterHardwareButton, gesture: ScepterHardwareGesture) {
+        guard configStore.config.isEnabled, !switcherViewModel.isVisible else { return }
+
+        let isDictationActive = (menuBarState == .dictation)
+            || (v2GestureRouter.activeOrigin == .holdDictation)
+            || (v2GestureRouter.activeOrigin == .tapDictation)
+
+        if !isDictationActive {
+            if v2GestureRouter.isPreRollArmed,
+               let preRollBtn = v2GestureRouter.preRollButton,
+               configStore.config.bindings(for: preRollBtn).longPress == .voiceDictation {
+                if v2GestureRouter.promotePreRollToHoldDictationIfArmed() {
+                    cancelPreRollTimeoutTimer()
+                    startDictationSession(
+                        isTapMode: false,
+                        includePreRoll: true,
+                        sourceKeyCode: preRollBtn.virtualKeyCode
+                    )
+                }
+            } else if isKeyboardF17PreRollActive {
+                isKeyboardF17PreRollActive = false
+                _ = hotkeyInterceptor.stateMachine.promotePendingHoldToDictationIfArmed()
+                v2GestureRouter.activeOrigin = .holdDictation
+                startDictationSession(
+                    isTapMode: false,
+                    includePreRoll: true,
+                    sourceKeyCode: KeyCodeNames.f17
+                )
+            } else {
+                return
+            }
         }
+
+        applyChordedSkillGesture(button: button, gesture: gesture)
     }
 
     private func refreshDictationHUDPresentation() {
@@ -1126,6 +1221,7 @@ public final class AppCoordinator: ObservableObject {
         // Capture & lock focused input field rect (rejects AXWebArea & height > 240 -> bottom golden zone)
         hudViewModel.anchorRect = focusBridge.queryFocusedElementScreenRect()
         menuBarState = .dictation
+        refreshHardwareDictationChordFlag()
         telemetryMonitor.setVoiceSleepInhibit(active: true)
 
         let keyName = triggerDisplayLabel(for: sourceKeyCode ?? configStore.config.triggerKeyCode)
@@ -1136,6 +1232,7 @@ public final class AppCoordinator: ObservableObject {
             dictationSkillSelector = preRollSel
             preRollSkillSelector = nil
         } else {
+            chordedSkillTracker.reset()
             let matchedSkill = SkillMatcher.matchedSkill(
                 for: activeTargetApp?.bundleIdentifier,
                 in: configStore.config
@@ -1269,7 +1366,10 @@ public final class AppCoordinator: ObservableObject {
         )
         dictationSkillSelector = nil
         preRollSkillSelector = nil
+        chordedSkillTracker.reset()
+        isKeyboardF17PreRollActive = false
         activeDictationHUDMeta = nil
+        refreshHardwareDictationChordFlag()
         let vocab = configStore.config.customVocabulary
         activeASR = nil
 
@@ -1716,8 +1816,11 @@ public final class AppCoordinator: ObservableObject {
         activeRecordingSessionID = nil
         dictationSkillSelector = nil
         preRollSkillSelector = nil
+        chordedSkillTracker.reset()
+        isKeyboardF17PreRollActive = false
         activeDictationHUDMeta = nil
         v2GestureRouter.reset()
+        refreshHardwareDictationChordFlag()
         activeSessionTask?.cancel()
         activeSessionTask = nil
         resetAudioSenderPipeline()
@@ -1762,8 +1865,11 @@ public final class AppCoordinator: ObservableObject {
         activeRecordingSessionID = nil
         dictationSkillSelector = nil
         preRollSkillSelector = nil
+        chordedSkillTracker.reset()
+        isKeyboardF17PreRollActive = false
         activeDictationHUDMeta = nil
         v2GestureRouter.reset()
+        refreshHardwareDictationChordFlag()
         resetAudioSenderPipeline()
         audioCapture.stop(flushRemaining: false)
         telemetryMonitor.setVoiceSleepInhibit(active: false)

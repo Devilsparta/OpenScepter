@@ -43,6 +43,15 @@ public final class HotkeyInterceptor: ObservableObject {
     /// (preventing macOS system alert beeps) and NEVER forwarded to `onFallbackHardwareKey`.
     public var isHIDTelemetryActive: (() -> Bool)?
 
+    /// Thread-safe check reporting whether a hardware dictation hold (or pre-roll) is active,
+    /// enabling keyboard-channel interception of onboard companion keys (`Backspace 51` = C single,
+    /// `⌘Z` = C double, `Return 36 / KeypadEnter 76` = B single, `⌥Return` = B double).
+    public var isHardwareDictationChordActive: (() -> Bool)?
+
+    /// Fires when an onboard companion key (`Backspace`, `⌘Z`, `Return`) is pressed during an active
+    /// hardware dictation hold/pre-roll. Return `true` to swallow the event so nothing leaks to the focused input.
+    public var onChordCompanionKeyDuringHardwareHold: ((ScepterHardwareButton, ScepterHardwareGesture) -> Bool)?
+
     /// Switcher overlay hooks: checked with zero allocations on every `.scrollWheel` event.
     public var isSwitcherActive: (() -> Bool)?
     /// Receives vertical scroll wheel delta when the Switcher overlay is visible (legacy 2-arg hook).
@@ -62,6 +71,9 @@ public final class HotkeyInterceptor: ObservableObject {
     // Modifier-only trigger state (e.g. Right Option 61 / Right Command 54)
     public private(set) var isModifierTriggerPressed: Bool = false
     public private(set) var modifierComboAborted: Bool = false
+
+    // KeyCodes consumed on keyDown during hardware chorded skill switching so matching keyUp/autorepeat is also swallowed.
+    private var consumedChordKeyCodes: Set<UInt16> = []
 
     public init(
         triggerKeyCode: UInt16 = KeyCodeNames.f17,
@@ -151,6 +163,7 @@ public final class HotkeyInterceptor: ObservableObject {
         if !isEnabled || triggerChanged {
             isModifierTriggerPressed = false
             modifierComboAborted = false
+            consumedChordKeyCodes.removeAll()
             stateMachine.reset()
         }
     }
@@ -253,6 +266,7 @@ public final class HotkeyInterceptor: ObservableObject {
     public func stop() {
         isModifierTriggerPressed = false
         modifierComboAborted = false
+        consumedChordKeyCodes.removeAll()
         stateMachine.reset()
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -453,8 +467,36 @@ public final class HotkeyInterceptor: ObservableObject {
             }
         }
 
+        // Always consume trailing keyUp for any onboard companion key swallowed on keyDown during a chord.
+        if !isKeyDown && consumedChordKeyCodes.remove(keyCode) != nil {
+            return true
+        }
+
         guard isEnabled else {
             return false
+        }
+
+        // 5.5 Hardware dictation chord interception for onboard USB keyboard fallback keys (Report ID 0x01):
+        // When the receiver emits onboard keycodes (Backspace 51 / ⌘Z / Return 36 / ⌥Return) while holding
+        // hardware Button A (F17 or HID dictation/pre-roll), intercept and route to chorded skill switching.
+        let isNonModifierTrigger = !KeyCodeNames.modifierKeyCodes.contains(stateMachine.triggerKeyCode)
+        let isLocalF17HoldActive = isNonModifierTrigger
+            && ScepterHardwareButton.exactFrom(virtualKeyCode: stateMachine.triggerKeyCode) == .buttonA
+            && stateMachine.state != .idle
+        let isHardwareChordWindowActive = isLocalF17HoldActive || (isHardwareDictationChordActive?() == true)
+
+        if isHardwareChordWindowActive {
+            if isKeyDown {
+                if isAutorepeat && consumedChordKeyCodes.contains(keyCode) {
+                    return true
+                }
+                if !isAutorepeat, let mapped = mapOnboardChordCompanionKey(keyCode: keyCode, flags: flags) {
+                    if onChordCompanionKeyDuringHardwareHold?(mapped.0, mapped.1) == true {
+                        consumedChordKeyCodes.insert(keyCode)
+                        return true
+                    }
+                }
+            }
         }
 
         // 6. Protocol v2 Vendor HID (0xFF00) exclusivity for F17–F20
@@ -483,6 +525,30 @@ public final class HotkeyInterceptor: ObservableObject {
         }
 
         return outcome.consumeEvent
+    }
+
+    private func mapOnboardChordCompanionKey(
+        keyCode: UInt16,
+        flags: CGEventFlags
+    ) -> (ScepterHardwareButton, ScepterHardwareGesture)? {
+        let hasCmd = flags.contains(.maskCommand)
+        let hasOpt = flags.contains(.maskAlternate)
+        let hasCtrl = flags.contains(.maskControl)
+        let hasShift = flags.contains(.maskShift)
+
+        switch keyCode {
+        case KeyCodeNames.deleteKey:
+            guard !hasCmd && !hasOpt && !hasCtrl && !hasShift else { return nil }
+            return (.buttonC, .single)
+        case KeyCodeNames.keyZ:
+            guard hasCmd && !hasOpt && !hasCtrl && !hasShift else { return nil }
+            return (.buttonC, .double)
+        case KeyCodeNames.returnKey, KeyCodeNames.keypadEnter:
+            guard !hasCmd && !hasCtrl && !hasShift else { return nil }
+            return (.buttonB, hasOpt ? .double : .single)
+        default:
+            return nil
+        }
     }
 
     private func abortActiveModifierCombo() {

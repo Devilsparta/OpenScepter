@@ -53,7 +53,7 @@ public enum HUDPresentation: Equatable {
         switch self {
         case .hidden: return 536
         case .dictation(_, _, _, _, _, _, _, _, let previewStrip):
-            return previewStrip != nil ? 560 : 536
+            return previewStrip != nil ? 596 : 536
         case .mouthpieceRecording: return 584
         case .mouthpieceThinking, .manualCopy: return 536
         case .error: return 480
@@ -199,7 +199,7 @@ public final class FloatingCapsulePanel: NSPanel {
         if case .toast = state {
             width = min(max(fitting.width, targetWidth), 520)
         } else {
-            width = max(targetWidth, min(fitting.width, 600))
+            width = max(targetWidth, min(fitting.width, 620))
         }
         let height = min(max(fitting.height, 102), 440)
 
@@ -273,7 +273,7 @@ struct CapsuleHUDView: View {
 
             case .dictation(let partialText, let keyName, let isTapMode, let micLabel, let isHandsetMic, let engineLabel, let confirmedSkillLabel, let isSkillManuallyConfirmed, let skillPreviewStrip):
                 let hasPreview = (skillPreviewStrip?.isEmpty == false)
-                compactCapsuleShell(width: hasPreview ? 512 : 488) {
+                compactCapsuleShell(width: hasPreview ? 548 : 488) {
                     dictationCompactContent(
                         partialText: partialText,
                         keyName: keyName,
@@ -507,7 +507,7 @@ struct CapsuleHUDView: View {
 
             Spacer(minLength: 4)
 
-            Text("C切换 · B/双击C选中")
+            Text("C切技能 · B/双击C选中")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(OSTheme.inkMuted)
                 .lineLimit(1)

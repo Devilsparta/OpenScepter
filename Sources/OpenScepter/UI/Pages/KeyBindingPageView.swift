@@ -77,6 +77,7 @@ struct KeyBindingPageView: View {
     @State private var simulatedPressToken: UUID?
     @State private var swapRotation: Double = 0
     @State private var liveSignalText: String?
+    @State private var recentSignalTrail: [(timestamp: CFAbsoluteTime, text: String)] = []
     @State private var liveSignalWorkItem: DispatchWorkItem?
     @State private var recordingTarget: RecordingTarget? = nil
     @State private var isRecordingAISwitcherShortcut: Bool = false
@@ -242,9 +243,19 @@ struct KeyBindingPageView: View {
         .onChange(of: telemetryMonitor.lastGestureToken) { _, _ in
             guard let evt = telemetryMonitor.lastGestureEvent else { return }
             liveSignalWorkItem?.cancel()
-            liveSignalText = "⚡ 收到真机信号：\(evt.button.displayName) · \(evt.gesture.displayName)"
+            let now = CFAbsoluteTimeGetCurrent()
+            recentSignalTrail = recentSignalTrail.filter { now - $0.timestamp <= 1.5 }
+            let entryText = "\(evt.button.displayName) (\(evt.gesture.displayName))"
+            if recentSignalTrail.last?.text != entryText {
+                recentSignalTrail.append((timestamp: now, text: entryText))
+                if recentSignalTrail.count > 3 {
+                    recentSignalTrail.removeFirst(recentSignalTrail.count - 3)
+                }
+            }
+            liveSignalText = "⚡ 收到真机信号：" + recentSignalTrail.map(\.text).joined(separator: " → ")
             let work = DispatchWorkItem {
                 liveSignalText = nil
+                recentSignalTrail = []
             }
             liveSignalWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: work)
