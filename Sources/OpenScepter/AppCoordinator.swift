@@ -41,27 +41,12 @@ public final class AppCoordinator: ObservableObject {
     private var statusBarController: StatusBarController!
     private var mainConsoleController: MainConsoleWindowController!
 
-    private enum ActiveRecordingOrigin {
-        case none
-        case holdDictation
-        case tapDictation
-        case holdMouthpiece
-        case tapMouthpiece
-
-        var isTapSession: Bool {
-            self == .tapDictation || self == .tapMouthpiece
-        }
-
-        var isHoldSession: Bool {
-            self == .holdDictation || self == .holdMouthpiece
-        }
-    }
-
+    private let v2GestureRouter = ProtocolV2GestureRouter()
+    private var preRollTimeoutTimer: Timer?
     private var activeASR: ASRProvider?
     private var activeSessionTask: Task<Void, Never>?
     private var activeTargetApp: ForegroundAppInfo?
     private var activeCapturedContext: CapturedFocusContext?
-    private var activeRecordingOrigin: ActiveRecordingOrigin = .none
     private var permissionMonitorTimer: Timer?
     private var appActiveObserver: NSObjectProtocol?
     private var isMainConsoleVisible: Bool = false
@@ -94,6 +79,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     deinit {
+        preRollTimeoutTimer?.invalidate()
         permissionMonitorTimer?.invalidate()
         if let observer = appActiveObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -103,6 +89,7 @@ public final class AppCoordinator: ObservableObject {
     public func start() {
         applyConfiguration()
         telemetryMonitor.start()
+        focusBridge.startForegroundPrewarm()
 
         installAppActivationObserver()
         refreshAllPermissionStates(autoRecover: true)
@@ -333,7 +320,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func setupCallbacks() {
         deviceManager.onActiveDeviceChanged = { [weak self] newDevice in
-            self?.audioCapture.switchDeviceIfActive(to: newDevice?.id)
+            self?.audioCapture.switchDeviceIfActive(to: newDevice?.uid, deviceName: newDevice?.name)
             self?.telemetryMonitor.refreshAll()
         }
 
@@ -378,6 +365,10 @@ public final class AppCoordinator: ObservableObject {
             }
         }
 
+        hudViewModel.onFinishSession = { [weak self] in
+            self?.finishActiveSessionFromHUD()
+        }
+
         hudViewModel.onCancelSession = { [weak self] in
             self?.hotkeyInterceptor.notifySessionEndedExternally()
             self?.cancelActiveSession()
@@ -404,13 +395,13 @@ public final class AppCoordinator: ObservableObject {
         // 1. Always drive 3D stage physical press & rebound feedback immediately.
         let keyCode = event.button.virtualKeyCode
         switch event.gesture {
-        case .longStart:
+        case .trigger, .longStart:
             lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: true)
         case .longEnd:
             lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: false)
-        case .single, .double, .trigger:
+        case .single, .double:
             lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
                 self?.lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: false)
             }
         }
@@ -419,80 +410,80 @@ public final class AppCoordinator: ObservableObject {
         guard cfg.isEnabled else { return }
 
         let primaryButton = ScepterHardwareButton.from(triggerKeyCode: cfg.triggerKeyCode)
+        let commands = v2GestureRouter.handle(
+            event: event,
+            primaryButton: primaryButton,
+            swapHoldAndTapActions: cfg.swapHoldAndTapActions,
+            doubleTapAvoidanceEnabled: cfg.doubleTapAvoidanceEnabled,
+            enableCompanionButtons: cfg.enableCompanionButtons
+        )
 
-        // 2. Primary hardware voice button routing
-        if event.button == primaryButton {
-            switch event.gesture {
-            case .longStart:
-                if activeRecordingOrigin == .none {
-                    if cfg.swapHoldAndTapActions {
-                        activeRecordingOrigin = .holdMouthpiece
-                        startMouthpieceSession(isHoldMode: true)
-                    } else {
-                        activeRecordingOrigin = .holdDictation
-                        startDictationSession(isTapMode: false)
-                    }
-                } else if activeRecordingOrigin == .tapMouthpiece {
-                    activeRecordingOrigin = .none
-                    finishMouthpieceSession()
-                } else if activeRecordingOrigin == .tapDictation {
-                    activeRecordingOrigin = .none
-                    finishDictationSession()
-                }
-
-            case .longEnd:
-                if activeRecordingOrigin == .holdDictation {
-                    activeRecordingOrigin = .none
-                    finishDictationSession()
-                } else if activeRecordingOrigin == .holdMouthpiece {
-                    activeRecordingOrigin = .none
-                    finishMouthpieceSession()
-                }
-
-            case .single, .trigger:
-                if activeRecordingOrigin == .tapMouthpiece {
-                    activeRecordingOrigin = .none
-                    finishMouthpieceSession()
-                } else if activeRecordingOrigin == .tapDictation {
-                    activeRecordingOrigin = .none
-                    finishDictationSession()
-                } else if activeRecordingOrigin == .none {
-                    if cfg.swapHoldAndTapActions {
-                        activeRecordingOrigin = .tapDictation
-                        startDictationSession(isTapMode: true)
-                    } else {
-                        activeRecordingOrigin = .tapMouthpiece
-                        startMouthpieceSession(isHoldMode: false)
-                    }
-                }
-
-            case .double:
-                // Preserve classic hardware double-click ⌘A select-all muscle memory on Button A.
-                if event.button == .buttonA && cfg.doubleTapAvoidanceEnabled {
-                    _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.keyA, flags: .maskCommand)
-                }
-            }
-            return
+        for command in commands {
+            executeV2Command(command, sourceKeyCode: keyCode)
         }
+    }
 
-        // 3. Companion shortcut actions on non-primary buttons (Button B / Button C)
-        guard cfg.enableCompanionButtons else { return }
-        switch event.button {
-        case .buttonB:
-            if event.gesture == .single {
-                _ = focusBridge.postKeyPress(keyCode: 36) // Return
-            } else if event.gesture == .double {
-                _ = focusBridge.postKeyPress(keyCode: 36, flags: .maskAlternate) // Option + Return
-            }
-        case .buttonC:
-            if event.gesture == .single {
-                _ = focusBridge.postKeyPress(keyCode: 51) // Delete / Backspace
-            } else if event.gesture == .double {
-                _ = focusBridge.postKeyPress(keyCode: 6, flags: .maskCommand) // ⌘Z Undo
-            }
-        case .buttonA, .wheel:
-            break
+    private func executeV2Command(_ command: ProtocolV2GestureCommand, sourceKeyCode: UInt16) {
+        switch command {
+        case .armPreRoll(let timeoutSeconds):
+            beginPreRoll()
+            schedulePreRollTimeout(seconds: timeoutSeconds, releaseKeyCode: sourceKeyCode)
+
+        case .cancelPreRollTimeout:
+            cancelPreRollTimeoutTimer()
+
+        case .cancelPreRollSilently:
+            cancelPreRollTimeoutTimer()
+            cancelPreRollSilently()
+
+        case .startHoldDictation(let includePreRoll):
+            startDictationSession(isTapMode: false, includePreRoll: includePreRoll)
+
+        case .startTapDictation(let includePreRoll):
+            startDictationSession(isTapMode: true, includePreRoll: includePreRoll)
+
+        case .finishDictation:
+            finishDictationSession()
+
+        case .startHoldMouthpiece(let includePreRoll):
+            startMouthpieceSession(isHoldMode: true, includePreRoll: includePreRoll)
+
+        case .startTapMouthpiece(let includePreRoll):
+            startMouthpieceSession(isHoldMode: false, includePreRoll: includePreRoll)
+
+        case .finishMouthpiece:
+            finishMouthpieceSession()
+
+        case .postDoubleTapSelectAll:
+            _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.keyA, flags: .maskCommand)
+
+        case .postCompanionKey(let code, let commandFlag, let optionFlag):
+            var flags: CGEventFlags = []
+            if commandFlag { flags.insert(.maskCommand) }
+            if optionFlag { flags.insert(.maskAlternate) }
+            _ = focusBridge.postKeyPress(keyCode: code, flags: flags)
         }
+    }
+
+    private func schedulePreRollTimeout(seconds: TimeInterval, releaseKeyCode: UInt16) {
+        cancelPreRollTimeoutTimer()
+        preRollTimeoutTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let cmds = self.v2GestureRouter.handlePreRollTimeout()
+                if !cmds.isEmpty {
+                    self.lastHardwareKeyPulse = HardwareKeyPulse(keyCode: releaseKeyCode, isDown: false)
+                    for cmd in cmds {
+                        self.executeV2Command(cmd, sourceKeyCode: releaseKeyCode)
+                    }
+                }
+            }
+        }
+    }
+
+    private func cancelPreRollTimeoutTimer() {
+        preRollTimeoutTimer?.invalidate()
+        preRollTimeoutTimer = nil
     }
 
     // MARK: - Hotkey Action Pipeline (CGEventTap Keyboard Channel)
@@ -505,27 +496,53 @@ public final class AppCoordinator: ObservableObject {
         case .cancelPreRollSilently:
             cancelPreRollSilently()
         case .enterDictation:
-            activeRecordingOrigin = swapped ? .tapDictation : .holdDictation
-            startDictationSession(isTapMode: swapped)
+            cancelPreRollTimeoutTimer()
+            v2GestureRouter.activeOrigin = swapped ? .tapDictation : .holdDictation
+            startDictationSession(isTapMode: swapped, includePreRoll: true)
         case .finishDictation:
-            activeRecordingOrigin = .none
+            v2GestureRouter.reset()
             finishDictationSession()
         case .enterMouthpiece:
-            activeRecordingOrigin = swapped ? .holdMouthpiece : .tapMouthpiece
-            startMouthpieceSession(isHoldMode: swapped)
+            cancelPreRollTimeoutTimer()
+            v2GestureRouter.activeOrigin = swapped ? .holdMouthpiece : .tapMouthpiece
+            startMouthpieceSession(isHoldMode: swapped, includePreRoll: true)
         case .finishMouthpiece:
-            activeRecordingOrigin = .none
+            v2GestureRouter.reset()
             finishMouthpieceSession()
         case .cancelActiveSession:
-            activeRecordingOrigin = .none
+            v2GestureRouter.reset()
             cancelActiveSession()
         }
     }
 
+    private func finishActiveSessionFromHUD() {
+        let currentOrigin = v2GestureRouter.activeOrigin
+        v2GestureRouter.reset()
+        hotkeyInterceptor.notifySessionEndedExternally()
+        cancelPreRollTimeoutTimer()
+
+        switch currentOrigin {
+        case .tapMouthpiece, .holdMouthpiece:
+            finishMouthpieceSession()
+        case .tapDictation, .holdDictation:
+            finishDictationSession()
+        case .none:
+            if menuBarState == .mouthpiece {
+                finishMouthpieceSession()
+            } else if menuBarState == .dictation {
+                finishDictationSession()
+            }
+        }
+    }
+
     private func beginPreRoll() {
-        let deviceID = deviceManager.activeDevice?.id
+        telemetryMonitor.setVoiceSleepInhibit(active: true)
+        let activeDev = deviceManager.activeDevice
         do {
-            try audioCapture.startPreRoll(deviceID: deviceID) { [weak self] level in
+            try audioCapture.startPreRoll(
+                deviceUID: activeDev?.uid,
+                deviceName: activeDev?.name
+            ) { [weak self] level in
                 Task { @MainActor [weak self] in
                     self?.hudViewModel.pushAudioLevel(level)
                 }
@@ -537,19 +554,22 @@ public final class AppCoordinator: ObservableObject {
 
     private func cancelPreRollSilently() {
         audioCapture.stop(flushRemaining: false)
+        telemetryMonitor.setVoiceSleepInhibit(active: false)
         hudViewModel.resetWaveform()
         refreshIdleMenuBarState()
     }
 
     // MARK: - Dictation Flow
 
-    private func startDictationSession(isTapMode: Bool? = nil) {
+    private func startDictationSession(isTapMode: Bool? = nil, includePreRoll: Bool = true) {
+        cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
         activeCapturedContext = nil
         activeTargetApp = focusBridge.currentForegroundApp()
         menuBarState = .dictation
+        telemetryMonitor.setVoiceSleepInhibit(active: true)
 
-        let keyName = KeyCodeNames.name(for: configStore.config.triggerKeyCode)
+        let keyName = primaryTriggerDisplayLabel()
         let tapMode = isTapMode ?? configStore.config.swapHoldAndTapActions
         hudViewModel.presentation = .dictation(partialText: "", keyName: keyName, isTapMode: tapMode)
 
@@ -584,9 +604,11 @@ public final class AppCoordinator: ObservableObject {
                     }
                 )
 
+                let activeDev = self.deviceManager.activeDevice
                 try self.audioCapture.startStreaming(
-                    deviceID: self.deviceManager.activeDevice?.id,
-                    includePreRoll: true,
+                    deviceUID: activeDev?.uid,
+                    deviceName: activeDev?.name,
+                    includePreRoll: includePreRoll,
                     onFrame: { [weak self] pcmFrame in
                         Task { @MainActor [weak self] in
                             guard let provider = self?.activeASR else { return }
@@ -606,7 +628,9 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func finishDictationSession() {
+        cancelPreRollTimeoutTimer()
         audioCapture.stop(flushRemaining: true)
+        telemetryMonitor.setVoiceSleepInhibit(active: false)
         menuBarState = .processing
         let asr = activeASR
         let targetApp = activeTargetApp ?? focusBridge.currentForegroundApp()
@@ -631,7 +655,11 @@ public final class AppCoordinator: ObservableObject {
                     )
                 )
 
-                await self.deliverTextToFocus(finalText, targetPID: targetApp.processIdentifier)
+                await self.deliverTextToFocus(
+                    finalText,
+                    targetPID: targetApp.processIdentifier,
+                    replaceWholeField: false
+                )
             } catch {
                 self.abortWithError(error.localizedDescription)
             }
@@ -640,10 +668,13 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: - Mouthpiece Flow
 
-    private func startMouthpieceSession(isHoldMode: Bool? = nil) {
+    private func startMouthpieceSession(isHoldMode: Bool? = nil, includePreRoll: Bool = true) {
+        cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
         menuBarState = .mouthpiece
-        let keyName = KeyCodeNames.name(for: configStore.config.triggerKeyCode)
+        telemetryMonitor.setVoiceSleepInhibit(active: true)
+
+        let keyName = primaryTriggerDisplayLabel()
         let holdMode = isHoldMode ?? configStore.config.swapHoldAndTapActions
         let cfg = configStore.config
 
@@ -666,6 +697,8 @@ public final class AppCoordinator: ObservableObject {
             let capturedCount = captured.sourceText?.count
 
             self.hudViewModel.presentation = .mouthpieceRecording(
+                appName: captured.app.name,
+                captureScope: captured.captureScope,
                 capturedCharCount: capturedCount,
                 partialInstruction: "",
                 keyName: keyName,
@@ -681,6 +714,8 @@ public final class AppCoordinator: ObservableObject {
                         Task { @MainActor [weak self] in
                             guard let self, self.menuBarState == .mouthpiece else { return }
                             self.hudViewModel.presentation = .mouthpieceRecording(
+                                appName: captured.app.name,
+                                captureScope: captured.captureScope,
                                 capturedCharCount: capturedCount,
                                 partialInstruction: text,
                                 keyName: keyName,
@@ -695,9 +730,11 @@ public final class AppCoordinator: ObservableObject {
                     }
                 )
 
+                let activeDev = self.deviceManager.activeDevice
                 try self.audioCapture.startStreaming(
-                    deviceID: self.deviceManager.activeDevice?.id,
-                    includePreRoll: true,
+                    deviceUID: activeDev?.uid,
+                    deviceName: activeDev?.name,
+                    includePreRoll: includePreRoll,
                     onFrame: { [weak self] pcmFrame in
                         Task { @MainActor [weak self] in
                             guard let provider = self?.activeASR else { return }
@@ -717,7 +754,9 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func finishMouthpieceSession() {
+        cancelPreRollTimeoutTimer()
         audioCapture.stop(flushRemaining: true)
+        telemetryMonitor.setVoiceSleepInhibit(active: false)
         menuBarState = .processing
 
         let asr = activeASR
@@ -725,10 +764,12 @@ public final class AppCoordinator: ObservableObject {
         let captured = activeCapturedContext ?? CapturedFocusContext(
             app: focusBridge.currentForegroundApp(),
             sourceText: nil,
-            usedAutoSelectAll: false
+            usedAutoSelectAll: false,
+            captureScope: FocusCaptureScope.none
         )
         let targetPID = captured.app.processIdentifier
         let capturedCount = captured.sourceText?.count
+        let shouldReplaceWholeField = captured.captureScope.shouldReplaceWholeFieldOnWriteBack
 
         hudViewModel.presentation = .mouthpieceThinking(
             capturedCharCount: capturedCount,
@@ -784,7 +825,11 @@ public final class AppCoordinator: ObservableObject {
                     )
                 )
 
-                await self.deliverTextToFocus(rewritten, targetPID: targetPID)
+                await self.deliverTextToFocus(
+                    rewritten,
+                    targetPID: targetPID,
+                    replaceWholeField: shouldReplaceWholeField
+                )
             } catch is CancellationError {
                 self.hudViewModel.presentation = .hidden
                 self.refreshIdleMenuBarState()
@@ -794,11 +839,23 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
+    private func primaryTriggerDisplayLabel() -> String {
+        switch configStore.config.triggerKeyCode {
+        case 64: return "按键 A"
+        case 79: return "按键 B"
+        case 80: return "按键 C"
+        case 90: return "滚轮"
+        default: return KeyCodeNames.name(for: configStore.config.triggerKeyCode)
+        }
+    }
+
     private func cancelActiveSession() {
-        activeRecordingOrigin = .none
+        cancelPreRollTimeoutTimer()
+        v2GestureRouter.reset()
         activeSessionTask?.cancel()
         activeSessionTask = nil
         audioCapture.stop(flushRemaining: false)
+        telemetryMonitor.setVoiceSleepInhibit(active: false)
         let asr = activeASR
         activeASR = nil
         Task {
@@ -809,8 +866,16 @@ public final class AppCoordinator: ObservableObject {
         refreshIdleMenuBarState()
     }
 
-    private func deliverTextToFocus(_ text: String, targetPID: pid_t?) async {
-        let outcome = await focusBridge.writeBack(text: text, expectedTargetPID: targetPID)
+    private func deliverTextToFocus(
+        _ text: String,
+        targetPID: pid_t?,
+        replaceWholeField: Bool
+    ) async {
+        let outcome = await focusBridge.writeBack(
+            text: text,
+            expectedTargetPID: targetPID,
+            replaceWholeField: replaceWholeField
+        )
         hudViewModel.resetWaveform()
         refreshIdleMenuBarState()
 
@@ -824,8 +889,10 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func abortWithError(_ message: String) {
-        activeRecordingOrigin = .none
+        cancelPreRollTimeoutTimer()
+        v2GestureRouter.reset()
         audioCapture.stop(flushRemaining: false)
+        telemetryMonitor.setVoiceSleepInhibit(active: false)
         hotkeyInterceptor.notifySessionEndedExternally()
         let asr = activeASR
         activeASR = nil

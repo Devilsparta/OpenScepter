@@ -61,12 +61,14 @@ build_via_swiftc_fallback() {
         -L "${FALLBACK_OUT}" \
         -lOpenScepterCore \
         -lz \
+        -lcompression \
         -framework Cocoa \
         -framework SwiftUI \
-        -framework SceneKit \
+        -framework WebKit \
         -framework AVFoundation \
         -framework CoreAudio \
         -framework AudioToolbox \
+        -framework CoreMedia \
         -framework Speech \
         -framework Security \
         -framework ApplicationServices \
@@ -128,9 +130,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.5.0</string>
+    <string>0.6.0</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

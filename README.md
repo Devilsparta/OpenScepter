@@ -1,7 +1,7 @@
 # OpenScepter
 
 > 开源原生 macOS 菜单栏应用（纯 Swift 5.10+ / SwiftPM，支持 macOS 14+ Apple Silicon）  
-> 专为接管 **WhisPrompt USB 语音硬件** 打造，接入 **火山引擎 · 豆包流式语音大模型 2.0（V3 SAUC）** 与 **DeepSeek-Flash 非思考智能嘴替**。
+> 专为接管 **WhisPrompt USB 语音硬件** 打造，接入 **火山引擎 · 豆包流式语音大模型 2.0（V3 SAUC）** 与 **DeepSeek-Chat 极速非思考智能嘴替**。
 
 ---
 
@@ -29,6 +29,11 @@
 - **Antigravity 等 Chromium 输入框无选区增强 + 无损写回**：
   - 读取 `AXSelectedTextAttribute`；当选区为空且前景应用命中列表（默认包含 `com.google.antigravity`）时，自动完整备份多 UTI 剪贴板 → 合成 `⌘A` → `40ms` → `⌘C` → 捕获整框草稿 → 还原剪贴板；
   - 写回时备份原剪贴板 → 写入结果 → 合成 `⌘V` → `180ms` 后恢复原剪贴板；若权限不足或焦点丢失，顶部胶囊 HUD 保持悬停并提供「复制结果」按钮，绝不丢字。
+- **v0.6.0 系统性架构对齐与原厂级 WebGL2 3D 舞台重做**（详见 `docs/OFFICIAL_REVERSE_SPEC.md`）：
+  - **Protocol v2 硬件手势状态机修复 + 无线麦克风防休眠 `voice_inhibit`**：`Report ID 0x04` 的 `.trigger (5)` 仅启动音频预录 `Pre-Roll`、发送 19 字节 `voice_inhibit (field=0x0A)` 唤醒无线 RF 麦并挂载 `2.0s` 孤儿超时保护，彻底解决长按不能输入与单击嘴替闪退；
+  - **`AVCaptureSession` 音频采集引擎 + Stereo→Mono 混音 + `tanh` 软限幅数字增益 AGC**：通过 `AVCaptureDevice(uniqueID:)` 精确绑定 `WhisPrompt Mic Stream`，混合全部有效声道并对无线麦低电平（`~0.6% RMS`）施加 `4.8x` 平滑软限幅数字增益；
+  - **`AXManualAccessibility` 无闪烁直读草稿 + `post_paste_verify` / `guard_hold` 剪贴板守卫 + `deepseek-chat` 迁移**：切换应用自动预热 Antigravity / Electron 无障碍树，零 `⌘A` 闪烁直读 `AXValue` 草稿，写回前智能替换全文并守护剪贴板 `420ms~900ms`，HUD 嘴替胶囊提供直达「完成」与「取消」按钮；
+  - **100% 离线自包含 WebGL2 原厂级 3D 舞台 + 双模本地 CAD `.glb` 加载器**：运行期按需通过 macOS `Compression`（Brotli）内存直读本机官方 10 部件 CAD `.glb`（未安装时无缝回退程序化 10 部件倒角网格，Git 仓库零官方模型字节），完整复刻 3/4 阶 Toon 工业着色、黑屏/AG 玻璃冷高光 Shader、2048×2048 PCF 软阴影、ACESFilmic 色调映射、4 套原厂配色斜向流光换肤、9 自由度指数弹簧与 60fps 实时 3D 锚点投影。
 - **v0.5 工业美学巅峰升级（1:1 赛博切角棱面 3D 机身 + 无边框全画布折线舞台 + 右侧滑出抽屉）**：
   - 全局通透 `#F4F5F7` 开放式画布 + 左侧 `184pt` 独立悬浮纯白大圆角胶囊侧边栏（`/OpenScepter_` 橙黑等宽字标、纯炭黑 `#1A1A1D` 选中态胶囊、底部像素机器人实时状态 Popover 与极简工具钮）；
   - 纯 Swift `NSBezierPath` + `SCNShape` 毫米级 1:1 建模 **不对称 8 顶点切角棱面机身**（正面左黑 AG 玻璃竖条 + 右亮橙大触控板 + 顶部 5 道 65° 微雕斜纹格栅 + 右上 45° 斜肩 `按键 A` + 左上斜屋脊 `按键 B` + 左侧壁 `按键 C` + 右侧微凸 2.2mm 齿纹 `滚轮` + 底部金属 Type-C）；
@@ -89,8 +94,8 @@ swift test
    - 打开菜单栏图标 → **偏好设置… → 语音识别**；
    - 选择 **火山引擎 · 豆包流式语音 2.0**，填入你在火山引擎控制台申请的 `AppID`（`X-Api-App-Key`）、`Access Token`（`X-Api-Access-Key`）以及对应 `Resource ID`（默认 `volc.seedasr.sauc.duration`），点击 **测试 ASR 连接** 验证；
    - 或者切换为 **macOS 原生语音识别（免 Key 兜底）** 直接体验。
-3. **配置智能嘴替（DeepSeek-Flash）**：
-   - 切换至 **智能嘴替** 标签页，填入你的 API Key（默认 `https://api.deepseek.com`，模型 `deepseek-flash`，默认关闭深度思考 `thinking: disabled`）；
+3. **配置智能嘴替（DeepSeek-Chat）**：
+   - 切换至 **智能嘴替** 标签页，填入你的 API Key（默认 `https://api.deepseek.com`，模型 `deepseek-chat`，默认关闭深度思考 `thinking: disabled`，旧版 `deepseek-flash` 配置自动平滑迁移）；
    - 点击 **测试嘴替模型连接** 查看响应延迟（ms）。
 
 > **安全与本地凭证说明**：为避免 ad-hoc 本地签名重编译后频繁弹出 macOS 钥匙串授权窗口，OpenScepter 将敏感 API Key/Token 以严格的 `0600`（仅当前用户可读写）权限保存在 `~/Library/Application Support/OpenScepter/credentials.json`，非敏感配置保存在同目录 `config.json`。代码仓库中不包含任何真实密钥。

@@ -134,18 +134,17 @@ struct KeyBindingPageView: View {
                 .allowsHitTesting(false)
 
                 // 3. Five Open Borderless Annotation Groups directly on #F4F5F7
-                // Left-Top: Button B
+                // Left-Top: Button B | Left-Bottom: Button A (matches real CAD pose G!)
                 annotationGroup(for: .keyB)
                     .position(annotationCenter(for: .keyB, in: size))
 
-                // Left-Bottom: Button C
-                annotationGroup(for: .keyC)
-                    .position(annotationCenter(for: .keyC, in: size))
+                annotationGroup(for: .keyA)
+                    .position(annotationCenter(for: .keyA, in: size))
 
                 // Right-Side Annotations (fade smoothly when slide-over drawer opens)
                 if !isDrawerOpen {
-                    annotationGroup(for: .keyA)
-                        .position(annotationCenter(for: .keyA, in: size))
+                    annotationGroup(for: .keyC)
+                        .position(annotationCenter(for: .keyC, in: size))
                         .transition(.opacity)
 
                     annotationGroup(for: .wheel)
@@ -504,26 +503,26 @@ struct KeyBindingPageView: View {
 
     private func isRightAnnotation(_ ctrl: ScepterControlID) -> Bool {
         switch ctrl {
-        case .keyB, .keyC: return false
-        case .keyA, .wheel, .touch: return true
+        case .keyB, .keyA: return false
+        case .keyC, .wheel, .touch: return true
         }
     }
 
     private func annotationCenter(for ctrl: ScepterControlID, in size: CGSize) -> CGPoint {
-        let leftX = max(108, size.width * 0.145)
-        let rightX = min(size.width - 126, size.width * 0.845)
+        let leftX = max(124, size.width * 0.16)
+        let rightX = min(size.width - 118, size.width * 0.84)
 
         switch ctrl {
         case .keyB:
-            return CGPoint(x: leftX, y: size.height * 0.27)
-        case .keyC:
-            return CGPoint(x: leftX, y: size.height * 0.67)
+            return CGPoint(x: leftX, y: size.height * 0.25)
         case .keyA:
-            return CGPoint(x: rightX, y: size.height * 0.26)
+            return CGPoint(x: leftX + 12, y: size.height * 0.63)
+        case .keyC:
+            return CGPoint(x: rightX, y: size.height * 0.24)
         case .wheel:
-            return CGPoint(x: rightX - 18, y: size.height * 0.54)
+            return CGPoint(x: rightX, y: size.height * 0.49)
         case .touch:
-            return CGPoint(x: rightX - 18, y: size.height * 0.77)
+            return CGPoint(x: rightX, y: size.height * 0.74)
         }
     }
 
@@ -531,11 +530,11 @@ struct KeyBindingPageView: View {
         let center = annotationCenter(for: ctrl, in: size)
         switch ctrl {
         case .keyB:
-            return CGPoint(x: center.x + 80, y: center.y - 22)
-        case .keyC:
-            return CGPoint(x: center.x + 80, y: center.y - 22)
+            return CGPoint(x: center.x + 82, y: center.y - 18)
         case .keyA:
-            return CGPoint(x: center.x - 108, y: center.y - 34)
+            return CGPoint(x: center.x + 106, y: center.y - 30)
+        case .keyC:
+            return CGPoint(x: center.x - 84, y: center.y - 18)
         case .wheel:
             return CGPoint(x: center.x - 84, y: center.y - 16)
         case .touch:

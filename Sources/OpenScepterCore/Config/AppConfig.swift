@@ -125,7 +125,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         appleSpeechLocale: String = "zh-CN",
         customVocabulary: [String] = [],
         llmBaseURL: String = "https://api.deepseek.com",
-        llmModel: String = "deepseek-flash",
+        llmModel: String = "deepseek-chat",
         llmDisableThinking: Bool = true,
         llmTemperature: Double = 0.2,
         prompts: MouthpiecePrompts = MouthpiecePrompts(),
@@ -234,13 +234,21 @@ public final class ConfigStore: ObservableObject {
 
         if let data = try? Data(contentsOf: configFileURL),
            var decoded = try? decoder.decode(AppConfig.self, from: data) {
+            var didMigrate = false
             // Smooth migration from v0.1/v0.2 legacy keyword to match real hardware "WhisPrompt Mic Stream".
             if decoded.preferredMicrophoneKeyword == "WhisPrompt Microphone" {
                 decoded.preferredMicrophoneKeyword = "WhisPrompt"
-                self.config = decoded
+                didMigrate = true
+            }
+            // Smooth migration from v0.5 legacy deepseek-flash to DeepSeek-Chat (349ms non-thinking fast mode).
+            if decoded.llmBaseURL.localizedCaseInsensitiveContains("deepseek.com")
+                && decoded.llmModel.trimmingCharacters(in: .whitespacesAndNewlines) == "deepseek-flash" {
+                decoded.llmModel = "deepseek-chat"
+                didMigrate = true
+            }
+            self.config = decoded
+            if didMigrate {
                 saveSilently()
-            } else {
-                self.config = decoded
             }
         }
 

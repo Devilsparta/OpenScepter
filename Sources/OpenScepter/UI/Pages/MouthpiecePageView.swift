@@ -25,7 +25,7 @@ struct MouthpiecePageView: View {
             VStack(alignment: .leading, spacing: 20) {
                 PageHeaderView(
                     title: "智能嘴替",
-                    subtitle: "配置 DeepSeek-Flash 非思考直出模型、Antigravity 无选区自动全选白名单与双模式 Prompt"
+                    subtitle: "配置 DeepSeek-Chat 极速非思考模型、AXManualAccessibility 无闪烁直读草稿与双模式 Prompt"
                 )
 
                 llmConfigCard
@@ -51,10 +51,10 @@ struct MouthpiecePageView: View {
                         .frame(width: 30, height: 30)
                         .background(OSTheme.mouthpieceGradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("DeepSeek-Flash / OpenAI 兼容嘴替引擎")
+                        Text("DeepSeek-Chat / OpenAI 兼容嘴替引擎")
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(OSTheme.inkPrimary)
-                        Text("支持流式吐字预览，自动忽略 reasoning_content，只输出可替换纯文本")
+                        Text("默认 deepseek-chat 非思考模式（~350ms 响应），自动忽略 reasoning_content，只输出可替换纯文本")
                             .font(.system(size: 11.5))
                             .foregroundStyle(OSTheme.inkSecondary)
                     }
@@ -71,10 +71,10 @@ struct MouthpiecePageView: View {
 
                 labeledRow("模型名称") {
                     HStack(spacing: 10) {
-                        PorcelainTextField("deepseek-flash", text: $configStore.config.llmModel, isMonospaced: true)
-                        Button("DeepSeek-Flash") {
+                        PorcelainTextField("deepseek-chat", text: $configStore.config.llmModel, isMonospaced: true)
+                        Button("DeepSeek-Chat") {
                             configStore.config.llmBaseURL = "https://api.deepseek.com"
-                            configStore.config.llmModel = "deepseek-flash"
+                            configStore.config.llmModel = "deepseek-chat"
                             coordinator.saveConfiguration()
                         }
                         .buttonStyle(CoralPillButtonStyle())

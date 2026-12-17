@@ -1,11 +1,19 @@
 import Cocoa
 import Combine
+import OpenScepterCore
 import SwiftUI
 
 public enum HUDPresentation: Equatable {
     case hidden
     case dictation(partialText: String, keyName: String, isTapMode: Bool)
-    case mouthpieceRecording(capturedCharCount: Int?, partialInstruction: String, keyName: String, isHoldMode: Bool)
+    case mouthpieceRecording(
+        appName: String,
+        captureScope: FocusCaptureScope,
+        capturedCharCount: Int?,
+        partialInstruction: String,
+        keyName: String,
+        isHoldMode: Bool
+    )
     case mouthpieceThinking(capturedCharCount: Int?, streamingOutput: String)
     case manualCopy(text: String, reason: String)
     case error(message: String)
@@ -20,6 +28,7 @@ public final class HUDViewModel: ObservableObject {
     @Published public var copiedFeedback: Bool = false
 
     public var onCopyResult: ((String) -> Void)?
+    public var onFinishSession: (() -> Void)?
     public var onCancelSession: (() -> Void)?
     public var onDismiss: (() -> Void)?
 
@@ -119,8 +128,8 @@ public final class FloatingCapsulePanel: NSPanel {
     private func showAndResize() {
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
-        let width = min(max(fitting.width, 320), 540)
-        let height = min(max(fitting.height, 96), 420)
+        let width = min(max(fitting.width, 320), 600)
+        let height = min(max(fitting.height, 96), 440)
 
         let screen = targetScreen()
         let fullFrame = screen.frame
@@ -186,9 +195,11 @@ struct CapsuleHUDView: View {
                     dictationCompactContent(partialText: partialText, keyName: keyName, isTapMode: isTapMode)
                 }
 
-            case .mouthpieceRecording(let capturedCharCount, let partialInstruction, let keyName, let isHoldMode):
-                compactCapsuleShell {
+            case .mouthpieceRecording(let appName, let captureScope, let capturedCharCount, let partialInstruction, let keyName, let isHoldMode):
+                compactCapsuleShell(width: 520) {
                     mouthpieceCompactContent(
+                        appName: appName,
+                        captureScope: captureScope,
                         capturedCharCount: capturedCharCount,
                         partialInstruction: partialInstruction,
                         keyName: keyName,
@@ -207,7 +218,7 @@ struct CapsuleHUDView: View {
                             ? "智能嘴替正在改写（原文 \(capturedCharCount!) 字）"
                             : "智能嘴替正在生成内容…",
                         bodyText: streamingOutput,
-                        footerHint: "DeepSeek-Flash 非思考流式直出中…",
+                        footerHint: "DeepSeek-Chat 非思考流式直出中…",
                         isStreaming: true,
                         showCopyButton: false
                     )
@@ -240,11 +251,11 @@ struct CapsuleHUDView: View {
 
     // MARK: - State 1 & 2: Compact Porcelain Frosted Capsule (450pt × min 56pt, radius 28pt)
 
-    private func compactCapsuleShell<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    private func compactCapsuleShell<Content: View>(width: CGFloat = 468, @ViewBuilder content: () -> Content) -> some View {
         content()
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .frame(width: 450, alignment: .leading)
+            .frame(width: width, alignment: .leading)
             .frame(minHeight: 56)
             .background(
                 ZStack {
@@ -293,8 +304,14 @@ struct CapsuleHUDView: View {
             .lineLimit(2)
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Right: 7 rounded #FF791B RMS waveform bars + light-gray circular × cancel
+            // Right: 7 rounded #FF791B RMS waveform bars + finish (in tap mode) & cancel buttons
             OrangeSevenBarWaveform(bars: viewModel.waveformBars)
+
+            if isTapMode {
+                finishPillButton {
+                    viewModel.onFinishSession?()
+                }
+            }
 
             closeCircleButton {
                 viewModel.onCancelSession?()
@@ -303,23 +320,24 @@ struct CapsuleHUDView: View {
     }
 
     private func mouthpieceCompactContent(
+        appName: String,
+        captureScope: FocusCaptureScope,
         capturedCharCount: Int?,
         partialInstruction: String,
         keyName: String,
         isHoldMode: Bool
     ) -> some View {
-        let placeholder: String
+        let actionHint = isHoldMode ? "松开\(keyName)完成" : "再按\(keyName)完成"
+        let anchorLine: String
         if let count = capturedCharCount {
-            placeholder = isHoldMode
-                ? "智能嘴替（已读原文 \(count) 字）· 说出修改要求，松开完成"
-                : "智能嘴替（已读原文 \(count) 字）· 请说出修改要求，再按一次完成"
+            let scopeWord = (captureScope == .selection) ? "选区" : "草稿"
+            let cleanApp = appName.isEmpty ? "当前应用" : appName
+            anchorLine = "已提取 \(cleanApp) \(scopeWord) (\(count)字) · 说出修改指令，\(actionHint)"
         } else {
-            placeholder = isHoldMode
-                ? "智能嘴替（空框生成）· 说出想法，松开立即撰写"
-                : "智能嘴替（空框生成）· 请说出想生成的内容，再按一次完成"
+            anchorLine = "空框生成模式 · 说出要生成的内容，\(actionHint)"
         }
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             // Left: mini orange-black pixel robot surrounded by tri-color animated aura ring
             ZStack {
                 TriColorAuraRing(size: 35, lineWidth: 2.3)
@@ -327,15 +345,32 @@ struct CapsuleHUDView: View {
             }
             .frame(width: 36, height: 36)
 
-            Text(partialInstruction.isEmpty ? placeholder : partialInstruction)
-                .font(.system(size: 13.5, weight: partialInstruction.isEmpty ? .regular : .medium))
-                .foregroundStyle(partialInstruction.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                if !partialInstruction.isEmpty {
+                    Text(
+                        capturedCharCount != nil
+                            ? "已锚定 \(appName.isEmpty ? "当前应用" : appName) (\(capturedCharCount!)字)"
+                            : "空框生成模式"
+                    )
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(OSTheme.brandOrangeDeep)
+                    .lineLimit(1)
+                }
+
+                Text(partialInstruction.isEmpty ? anchorLine : partialInstruction)
+                    .font(.system(size: 13, weight: partialInstruction.isEmpty ? .regular : .medium))
+                    .foregroundStyle(partialInstruction.isEmpty ? OSTheme.hudPlaceholder : OSTheme.inkPrimary)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             OrangeSevenBarWaveform(bars: viewModel.waveformBars)
 
-            closeCircleButton {
+            finishPillButton {
+                viewModel.onFinishSession?()
+            }
+
+            cancelPillButton {
                 viewModel.onCancelSession?()
             }
         }
@@ -524,7 +559,32 @@ struct CapsuleHUDView: View {
         .shadow(color: Color.black.opacity(0.12), radius: 18, y: 6)
     }
 
-    // MARK: - Minimalist Light-Gray Circular Close Button
+    // MARK: - HUD Action Buttons (Finish / Cancel / Close)
+
+    private func finishPillButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("完成")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(height: 25)
+                .background(OSTheme.brandOrange, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func cancelPillButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("取消")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(OSTheme.inkSecondary)
+                .padding(.horizontal, 9)
+                .frame(height: 25)
+                .background(Color(hex: 0xF3F4F6), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color(hex: 0xE5E7EB), lineWidth: 0.8))
+        }
+        .buttonStyle(.plain)
+    }
 
     private func closeCircleButton(action: @escaping () -> Void) -> some View {
         Button(action: action) {

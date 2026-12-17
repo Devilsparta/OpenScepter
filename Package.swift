@@ -26,6 +26,8 @@ let package = Package(
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreMedia"),
+                .linkedLibrary("compression"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("Speech"),
                 .linkedFramework("IOKit")
@@ -38,7 +40,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("SceneKit")
+                .linkedFramework("WebKit")
             ]
         ),
         .testTarget(

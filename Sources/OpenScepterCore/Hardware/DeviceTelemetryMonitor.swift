@@ -502,7 +502,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         frame[0] = v2ReportID
         frame[1] = v2ProtocolVersion
         frame[2] = 0x01 // target: host/system
-        frame[3] = 0x02 // op: keepalive lease
+        frame[3] = 0x02 // op: write
         frame[4] = 0x02 // field: keepalive
         frame[5] = UInt8(sequence & 0xFF)
         frame[6] = UInt8((sequence >> 8) & 0xFF)
@@ -510,6 +510,25 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         frame[8] = 0x02 // payloadLen = 2
         frame[9] = 0x01
         frame[10] = 0x00
+        return frame
+    }
+
+    /// Builds a 19-byte Protocol v2 Voice Sleep Inhibit frame (`commands::device_io::voice_inhibit`).
+    /// Keeps the wireless handset RF audio link awake during pre-roll and active voice capture.
+    /// Layout: `[0x03, 0x02, 0x01, 0x02, 0x0A, seqLo, seqHi, 0x00, 0x01, 0x00, active ? 0x01 : 0x00, 0...0]`
+    public static func makeV2VoiceInhibitFrame(active: Bool, sequence: UInt16) -> [UInt8] {
+        var frame = [UInt8](repeating: 0, count: 19)
+        frame[0] = v2ReportID
+        frame[1] = v2ProtocolVersion
+        frame[2] = 0x01 // target: host/system
+        frame[3] = 0x02 // op: write
+        frame[4] = 0x0A // field: voice sleep inhibit
+        frame[5] = UInt8(sequence & 0xFF)
+        frame[6] = UInt8((sequence >> 8) & 0xFF)
+        frame[7] = 0x00
+        frame[8] = 0x01 // payloadLen = 1
+        frame[9] = 0x00
+        frame[10] = active ? 0x01 : 0x00
         return frame
     }
 
@@ -1094,6 +1113,15 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         guard let device = activeHIDDevice else { return }
         querySequence &+= 1
         let frame = Self.makeV2HostKeepaliveFrame(sequence: querySequence)
+        sendHIDReportBytes(device: device, frame: frame)
+    }
+
+    /// Sends the 19-byte Voice Sleep Inhibit frame (`field = 0x0A`) to keep the wireless handset's
+    /// RF microphone stream awake while recording (`active = true`) or allow normal power-saving (`false`).
+    public func setVoiceSleepInhibit(active: Bool) {
+        guard let device = activeHIDDevice else { return }
+        querySequence &+= 1
+        let frame = Self.makeV2VoiceInhibitFrame(active: active, sequence: querySequence)
         sendHIDReportBytes(device: device, frame: frame)
     }
 
