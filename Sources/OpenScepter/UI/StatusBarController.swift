@@ -2,15 +2,6 @@ import Cocoa
 import Combine
 import OpenScepterCore
 
-public enum MenuBarVisualState: Equatable {
-    case idle
-    case paused
-    case needsPermission
-    case dictation
-    case mouthpiece
-    case processing
-}
-
 @MainActor
 public final class StatusBarController: NSObject {
     private let statusItem: NSStatusItem

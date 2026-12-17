@@ -370,4 +370,92 @@ struct V080ExperienceTests {
         #expect(AgentSessionActivator.matchesSidebarTitle(candidate: "OpenScep…", target: "OpenScepter v0.8.0 升级") == true)
         #expect(AgentSessionActivator.matchesSidebarTitle(candidate: "OpenSce…", target: "OpenScepter v0.8.0 升级") == false)
     }
+
+    // MARK: - 6. v0.8.1 Hotfix: Session State Protection & Streaming Homophone Rules
+
+    @Test("v0.8.1 VocabularyCorrector corrects 实时跳资/实时条字/没有条字 and includes 实时跳字 in built-in vocabulary")
+    func v081StreamingHomophoneFixes() {
+        #expect(AppConfig.defaultBuiltInVocabulary.contains("实时跳字"))
+        #expect(
+            VocabularyCorrector.apply(to: "测试实时跳资和实时条字为什么没有条字")
+                == "测试实时跳字和实时跳字为什么没有跳字"
+        )
+    }
+
+    @Test("v0.8.1 SessionStateGuard protects active dictation/mouthpiece/processing state from 0.6s polling and validates streaming session UUID")
+    func v081SessionStateProtectionAndUUIDCallbackGuard() {
+        let activeSessionID = UUID()
+        let staleSessionID = UUID()
+
+        // Background 0.6s permission polling (forceExitActiveSession == false) must NEVER clobber active states
+        for activeState in [MenuBarVisualState.dictation, .mouthpiece, .processing] {
+            let preserved = SessionStateGuard.resolvedIdleMenuBarState(
+                current: activeState,
+                activeRecordingSessionID: activeSessionID,
+                isAccessibilityAuthorized: true,
+                isEnabled: true,
+                forceExitActiveSession: false
+            )
+            #expect(preserved == activeState)
+
+            // Even after activeRecordingSessionID becomes nil during `.processing`, 0.6s poll must still keep `.processing`
+            let preservedNilID = SessionStateGuard.resolvedIdleMenuBarState(
+                current: activeState,
+                activeRecordingSessionID: nil,
+                isAccessibilityAuthorized: true,
+                isEnabled: true,
+                forceExitActiveSession: false
+            )
+            #expect(preservedNilID == activeState)
+        }
+
+        // Only explicit forceExitActiveSession == true transitions back to idle / paused / needsPermission
+        #expect(
+            SessionStateGuard.resolvedIdleMenuBarState(
+                current: .dictation,
+                activeRecordingSessionID: nil,
+                isAccessibilityAuthorized: true,
+                isEnabled: true,
+                forceExitActiveSession: true
+            ) == .idle
+        )
+        #expect(
+            SessionStateGuard.resolvedIdleMenuBarState(
+                current: .processing,
+                activeRecordingSessionID: nil,
+                isAccessibilityAuthorized: true,
+                isEnabled: false,
+                forceExitActiveSession: true
+            ) == .paused
+        )
+        #expect(
+            SessionStateGuard.resolvedIdleMenuBarState(
+                current: .mouthpiece,
+                activeRecordingSessionID: nil,
+                isAccessibilityAuthorized: false,
+                isEnabled: true,
+                forceExitActiveSession: true
+            ) == .needsPermission
+        )
+
+        // Streaming partial/error callback gate checks exact session UUID (decoupled from menuBarState)
+        #expect(
+            SessionStateGuard.shouldAcceptStreamingCallback(
+                callbackSessionID: activeSessionID,
+                activeRecordingSessionID: activeSessionID
+            ) == true
+        )
+        #expect(
+            SessionStateGuard.shouldAcceptStreamingCallback(
+                callbackSessionID: staleSessionID,
+                activeRecordingSessionID: activeSessionID
+            ) == false
+        )
+        #expect(
+            SessionStateGuard.shouldAcceptStreamingCallback(
+                callbackSessionID: activeSessionID,
+                activeRecordingSessionID: nil
+            ) == false
+        )
+    }
 }

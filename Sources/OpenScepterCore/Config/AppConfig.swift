@@ -300,8 +300,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public static let defaultBuiltInVocabulary: [String] = [
         "Antigravity", "Playwriter", "Codex", "Claude Code", "Cursor",
         "OpenScepter", "WhisPrompt", "DeepSeek", "切应用", "窗口切换",
-        "会话切换", "大模型会话", "流式跳字", "智能嘴替", "MCP",
-        "Skill", "Agent", "Prompt", "GitHub", "Melos"
+        "会话切换", "大模型会话", "流式跳字", "实时跳字", "智能嘴替",
+        "MCP", "Skill", "Agent", "Prompt", "GitHub", "Melos"
     ]
 
     // LLM Mouthpiece settings

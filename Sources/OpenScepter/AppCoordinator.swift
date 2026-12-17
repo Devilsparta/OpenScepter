@@ -47,6 +47,7 @@ public final class AppCoordinator: ObservableObject {
     private let v2GestureRouter = ProtocolV2GestureRouter()
     private var preRollTimeoutTimer: Timer?
     private var activeASR: ASRProvider?
+    private var activeRecordingSessionID: UUID? = nil
     private var audioFrameContinuation: AsyncStream<Data>.Continuation?
     private var audioSenderTask: Task<Void, Never>?
     private var activeSessionTask: Task<Void, Never>?
@@ -613,14 +614,14 @@ public final class AppCoordinator: ObservableObject {
         return true
     }
 
-    private func refreshIdleMenuBarState() {
-        if !isAccessibilityAuthorized {
-            menuBarState = .needsPermission
-        } else if !configStore.config.isEnabled {
-            menuBarState = .paused
-        } else {
-            menuBarState = .idle
-        }
+    private func refreshIdleMenuBarState(forceExitActiveSession: Bool = false) {
+        menuBarState = SessionStateGuard.resolvedIdleMenuBarState(
+            current: menuBarState,
+            activeRecordingSessionID: activeRecordingSessionID,
+            isAccessibilityAuthorized: isAccessibilityAuthorized,
+            isEnabled: configStore.config.isEnabled,
+            forceExitActiveSession: forceExitActiveSession
+        )
     }
 
     // MARK: - Protocol v2 Hardware Gesture Closed-Loop (Report ID 0x04)
@@ -812,6 +813,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func cancelPreRollSilently() {
+        guard activeRecordingSessionID == nil else { return }
         audioCapture.stop(flushRemaining: false)
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         hudViewModel.resetWaveform()
@@ -880,6 +882,8 @@ public final class AppCoordinator: ObservableObject {
     ) {
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
+        let sessionID = UUID()
+        activeRecordingSessionID = sessionID
         activeCapturedContext = nil
         activeTargetApp = focusBridge.currentForegroundApp()
         // Capture & lock focused input field rect (rejects AXWebArea & height > 240 -> bottom golden zone)
@@ -966,7 +970,11 @@ public final class AppCoordinator: ObservableObject {
                     onPartial: { [weak self] text in
                         let corrected = VocabularyCorrector.apply(to: text, vocabulary: vocab)
                         Task { @MainActor [weak self] in
-                            guard let self, self.menuBarState == .dictation else { return }
+                            guard let self,
+                                  SessionStateGuard.shouldAcceptStreamingCallback(
+                                      callbackSessionID: sessionID,
+                                      activeRecordingSessionID: self.activeRecordingSessionID
+                                  ) else { return }
                             self.hudViewModel.presentation = .dictation(
                                 partialText: corrected,
                                 keyName: keyName,
@@ -979,14 +987,19 @@ public final class AppCoordinator: ObservableObject {
                     },
                     onError: { [weak self] err in
                         Task { @MainActor [weak self] in
-                            self?.abortWithError(err.localizedDescription)
+                            guard let self,
+                                  SessionStateGuard.shouldAcceptStreamingCallback(
+                                      callbackSessionID: sessionID,
+                                      activeRecordingSessionID: self.activeRecordingSessionID
+                                  ) else { return }
+                            self.abortWithError(err.localizedDescription)
                         }
                     }
                 )
                 guard !Task.isCancelled else { return }
                 self.attachAudioSenderPipeline(stream: audioStream, to: asr)
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled && self.activeRecordingSessionID == sessionID {
                     self.abortWithError(error.localizedDescription)
                 }
             }
@@ -995,6 +1008,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func finishDictationSession() {
         cancelPreRollTimeoutTimer()
+        activeRecordingSessionID = nil
         let startupTask = activeSessionTask
         audioCapture.stop(flushRemaining: true)
         audioFrameContinuation?.finish()
@@ -1021,7 +1035,7 @@ public final class AppCoordinator: ObservableObject {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !finalText.isEmpty else {
                     self.hudViewModel.presentation = .hidden
-                    self.refreshIdleMenuBarState()
+                    self.refreshIdleMenuBarState(forceExitActiveSession: true)
                     return
                 }
 
@@ -1053,6 +1067,8 @@ public final class AppCoordinator: ObservableObject {
     ) {
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
+        let sessionID = UUID()
+        activeRecordingSessionID = sessionID
         menuBarState = .mouthpiece
         telemetryMonitor.setVoiceSleepInhibit(active: true)
 
@@ -1151,7 +1167,11 @@ public final class AppCoordinator: ObservableObject {
                     onPartial: { [weak self] text in
                         let corrected = VocabularyCorrector.apply(to: text, vocabulary: vocab)
                         Task { @MainActor [weak self] in
-                            guard let self, self.menuBarState == .mouthpiece else { return }
+                            guard let self,
+                                  SessionStateGuard.shouldAcceptStreamingCallback(
+                                      callbackSessionID: sessionID,
+                                      activeRecordingSessionID: self.activeRecordingSessionID
+                                  ) else { return }
                             self.hudViewModel.presentation = .mouthpieceRecording(
                                 appName: captured.app.name,
                                 captureScope: captured.captureScope,
@@ -1167,14 +1187,19 @@ public final class AppCoordinator: ObservableObject {
                     },
                     onError: { [weak self] err in
                         Task { @MainActor [weak self] in
-                            self?.abortWithError(err.localizedDescription)
+                            guard let self,
+                                  SessionStateGuard.shouldAcceptStreamingCallback(
+                                      callbackSessionID: sessionID,
+                                      activeRecordingSessionID: self.activeRecordingSessionID
+                                  ) else { return }
+                            self.abortWithError(err.localizedDescription)
                         }
                     }
                 )
                 guard !Task.isCancelled else { return }
                 self.attachAudioSenderPipeline(stream: audioStream, to: asr)
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled && self.activeRecordingSessionID == sessionID {
                     self.abortWithError(error.localizedDescription)
                 }
             }
@@ -1183,6 +1208,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func finishMouthpieceSession() {
         cancelPreRollTimeoutTimer()
+        activeRecordingSessionID = nil
         let startupTask = activeSessionTask
         audioCapture.stop(flushRemaining: true)
         audioFrameContinuation?.finish()
@@ -1223,7 +1249,7 @@ public final class AppCoordinator: ObservableObject {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !instruction.isEmpty else {
                     self.hudViewModel.presentation = .hidden
-                    self.refreshIdleMenuBarState()
+                    self.refreshIdleMenuBarState(forceExitActiveSession: true)
                     return
                 }
 
@@ -1272,7 +1298,7 @@ public final class AppCoordinator: ObservableObject {
                 )
             } catch is CancellationError {
                 self.hudViewModel.presentation = .hidden
-                self.refreshIdleMenuBarState()
+                self.refreshIdleMenuBarState(forceExitActiveSession: true)
             } catch {
                 self.abortWithError(error.localizedDescription)
             }
@@ -1291,6 +1317,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func cancelActiveSession() {
         cancelPreRollTimeoutTimer()
+        activeRecordingSessionID = nil
         v2GestureRouter.reset()
         activeSessionTask?.cancel()
         activeSessionTask = nil
@@ -1304,7 +1331,7 @@ public final class AppCoordinator: ObservableObject {
         }
         hudViewModel.resetWaveform()
         hudViewModel.presentation = .hidden
-        refreshIdleMenuBarState()
+        refreshIdleMenuBarState(forceExitActiveSession: true)
     }
 
     private func deliverTextToFocus(
@@ -1318,7 +1345,7 @@ public final class AppCoordinator: ObservableObject {
             replaceWholeField: replaceWholeField
         )
         hudViewModel.resetWaveform()
-        refreshIdleMenuBarState()
+        refreshIdleMenuBarState(forceExitActiveSession: true)
 
         switch outcome {
         case .pastedAutomatically:
@@ -1331,6 +1358,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func abortWithError(_ message: String) {
         cancelPreRollTimeoutTimer()
+        activeRecordingSessionID = nil
         v2GestureRouter.reset()
         resetAudioSenderPipeline()
         audioCapture.stop(flushRemaining: false)
@@ -1343,7 +1371,7 @@ public final class AppCoordinator: ObservableObject {
         }
         hudViewModel.resetWaveform()
         hudViewModel.presentation = .error(message: message)
-        refreshIdleMenuBarState()
+        refreshIdleMenuBarState(forceExitActiveSession: true)
     }
 
     private func makeASRProvider() -> ASRProvider {
