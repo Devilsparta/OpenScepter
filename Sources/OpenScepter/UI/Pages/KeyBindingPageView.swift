@@ -79,6 +79,7 @@ struct KeyBindingPageView: View {
     @State private var liveSignalText: String?
     @State private var liveSignalWorkItem: DispatchWorkItem?
     @State private var recordingTarget: RecordingTarget? = nil
+    @State private var isRecordingAISwitcherShortcut: Bool = false
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -251,6 +252,7 @@ struct KeyBindingPageView: View {
         .onChange(of: hotkeyInterceptor.isRecordingShortcut) { _, isRec in
             if !isRec {
                 recordingTarget = nil
+                isRecordingAISwitcherShortcut = false
             }
         }
         .onDisappear {
@@ -762,14 +764,14 @@ struct KeyBindingPageView: View {
                 }
 
                 if ctrl == .keyA {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text("键盘通道备用语音触发键")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(OSTheme.inkSecondary)
                         HStack {
                             Text(
                                 hotkeyInterceptor.isRecordingHotkey
-                                    ? "请按键 (Esc 取消)…"
+                                    ? "请按键 (支持右⌥/Esc取消)…"
                                     : "\(KeyCodeNames.name(for: configStore.config.triggerKeyCode)) (\(configStore.config.triggerKeyCode))"
                             )
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -786,6 +788,7 @@ struct KeyBindingPageView: View {
                                     hotkeyInterceptor.cancelKeyRecording()
                                 } else {
                                     recordingTarget = nil
+                                    isRecordingAISwitcherShortcut = false
                                     hotkeyInterceptor.beginKeyRecording { newCode in
                                         configStore.config.triggerKeyCode = newCode
                                         coordinator.saveConfiguration()
@@ -793,6 +796,91 @@ struct KeyBindingPageView: View {
                                 }
                             }
                             .buttonStyle(CoralPillButtonStyle())
+                        }
+
+                        // Quick keyboard trigger presets (Right Option / F5 / F17)
+                        HStack(spacing: 6) {
+                            ForEach([
+                                ("右 Option (⌥)", KeyCodeNames.rightOption),
+                                ("F5", KeyCodeNames.f5),
+                                ("F17", KeyCodeNames.f17)
+                            ], id: \.1) { label, code in
+                                let active = configStore.config.triggerKeyCode == code
+                                Button {
+                                    hotkeyInterceptor.cancelKeyRecording()
+                                    configStore.config.triggerKeyCode = code
+                                    coordinator.saveConfiguration()
+                                } label: {
+                                    Text(label)
+                                        .font(.system(size: 10.5, weight: active ? .bold : .medium))
+                                        .foregroundStyle(active ? OSTheme.brandOrangeDeep : OSTheme.inkSecondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            Capsule().fill(active ? OSTheme.brandOrangeSoftBg : OSTheme.cardSubtleBg)
+                                        )
+                                        .overlay(
+                                            Capsule().strokeBorder(active ? OSTheme.coralButtonBorder : OSTheme.cardBorder, lineWidth: 0.9)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Divider().overlay(OSTheme.cardBorder).padding(.vertical, 2)
+
+                        // Global AI Session Switcher Keyboard Shortcut
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("大模型会话切换键盘快捷键")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(OSTheme.inkSecondary)
+                                Spacer()
+                                if let shortcut = configStore.config.aiSessionSwitcherShortcut {
+                                    Text(shortcut.displayString)
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(OSTheme.brandOrangeDeep)
+                                } else {
+                                    Text("未设置")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(OSTheme.inkMuted)
+                                }
+                            }
+
+                            HStack(spacing: 6) {
+                                Button("设为 ⌥S") {
+                                    stopShortcutRecordingIfNeeded()
+                                    configStore.config.aiSessionSwitcherShortcut = .optionS
+                                    coordinator.saveConfiguration()
+                                }
+                                .buttonStyle(CoralPillButtonStyle())
+
+                                Button(isRecordingAISwitcherShortcut ? "请按键…" : "录制…") {
+                                    if isRecordingAISwitcherShortcut {
+                                        stopShortcutRecordingIfNeeded()
+                                    } else {
+                                        recordingTarget = nil
+                                        isRecordingAISwitcherShortcut = true
+                                        hotkeyInterceptor.beginShortcutRecording { captured in
+                                            configStore.config.aiSessionSwitcherShortcut = captured
+                                            coordinator.saveConfiguration()
+                                            isRecordingAISwitcherShortcut = false
+                                        }
+                                    }
+                                }
+                                .buttonStyle(CoralPillButtonStyle())
+
+                                if configStore.config.aiSessionSwitcherShortcut != nil {
+                                    Button("清除") {
+                                        stopShortcutRecordingIfNeeded()
+                                        configStore.config.aiSessionSwitcherShortcut = nil
+                                        coordinator.saveConfiguration()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(OSTheme.inkMuted)
+                                }
+                            }
                         }
                     }
                 }
@@ -1003,8 +1091,9 @@ struct KeyBindingPageView: View {
     }
 
     private func stopShortcutRecordingIfNeeded() {
-        if recordingTarget != nil || hotkeyInterceptor.isRecordingShortcut || hotkeyInterceptor.isRecordingHotkey {
+        if recordingTarget != nil || isRecordingAISwitcherShortcut || hotkeyInterceptor.isRecordingShortcut || hotkeyInterceptor.isRecordingHotkey {
             recordingTarget = nil
+            isRecordingAISwitcherShortcut = false
             hotkeyInterceptor.cancelKeyRecording()
         }
     }

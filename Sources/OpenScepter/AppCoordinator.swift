@@ -25,7 +25,10 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var lastHardwareKeyPulse: HardwareKeyPulse?
 
     public var allPermissionsReady: Bool {
-        isMicrophoneAuthorized && isAccessibilityAuthorized && isInputMonitoringAuthorized
+        if configStore.config.standaloneKeyboardMode {
+            return isMicrophoneAuthorized && isAccessibilityAuthorized
+        }
+        return isMicrophoneAuthorized && isAccessibilityAuthorized && isInputMonitoringAuthorized
     }
 
     public let configStore: ConfigStore
@@ -86,7 +89,9 @@ public final class AppCoordinator: ObservableObject {
             holdThresholdMs: configStore.config.holdThresholdMs,
             doubleTapAvoidanceEnabled: configStore.config.doubleTapAvoidanceEnabled,
             doubleTapAvoidanceMs: configStore.config.doubleTapAvoidanceMs,
-            swapHoldAndTapActions: configStore.config.swapHoldAndTapActions
+            swapHoldAndTapActions: configStore.config.swapHoldAndTapActions,
+            aiSessionSwitcherShortcut: configStore.config.aiSessionSwitcherShortcut,
+            windowSwitcherShortcut: configStore.config.windowSwitcherShortcut
         )
         self.focusBridge = FocusTextBridge()
         self.hudViewModel = HUDViewModel()
@@ -176,9 +181,44 @@ public final class AppCoordinator: ObservableObject {
             doubleTapAvoidanceEnabled: cfg.doubleTapAvoidanceEnabled,
             doubleTapAvoidanceMs: cfg.doubleTapAvoidanceMs,
             swapHoldAndTapActions: cfg.swapHoldAndTapActions,
-            isEnabled: cfg.isEnabled
+            isEnabled: cfg.isEnabled,
+            aiSessionSwitcherShortcut: cfg.aiSessionSwitcherShortcut,
+            windowSwitcherShortcut: cfg.windowSwitcherShortcut
         )
         refreshIdleMenuBarState()
+    }
+
+    /// Switches into standalone keyboard-only mode and optionally applies recommended MacBook presets
+    /// (`右 Option ⌥` push-to-talk + `⌥ + S` AI Session Switcher).
+    public func enableStandaloneKeyboardMode(applyRecommendedKeys: Bool = true) {
+        configStore.config.standaloneKeyboardMode = true
+        if applyRecommendedKeys {
+            if configStore.config.triggerKeyCode == KeyCodeNames.f17 {
+                configStore.config.triggerKeyCode = KeyCodeNames.rightOption
+            }
+            if configStore.config.aiSessionSwitcherShortcut == nil {
+                configStore.config.aiSessionSwitcherShortcut = .optionS
+            }
+        }
+        saveConfiguration()
+        updatePermissionPollingSchedule()
+    }
+
+    public func applyRecommendedStandaloneShortcuts() {
+        configStore.config.standaloneKeyboardMode = true
+        configStore.config.triggerKeyCode = KeyCodeNames.rightOption
+        configStore.config.aiSessionSwitcherShortcut = .optionS
+        saveConfiguration()
+        updatePermissionPollingSchedule()
+    }
+
+    public func switchToUSBHardwareMode() {
+        configStore.config.standaloneKeyboardMode = false
+        if configStore.config.triggerKeyCode == KeyCodeNames.rightOption {
+            configStore.config.triggerKeyCode = KeyCodeNames.f17
+        }
+        saveConfiguration()
+        updatePermissionPollingSchedule()
     }
 
     public func toggleEnabled() {
@@ -389,6 +429,18 @@ public final class AppCoordinator: ObservableObject {
         hotkeyInterceptor.onAction = { [weak self] action in
             Task { @MainActor [weak self] in
                 self?.handleHotkeyAction(action)
+            }
+        }
+
+        hotkeyInterceptor.onOpenAISessionSwitcher = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.openSwitcher(mode: .aiSessions, openedViaWheelHold: false)
+            }
+        }
+
+        hotkeyInterceptor.onOpenWindowSwitcher = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.openSwitcher(mode: .windows, openedViaWheelHold: false)
             }
         }
 
@@ -1459,6 +1511,9 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func triggerDisplayLabel(for keyCode: UInt16) -> String {
+        if configStore.config.standaloneKeyboardMode {
+            return KeyCodeNames.name(for: keyCode)
+        }
         switch keyCode {
         case 64: return "按键 A"
         case 79: return "按键 B"

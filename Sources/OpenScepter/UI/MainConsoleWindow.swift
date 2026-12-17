@@ -298,6 +298,9 @@ struct MainConsoleRootView: View {
     }
 
     private var isHardwareAndPermissionsHealthy: Bool {
+        if coordinator.configStore.config.standaloneKeyboardMode {
+            return coordinator.isMicrophoneAuthorized && coordinator.isAccessibilityAuthorized
+        }
         let inputOK = coordinator.isInputMonitoringAuthorized
             && !telemetryMonitor.isHIDPermissionDenied
             && !telemetryMonitor.hidOpenNeedsRestart
@@ -312,6 +315,7 @@ struct MainConsoleRootView: View {
 
     private var sidebarRobotPopover: some View {
         let snap = telemetryMonitor.telemetry
+        let standalone = coordinator.configStore.config.standaloneKeyboardMode
         let inputReady = coordinator.isInputMonitoringAuthorized
             && !telemetryMonitor.isHIDPermissionDenied
             && !telemetryMonitor.hidOpenNeedsRestart
@@ -320,10 +324,14 @@ struct MainConsoleRootView: View {
             HStack(spacing: 8) {
                 PixelRobotMascotView(style: .sidebar, animated: false)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("OpenScepter 硬件与权限")
+                    Text(standalone ? "OpenScepter 纯键盘模式" : "OpenScepter 硬件与权限")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(OSTheme.inkPrimary)
-                    Text(snap.compactSummaryLine ?? (deviceManager.activeDevice?.name ?? "等待 WhisPrompt 接收器"))
+                    Text(
+                        standalone
+                            ? "麦克风：\(deviceManager.activeDevice?.name ?? "系统默认") · 触发键 \(KeyCodeNames.name(for: coordinator.configStore.config.triggerKeyCode))"
+                            : (snap.compactSummaryLine ?? (deviceManager.activeDevice?.name ?? "等待 WhisPrompt 接收器"))
+                    )
                         .font(.system(size: 11))
                         .foregroundStyle(OSTheme.inkSecondary)
                         .lineLimit(1)
@@ -339,15 +347,23 @@ struct MainConsoleRootView: View {
                 popoverPermRow(title: "辅助功能上屏", ok: coordinator.isAccessibilityAuthorized) {
                     coordinator.requestAndOpenAccessibilitySettings()
                 }
-                popoverPermRow(
-                    title: telemetryMonitor.hidOpenNeedsRestart ? "输入监控（需重启生效）" : "输入监控（按键与电量）",
-                    ok: inputReady,
-                    actionLabel: telemetryMonitor.hidOpenNeedsRestart ? "重启" : "授权"
-                ) {
-                    if telemetryMonitor.hidOpenNeedsRestart {
-                        coordinator.relaunchApp()
-                    } else {
-                        coordinator.requestInputMonitoringAuthorization()
+                if standalone {
+                    popoverPermRow(
+                        title: "输入监控（仅 USB 硬件需开启）",
+                        ok: true,
+                        readyLabel: "免硬件无需"
+                    ) {}
+                } else {
+                    popoverPermRow(
+                        title: telemetryMonitor.hidOpenNeedsRestart ? "输入监控（需重启生效）" : "输入监控（按键与电量）",
+                        ok: inputReady,
+                        actionLabel: telemetryMonitor.hidOpenNeedsRestart ? "重启" : "授权"
+                    ) {
+                        if telemetryMonitor.hidOpenNeedsRestart {
+                            coordinator.relaunchApp()
+                        } else {
+                            coordinator.requestInputMonitoringAuthorization()
+                        }
                     }
                 }
             }
@@ -380,6 +396,7 @@ struct MainConsoleRootView: View {
         title: String,
         ok: Bool,
         actionLabel: String = "授权",
+        readyLabel: String = "已就绪",
         action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 6) {
@@ -391,7 +408,7 @@ struct MainConsoleRootView: View {
                 .foregroundStyle(OSTheme.inkPrimary)
             Spacer()
             if ok {
-                Text("已就绪")
+                Text(readyLabel)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(OSTheme.statusGreenText)
             } else {

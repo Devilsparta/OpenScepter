@@ -1,11 +1,24 @@
 # OpenScepter
 
-> 开源原生 macOS 菜单栏应用（纯 Swift 5.10+ / SwiftPM，支持 macOS 14+ Apple Silicon）  
-> 专为接管 **WhisPrompt USB 语音硬件** 打造，接入 **火山引擎 · 豆包流式语音大模型 2.0（V3 SAUC）** 与 **DeepSeek-Chat 极速非思考智能嘴替**。
+> **双模开源原生 macOS 语音效率与 AI 编程伴侣**（纯 Swift 5.10+ / SwiftPM，支持 macOS 14+ Apple Silicon）  
+> 既支持 **零外设纯键盘 + 任意麦克风（MacBook 内置麦 / AirPods）** 开箱即用，亦原生兼容驱动 **WhisPrompt USB 无线语音硬件**；接入 **火山引擎 · 豆包流式语音大模型 2.0（V3 SAUC）**、**DeepSeek-Chat 极速非思考智能嘴替**、**每日改词自进化词库**、**按应用挂载场景技能** 与 **跨 AI 工具弧形会话切换器**。
+
+---
+
+## 免责声明与商标说明（Disclaimer）
+
+1. **非官方独立开源项目**：`OpenScepter` 为社区独立开发的第三方开源软件（基于 MIT License），与 WhisPrompt 官方团队及其关联公司无任何隶属、合作、授权或背书关系。
+2. **商标归属与硬件互操作性**：文档与界面中提及的 `WhisPrompt`、`Antigravity`、`Claude Code`、`Codex`、`Cursor`、`火山引擎 / 豆包`、`DeepSeek` 等产品或品牌名称仅用于客观说明兼容性与接口互操作，相关商标与权益均归各自权利人所有。USB 通信仅对用户自有设备执行只读状态查询与按键监听，绝不涉及任何固件刷写或破坏性操作。
+3. **零专有资产与本地隐私安全**：本仓库不包含任何第三方闭源二进制或专有 3D 模型资产；所有 API 密钥（`0600` 权限）、语音历史与个人词库均 100% 存储在用户本地（`~/Library/Application Support/OpenScepter/`），无任何自有中转服务器或数据上报。
 
 ---
 
 ## 核心特性
+
+- **v1.0.0 免硬件友好化（纯键盘一等公民双模体验）**：
+  - **纯键盘免硬件模式（`standaloneKeyboardMode`）**：无需任何外接 USB 硬件，开启后仅需「麦克风 + 辅助功能」两项授权即可状态灯全绿运行（免除输入监控要求），首页自动呈现「纯键盘免硬件快捷配置」卡片，并支持一键套用推荐键位（`右 Option ⌥` 语音触发 + `⌥ + S` 大模型会话轮盘）；
+  - **MacBook 单修饰键按住直输 / 单击嘴替 + 组合键防误触护栏**：`HotkeyInterceptor` 监听 `.flagsChanged`，原生支持 `右 Option (61)`、`右 Command (54)`、`F5`、`F6` 等单键录制与触发，不阻断系统修饰态；按住期间若按下任何其他键（如 `右 Option + 方向键` 跳词或 `⌥ + S` 呼出会话切换），立即静默中止预录/会话，日常打字零冲突；
+  - **纯键盘全局会话 / 窗口切换快捷键**：可自由录制 `aiSessionSwitcherShortcut` / `windowSwitcherShortcut`，呼出弧形轮盘后支持鼠标滚轮、触控板双指滑动、上下方向键直选、回车确认与 `Esc` 取消。
 
 - **零依赖原生性能**：纯 Swift / AppKit / SwiftUI / CoreAudio / AVFoundation，直接链接系统 `libz`，无 Electron、无重型运行时。
 - **硬件按键三态精确拦截（`HotkeyStateMachine`）**：

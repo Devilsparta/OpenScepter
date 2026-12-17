@@ -116,8 +116,18 @@ public struct CustomKeyShortcut: Codable, Equatable, Sendable {
         keycapBadges.joined()
     }
 
+    /// Exact match check against a `CGEvent` keyCode and modifier flags (Command / Option / Control / Shift).
+    public func matches(keyCode: UInt16, flags: CGEventFlags) -> Bool {
+        guard self.keyCode == keyCode else { return false }
+        return flags.contains(.maskCommand) == self.command
+            && flags.contains(.maskAlternate) == self.option
+            && flags.contains(.maskControl) == self.control
+            && flags.contains(.maskShift) == self.shift
+    }
+
     public static let returnKey = CustomKeyShortcut(keyCode: KeyCodeNames.returnKey)
     public static let optionReturn = CustomKeyShortcut(keyCode: KeyCodeNames.returnKey, option: true)
+    public static let optionS = CustomKeyShortcut(keyCode: KeyCodeNames.keyS, option: true)
     public static let deleteKey = CustomKeyShortcut(keyCode: KeyCodeNames.deleteKey)
     public static let commandZ = CustomKeyShortcut(keyCode: KeyCodeNames.keyZ, command: true)
     public static let commandA = CustomKeyShortcut(keyCode: KeyCodeNames.keyA, command: true)
@@ -322,6 +332,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var voiceSkills: [VoiceSkill]
     public var didImportOfficialSkills: Bool
 
+    // v1.0.0 Standalone keyboard-only mode & global switcher shortcuts
+    public var standaloneKeyboardMode: Bool
+    public var aiSessionSwitcherShortcut: CustomKeyShortcut?
+    public var windowSwitcherShortcut: CustomKeyShortcut?
+
     public init(
         isEnabled: Bool = true,
         triggerKeyCode: UInt16 = 64, // F17
@@ -351,7 +366,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         skillsGlobalEnabled: Bool = true,
         globalSkillExtraRule: String = "",
         voiceSkills: [VoiceSkill] = VoiceSkill.defaultPresets,
-        didImportOfficialSkills: Bool = false
+        didImportOfficialSkills: Bool = false,
+        standaloneKeyboardMode: Bool = false,
+        aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
+        windowSwitcherShortcut: CustomKeyShortcut? = nil
     ) {
         self.isEnabled = isEnabled
         self.triggerKeyCode = triggerKeyCode
@@ -387,6 +405,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.globalSkillExtraRule = globalSkillExtraRule
         self.voiceSkills = voiceSkills
         self.didImportOfficialSkills = didImportOfficialSkills
+        self.standaloneKeyboardMode = standaloneKeyboardMode
+        self.aiSessionSwitcherShortcut = aiSessionSwitcherShortcut
+        self.windowSwitcherShortcut = windowSwitcherShortcut
     }
 
     public init(from decoder: Decoder) throws {
@@ -436,6 +457,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         let decodedSkills = try c.decodeIfPresent([VoiceSkill].self, forKey: .voiceSkills) ?? []
         self.voiceSkills = decodedSkills.isEmpty ? VoiceSkill.defaultPresets : decodedSkills
         self.didImportOfficialSkills = try c.decodeIfPresent(Bool.self, forKey: .didImportOfficialSkills) ?? false
+        self.standaloneKeyboardMode = try c.decodeIfPresent(Bool.self, forKey: .standaloneKeyboardMode) ?? false
+        self.aiSessionSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .aiSessionSwitcherShortcut)
+        self.windowSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .windowSwitcherShortcut)
     }
 
     public static func defaultBindings(for button: ScepterHardwareButton) -> ButtonGestureBindings {

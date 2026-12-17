@@ -10,7 +10,9 @@ struct HomePageView: View {
     @ObservedObject var historyStore: HistoryStore
     @ObservedObject var telemetryMonitor: DeviceTelemetryMonitor
 
-    @State private var sandboxText: String = "点击这里，直接按住 F17 试试语音直输；或者选中这句话后单击 F17，对智能嘴替说“改成更干练的英文”！"
+    @State private var sandboxText: String = ""
+    @State private var didInitializeSandboxText: Bool = false
+    @State private var recordingSwitcherTarget: String? = nil // "ai" | "window"
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -21,31 +23,70 @@ struct HomePageView: View {
         self.telemetryMonitor = coordinator.telemetryMonitor
     }
 
+    private var isStandalone: Bool {
+        configStore.config.standaloneKeyboardMode
+    }
+
+    private var currentTriggerDisplayName: String {
+        KeyCodeNames.name(for: configStore.config.triggerKeyCode)
+    }
+
+    private var shouldShowPermissionWizard: Bool {
+        if isStandalone {
+            return !coordinator.allPermissionsReady
+        }
+        return !coordinator.allPermissionsReady
+            || telemetryMonitor.hidOpenNeedsRestart
+            || telemetryMonitor.isHIDPermissionDenied
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 heroStageCard
 
-                if !coordinator.allPermissionsReady || telemetryMonitor.hidOpenNeedsRestart || telemetryMonitor.isHIDPermissionDenied {
+                if shouldShowPermissionWizard {
                     nativePermissionWizardCard
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
-                if telemetryMonitor.isOfficialClientRunning {
+                if telemetryMonitor.isOfficialClientRunning && !isStandalone {
                     officialClientConflictBanner
                 }
 
-                hardwareTelemetryCard
+                if isStandalone {
+                    standaloneKeyboardConfigCard
+                } else {
+                    hardwareTelemetryCard
+                }
+
                 statsRow
                 quickStartAndSandboxCard
+                openSourceDisclaimerFooter
             }
             .padding(28)
             .animation(.easeInOut(duration: 0.24), value: coordinator.allPermissionsReady)
+            .animation(.easeInOut(duration: 0.24), value: isStandalone)
         }
         .onAppear {
+            if !didInitializeSandboxText {
+                sandboxText = defaultSandboxSampleText()
+                didInitializeSandboxText = true
+            }
             coordinator.refreshAllPermissionStates(autoRecover: true)
             deviceManager.refreshDevices()
             telemetryMonitor.refreshAll()
+        }
+        .onChange(of: hotkeyInterceptor.isRecordingShortcut) { _, isRec in
+            if !isRec {
+                recordingSwitcherTarget = nil
+            }
+        }
+        .onDisappear {
+            if recordingSwitcherTarget != nil || hotkeyInterceptor.isRecordingHotkey {
+                recordingSwitcherTarget = nil
+                hotkeyInterceptor.cancelKeyRecording()
+            }
         }
     }
 
@@ -67,19 +108,44 @@ struct HomePageView: View {
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(OSTheme.inkPrimary)
 
-                        Text("v0.9.0")
+                        Text("v1.0.0")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(OSTheme.brandOrangeDeep)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(OSTheme.brandOrangeSoftBg, in: Capsule())
 
+                        if isStandalone {
+                            Text("纯键盘免硬件模式")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(OSTheme.statusGreenText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(OSTheme.statusGreenBg, in: Capsule())
+                                .overlay(Capsule().strokeBorder(OSTheme.statusGreenBorder, lineWidth: 0.8))
+                        }
                     }
 
-                    // Hardware connection status capsule
-                    hardwareStatusPill
+                    // Hardware / Standalone status capsule + gentle mode switch
+                    HStack(spacing: 8) {
+                        hardwareStatusPill
 
-                    // Live reactive permission status badges (Input Monitoring is required for 0x04 keys & 0x03 battery)
+                        if !isStandalone && deviceManager.activeDevice?.isWhisPrompt != true {
+                            Button("没有手持硬件？切换至纯键盘模式") {
+                                coordinator.enableStandaloneKeyboardMode(applyRecommendedKeys: true)
+                                sandboxText = defaultSandboxSampleText()
+                            }
+                            .buttonStyle(CoralPillButtonStyle())
+                        } else if isStandalone && (deviceManager.activeDevice?.isWhisPrompt == true || telemetryMonitor.telemetry.isReceiverConnected) {
+                            Button("检测到 USB 接收器 · 切回硬件模式") {
+                                coordinator.switchToUSBHardwareMode()
+                                sandboxText = defaultSandboxSampleText()
+                            }
+                            .buttonStyle(CoralPillButtonStyle())
+                        }
+                    }
+
+                    // Live reactive permission status badges
                     HStack(spacing: 8) {
                         permissionPill(
                             title: "麦克风",
@@ -95,16 +161,18 @@ struct HomePageView: View {
                             coordinator.requestAndOpenAccessibilitySettings()
                         }
 
-                        let inputOK = coordinator.isInputMonitoringAuthorized && !telemetryMonitor.isHIDPermissionDenied && !telemetryMonitor.hidOpenNeedsRestart
-                        permissionPill(
-                            title: inputOK ? "输入监控" : "授权输入监控（实体按键与电量必需）",
-                            granted: inputOK,
-                            useRawLabelWhenDenied: true
-                        ) {
-                            if telemetryMonitor.hidOpenNeedsRestart {
-                                coordinator.relaunchApp()
-                            } else {
-                                coordinator.requestInputMonitoringAuthorization()
+                        if !isStandalone {
+                            let inputOK = coordinator.isInputMonitoringAuthorized && !telemetryMonitor.isHIDPermissionDenied && !telemetryMonitor.hidOpenNeedsRestart
+                            permissionPill(
+                                title: inputOK ? "输入监控" : "授权输入监控（实体按键与电量必需）",
+                                granted: inputOK,
+                                useRawLabelWhenDenied: true
+                            ) {
+                                if telemetryMonitor.hidOpenNeedsRestart {
+                                    coordinator.relaunchApp()
+                                } else {
+                                    coordinator.requestInputMonitoringAuthorization()
+                                }
                             }
                         }
                     }
@@ -118,30 +186,36 @@ struct HomePageView: View {
     private var hardwareStatusPill: some View {
         let isWhisPromptConnected = deviceManager.activeDevice?.isWhisPrompt == true
         let activeName = deviceManager.activeDevice?.name ?? "未检测到麦克风"
+        let isGreen = isStandalone || isWhisPromptConnected
+
+        let labelText: String
+        if isStandalone {
+            labelText = "纯键盘免硬件模式 · 麦克风：\(activeName) · 触发键：\(currentTriggerDisplayName)"
+        } else if isWhisPromptConnected {
+            labelText = "WhisPrompt 接收器已连接 · 专属麦克风已锁定"
+        } else {
+            labelText = "当前输入麦：\(activeName)（插入 WhisPrompt 后自动锁定）"
+        }
 
         return HStack(spacing: 7) {
             Circle()
-                .fill(isWhisPromptConnected ? OSTheme.statusGreenText : OSTheme.brandOrange)
+                .fill(isGreen ? OSTheme.statusGreenText : OSTheme.brandOrange)
                 .frame(width: 7.5, height: 7.5)
-            Text(
-                isWhisPromptConnected
-                    ? "WhisPrompt 接收器已连接 · 专属麦克风已锁定"
-                    : "当前输入麦：\(activeName)（插入 WhisPrompt 后自动锁定）"
-            )
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(isWhisPromptConnected ? OSTheme.statusGreenText : OSTheme.brandOrangeDeep)
-            .lineLimit(1)
+            Text(labelText)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isGreen ? OSTheme.statusGreenText : OSTheme.brandOrangeDeep)
+                .lineLimit(1)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(
             Capsule(style: .continuous)
-                .fill(isWhisPromptConnected ? OSTheme.statusGreenBg : OSTheme.brandOrangeSoftBg)
+                .fill(isGreen ? OSTheme.statusGreenBg : OSTheme.brandOrangeSoftBg)
         )
         .overlay(
             Capsule(style: .continuous)
                 .strokeBorder(
-                    isWhisPromptConnected ? OSTheme.statusGreenBorder : OSTheme.coralButtonBorder,
+                    isGreen ? OSTheme.statusGreenBorder : OSTheme.coralButtonBorder,
                     lineWidth: 1
                 )
         )
@@ -208,7 +282,7 @@ struct HomePageView: View {
                     wizardStepBox(
                         step: "1",
                         title: "授权麦克风",
-                        subtitle: "采集 WhisPrompt USB 16kHz 实时音频",
+                        subtitle: isStandalone ? "采集本机内置麦或外接耳机 16kHz 实时音频" : "采集 WhisPrompt USB 16kHz 实时音频",
                         granted: coordinator.isMicrophoneAuthorized,
                         buttonTitle: "立即授权"
                     ) {
@@ -218,7 +292,7 @@ struct HomePageView: View {
                     wizardStepBox(
                         step: "2",
                         title: "开启辅助功能",
-                        subtitle: "拦截 F17 硬件按键与无损 ⌘V 上屏",
+                        subtitle: "拦截 \(currentTriggerDisplayName) 触发键与无损 ⌘V 上屏",
                         granted: coordinator.isAccessibilityAuthorized,
                         buttonTitle: "开启辅助功能",
                         extraFooter: {
@@ -243,13 +317,15 @@ struct HomePageView: View {
                         coordinator.requestAndOpenAccessibilitySettings()
                     }
 
-                    let inputReady = coordinator.isInputMonitoringAuthorized && !telemetryMonitor.isHIDPermissionDenied && !telemetryMonitor.hidOpenNeedsRestart
+                    let inputReady = isStandalone || (coordinator.isInputMonitoringAuthorized && !telemetryMonitor.isHIDPermissionDenied && !telemetryMonitor.hidOpenNeedsRestart)
                     wizardStepBox(
                         step: "3",
-                        title: "输入监控（必选）",
-                        subtitle: telemetryMonitor.hidOpenNeedsRestart
-                            ? "系统已授权，重启一次应用即可接管 0x04 实体按键与 0x03 电量"
-                            : "实体按键（Report 0x04）与实时电量必需",
+                        title: isStandalone ? "输入监控（可选）" : "输入监控（可选 · 仅 USB 硬件需开启）",
+                        subtitle: isStandalone
+                            ? "纯键盘模式仅需前两项授权即可正常使用"
+                            : (telemetryMonitor.hidOpenNeedsRestart
+                                ? "系统已授权，重启一次应用即可接管 0x04 实体按键与 0x03 电量"
+                                : "仅连接 USB 手持硬件读取实体按键与实时电量时需要"),
                         granted: inputReady,
                         buttonTitle: telemetryMonitor.hidOpenNeedsRestart
                             ? "立即重启 OpenScepter 生效输入监控"
@@ -325,6 +401,248 @@ struct HomePageView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(granted ? OSTheme.statusGreenBorder : OSTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    // MARK: - 1.4 Standalone Keyboard-Only Quick Configuration Card
+
+    private var standaloneKeyboardConfigCard: some View {
+        let currentCode = configStore.config.triggerKeyCode
+        let presets: [(label: String, keyCode: UInt16)] = [
+            ("右 Option (⌥)", KeyCodeNames.rightOption),
+            ("右 Command (⌘)", KeyCodeNames.rightCommand),
+            ("F5", KeyCodeNames.f5),
+            ("F6", KeyCodeNames.f6)
+        ]
+
+        return PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(OSTheme.brandOrange)
+                        .frame(width: 26, height: 26)
+                        .background(OSTheme.brandOrangeSoftBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("⌨️ 纯键盘免硬件快捷配置")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(OSTheme.inkPrimary)
+                        Text("零外设开箱即用：本机麦克风 + 单修饰键按住直输 / 单击嘴替 + 全局会话轮盘快捷键")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button("一键套用推荐键位") {
+                        coordinator.applyRecommendedStandaloneShortcuts()
+                        sandboxText = defaultSandboxSampleText()
+                    }
+                    .buttonStyle(BrandOrangePillButtonStyle())
+
+                    Button("切回 USB 硬件模式") {
+                        coordinator.switchToUSBHardwareMode()
+                        sandboxText = defaultSandboxSampleText()
+                    }
+                    .buttonStyle(CoralPillButtonStyle())
+                }
+
+                Divider().overlay(OSTheme.cardBorder)
+
+                // Row 1: Voice Dictation & Mouthpiece Trigger Key
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("语音直输 & 智能嘴替触发键")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(OSTheme.inkPrimary)
+                        Text("当前：\(KeyCodeNames.name(for: currentCode))")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(OSTheme.brandOrangeDeep)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(OSTheme.brandOrangeSoftBg, in: Capsule())
+                        Spacer()
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach(presets, id: \.keyCode) { preset in
+                            let selected = (currentCode == preset.keyCode) && !hotkeyInterceptor.isRecordingHotkey
+                            Button {
+                                hotkeyInterceptor.cancelKeyRecording()
+                                configStore.config.triggerKeyCode = preset.keyCode
+                                coordinator.saveConfiguration()
+                                sandboxText = defaultSandboxSampleText()
+                            } label: {
+                                Text(preset.label)
+                                    .font(.system(size: 12, weight: selected ? .bold : .medium))
+                                    .foregroundStyle(selected ? .white : OSTheme.inkPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule().fill(selected ? OSTheme.sidebarActivePill : OSTheme.cardSubtleBg)
+                                    )
+                                    .overlay(
+                                        Capsule().strokeBorder(selected ? OSTheme.sidebarActivePill : OSTheme.cardBorder, lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Button {
+                            if hotkeyInterceptor.isRecordingHotkey {
+                                hotkeyInterceptor.cancelKeyRecording()
+                            } else {
+                                recordingSwitcherTarget = nil
+                                hotkeyInterceptor.beginKeyRecording { capturedCode in
+                                    configStore.config.triggerKeyCode = capturedCode
+                                    coordinator.saveConfiguration()
+                                    sandboxText = defaultSandboxSampleText()
+                                }
+                            }
+                        } label: {
+                            Text(hotkeyInterceptor.isRecordingHotkey ? "请按任意键 (支持修饰键，Esc取消)…" : "录制任意键…")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(hotkeyInterceptor.isRecordingHotkey ? .white : OSTheme.brandOrangeDeep)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule().fill(hotkeyInterceptor.isRecordingHotkey ? OSTheme.brandOrange : OSTheme.coralButtonBg)
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(hotkeyInterceptor.isRecordingHotkey ? OSTheme.brandOrange : OSTheme.coralButtonBorder, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text("按住说话 0ms 流式直输，单击启动智能嘴替；使用右 Option 等单修饰键时，按住期间搭配方向键或其他字母键会自动防误触取消。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(OSTheme.inkMuted)
+                }
+
+                Divider().overlay(OSTheme.cardBorder)
+
+                // Row 2: Global AI Session Switcher & Window Switcher Shortcuts
+                VStack(alignment: .leading, spacing: 10) {
+                    standaloneSwitcherShortcutRow(
+                        title: "大模型会话切换全局快捷键",
+                        subtitle: "呼出后可用鼠标滚轮、触控板双指滑动或上下方向键丝滑切换 Antigravity、Codex、Claude、Cursor 会话",
+                        shortcut: configStore.config.aiSessionSwitcherShortcut,
+                        targetTag: "ai",
+                        recommendedButtonLabel: "一键设为 ⌥ + S",
+                        onApplyRecommended: {
+                            configStore.config.aiSessionSwitcherShortcut = .optionS
+                            coordinator.saveConfiguration()
+                        },
+                        onSaveShortcut: { captured in
+                            configStore.config.aiSessionSwitcherShortcut = captured
+                            coordinator.saveConfiguration()
+                        },
+                        onClear: {
+                            configStore.config.aiSessionSwitcherShortcut = nil
+                            coordinator.saveConfiguration()
+                        }
+                    )
+
+                    standaloneSwitcherShortcutRow(
+                        title: "应用窗口切换全局快捷键（可选）",
+                        subtitle: "纯键盘呼出弧形应用窗口切换轮盘，支持滚轮 / 触控板 / 方向键直选",
+                        shortcut: configStore.config.windowSwitcherShortcut,
+                        targetTag: "window",
+                        recommendedButtonLabel: nil,
+                        onApplyRecommended: nil,
+                        onSaveShortcut: { captured in
+                            configStore.config.windowSwitcherShortcut = captured
+                            coordinator.saveConfiguration()
+                        },
+                        onClear: {
+                            configStore.config.windowSwitcherShortcut = nil
+                            coordinator.saveConfiguration()
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private func standaloneSwitcherShortcutRow(
+        title: String,
+        subtitle: String,
+        shortcut: CustomKeyShortcut?,
+        targetTag: String,
+        recommendedButtonLabel: String?,
+        onApplyRecommended: (() -> Void)?,
+        onSaveShortcut: @escaping (CustomKeyShortcut) -> Void,
+        onClear: @escaping () -> Void
+    ) -> some View {
+        let isRecordingThis = (recordingSwitcherTarget == targetTag) && hotkeyInterceptor.isRecordingShortcut
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(OSTheme.inkPrimary)
+
+                if let shortcut {
+                    HStack(spacing: 3.5) {
+                        ForEach(Array(shortcut.keycapBadges.enumerated()), id: \.offset) { _, badge in
+                            KeycapBadge(badge)
+                        }
+                    }
+                } else {
+                    Text("未设置")
+                        .font(.system(size: 11))
+                        .foregroundStyle(OSTheme.inkMuted)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(OSTheme.cardSubtleBg, in: Capsule())
+                }
+
+                Spacer()
+
+                if let label = recommendedButtonLabel, let action = onApplyRecommended, shortcut != .optionS {
+                    Button(label, action: action)
+                        .buttonStyle(CoralPillButtonStyle())
+                }
+
+                Button(isRecordingThis ? "请按组合键 (Esc取消)…" : "录制组合键…") {
+                    if isRecordingThis {
+                        recordingSwitcherTarget = nil
+                        hotkeyInterceptor.cancelShortcutRecording()
+                    } else {
+                        recordingSwitcherTarget = targetTag
+                        hotkeyInterceptor.beginShortcutRecording { captured in
+                            onSaveShortcut(captured)
+                            recordingSwitcherTarget = nil
+                        }
+                    }
+                }
+                .buttonStyle(CoralPillButtonStyle())
+
+                if shortcut != nil {
+                    Button("清除") {
+                        if isRecordingThis {
+                            recordingSwitcherTarget = nil
+                            hotkeyInterceptor.cancelShortcutRecording()
+                        }
+                        onClear()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(OSTheme.inkMuted)
+                }
+            }
+
+            Text(subtitle)
+                .font(.system(size: 11))
+                .foregroundStyle(OSTheme.inkMuted)
+        }
+        .padding(12)
+        .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isRecordingThis ? OSTheme.brandOrange : OSTheme.cardBorder, lineWidth: isRecordingThis ? 1.3 : 1)
         )
     }
 
@@ -681,10 +999,13 @@ struct HomePageView: View {
     // MARK: - 3. Warm Quick-Start & Built-in Practice Sandbox
 
     private var quickStartAndSandboxCard: some View {
-        let keyName = KeyCodeNames.name(for: configStore.config.triggerKeyCode)
+        let keyName = currentTriggerDisplayName
         let swapped = configStore.config.swapHoldAndTapActions
         let holdLabel = swapped ? "智能嘴替" : "语音直输"
         let tapLabel = swapped ? "语音直输" : "智能嘴替"
+        let avoidanceHint = (!isStandalone && configStore.config.doubleTapAvoidanceEnabled && configStore.config.triggerKeyCode == KeyCodeNames.f17)
+            ? " · 双击 ⌘A 自动避让"
+            : ""
 
         return PorcelainCard(
             background: OSTheme.warmHintBg,
@@ -702,7 +1023,7 @@ struct HomePageView: View {
 
                     Spacer()
 
-                    Text("长按 \(keyName) \(holdLabel) · 单击 \(keyName) \(tapLabel)\(configStore.config.doubleTapAvoidanceEnabled ? " · 双击 ⌘A 自动避让" : "")")
+                    Text("长按 \(keyName) \(holdLabel) · 单击 \(keyName) \(tapLabel)\(avoidanceHint)")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(OSTheme.brandOrangeDeep)
                         .padding(.horizontal, 10)
@@ -736,7 +1057,7 @@ struct HomePageView: View {
                     .buttonStyle(CoralPillButtonStyle())
 
                     Button("恢复示例句") {
-                        sandboxText = "点击这里，直接按住 \(keyName) 试试语音直输；或者选中这句话后单击 \(keyName)，对智能嘴替说“改成更干练的英文”！"
+                        sandboxText = defaultSandboxSampleText()
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 12, weight: .medium))
@@ -750,5 +1071,24 @@ struct HomePageView: View {
                 }
             }
         }
+    }
+
+    private func defaultSandboxSampleText() -> String {
+        let keyLabel = isStandalone
+            ? currentTriggerDisplayName
+            : (configStore.config.triggerKeyCode == KeyCodeNames.f17 ? "按键 A / F17" : currentTriggerDisplayName)
+        return "点击这里，直接按住 \(keyLabel) 试试语音直输；或者选中这句话后单击 \(keyLabel)，对智能嘴替说“改成更干练的英文”！"
+    }
+
+    // MARK: - 4. Minimal Open-Source & Privacy Disclaimer Footer
+
+    private var openSourceDisclaimerFooter: some View {
+        Text("OpenScepter 为独立开源项目 (MIT License)，支持纯键盘免硬件与 USB 硬件双模运行，与所提及第三方品牌无官方隶属关系 · 所有密钥与数据仅保存在本机")
+            .font(.system(size: 11))
+            .foregroundStyle(OSTheme.inkMuted)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 2)
+            .padding(.bottom, 6)
     }
 }

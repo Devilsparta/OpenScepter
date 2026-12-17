@@ -13,9 +13,10 @@ public enum AccessibilityStatus: Equatable, Sendable {
     case denied
 }
 
-/// Global macOS HID CGEventTap wrapper driving `HotkeyStateMachine`, shortcut recording,
-/// keyboard-channel fallback for F17–F20, and zero-overhead scroll-wheel interception
-/// while the Switcher overlay is visible.
+/// Global macOS HID CGEventTap wrapper driving `HotkeyStateMachine`, single-modifier triggers
+/// (e.g. Right Option 61 / Right Command 54) with combo-key anti-conflict guard, global Switcher
+/// keyboard shortcuts, shortcut recording, keyboard-channel fallback for F17–F20, and
+/// zero-overhead scroll-wheel interception while the Switcher overlay is visible.
 public final class HotkeyInterceptor: ObservableObject {
     @Published public private(set) var accessibilityStatus: AccessibilityStatus = .denied
     @Published public private(set) var isTapRunning: Bool = false
@@ -23,7 +24,13 @@ public final class HotkeyInterceptor: ObservableObject {
     @Published public private(set) var isRecordingShortcut: Bool = false
 
     public var isEnabled: Bool = true
+    public var aiSessionSwitcherShortcut: CustomKeyShortcut?
+    public var windowSwitcherShortcut: CustomKeyShortcut?
+
     public var onAction: ((HotkeyAction) -> Void)?
+    public var onOpenAISessionSwitcher: (() -> Void)?
+    public var onOpenWindowSwitcher: (() -> Void)?
+
     /// Fires on hardware key down/up for monitored keys (F17/F18/F19/F20 or active trigger key),
     /// enabling real-time 3D press feedback and HID battery wake-up queries.
     public var onHardwareKeyActivity: ((UInt16, Bool) -> Void)?
@@ -50,19 +57,29 @@ public final class HotkeyInterceptor: ObservableObject {
     private var keyRecordingCompletion: ((UInt16) -> Void)?
     private var shortcutRecordingCompletion: ((CustomKeyShortcut) -> Void)?
 
+    // Modifier-only trigger state (e.g. Right Option 61 / Right Command 54)
+    public private(set) var isModifierTriggerPressed: Bool = false
+    public private(set) var modifierComboAborted: Bool = false
+
     public init(
         triggerKeyCode: UInt16 = KeyCodeNames.f17,
         holdThresholdMs: Int = 240,
         doubleTapAvoidanceEnabled: Bool = true,
         doubleTapAvoidanceMs: Int = 180,
-        swapHoldAndTapActions: Bool = false
+        swapHoldAndTapActions: Bool = false,
+        aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
+        windowSwitcherShortcut: CustomKeyShortcut? = nil,
+        scheduler: HotkeyScheduler = DispatchHotkeyScheduler()
     ) {
+        self.aiSessionSwitcherShortcut = aiSessionSwitcherShortcut
+        self.windowSwitcherShortcut = windowSwitcherShortcut
         self.stateMachine = HotkeyStateMachine(
             triggerKeyCode: triggerKeyCode,
             holdThresholdMs: holdThresholdMs,
             doubleTapAvoidanceEnabled: doubleTapAvoidanceEnabled,
             doubleTapAvoidanceMs: doubleTapAvoidanceMs,
-            swapHoldAndTapActions: swapHoldAndTapActions
+            swapHoldAndTapActions: swapHoldAndTapActions,
+            scheduler: scheduler
         )
         self.stateMachine.onAsyncAction = { [weak self] action in
             self?.onAction?(action)
@@ -71,7 +88,17 @@ public final class HotkeyInterceptor: ObservableObject {
     }
 
     deinit {
-        stop()
+        isModifierTriggerPressed = false
+        modifierComboAborted = false
+        stateMachine.reset()
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        eventTap = nil
+        runLoopSource = nil
     }
 
     @discardableResult
@@ -81,8 +108,8 @@ public final class HotkeyInterceptor: ObservableObject {
         if DispatchQueue.isMain {
             self.accessibilityStatus = status
         } else {
-            DispatchQueue.main.async {
-                self.accessibilityStatus = status
+            DispatchQueue.main.async { [weak self] in
+                self?.accessibilityStatus = status
             }
         }
         return status
@@ -94,8 +121,8 @@ public final class HotkeyInterceptor: ObservableObject {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(options)
         let status: AccessibilityStatus = trusted ? .granted : .denied
-        DispatchQueue.main.async {
-            self.accessibilityStatus = status
+        DispatchQueue.main.async { [weak self] in
+            self?.accessibilityStatus = status
         }
         return trusted
     }
@@ -106,15 +133,22 @@ public final class HotkeyInterceptor: ObservableObject {
         doubleTapAvoidanceEnabled: Bool,
         doubleTapAvoidanceMs: Int,
         swapHoldAndTapActions: Bool,
-        isEnabled: Bool
+        isEnabled: Bool,
+        aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
+        windowSwitcherShortcut: CustomKeyShortcut? = nil
     ) {
+        let triggerChanged = stateMachine.triggerKeyCode != triggerKeyCode
         self.isEnabled = isEnabled
+        self.aiSessionSwitcherShortcut = aiSessionSwitcherShortcut
+        self.windowSwitcherShortcut = windowSwitcherShortcut
         stateMachine.triggerKeyCode = triggerKeyCode
         stateMachine.holdThresholdMs = holdThresholdMs
         stateMachine.doubleTapAvoidanceEnabled = doubleTapAvoidanceEnabled
         stateMachine.doubleTapAvoidanceMs = doubleTapAvoidanceMs
         stateMachine.swapHoldAndTapActions = swapHoldAndTapActions
-        if !isEnabled {
+        if !isEnabled || triggerChanged {
+            isModifierTriggerPressed = false
+            modifierComboAborted = false
             stateMachine.reset()
         }
     }
@@ -123,7 +157,7 @@ public final class HotkeyInterceptor: ObservableObject {
         stateMachine.notifySessionEndedExternally()
     }
 
-    /// Starts one-shot key recording in the Settings panel (single virtual keyCode).
+    /// Starts one-shot key recording in the Settings panel (single virtual keyCode, including modifier keys like Right Option 61).
     public func beginKeyRecording(completion: @escaping (UInt16) -> Void) {
         shortcutRecordingCompletion = nil
         keyRecordingCompletion = completion
@@ -178,6 +212,7 @@ public final class HotkeyInterceptor: ObservableObject {
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) |
             (1 << CGEventType.keyUp.rawValue) |
+            (1 << CGEventType.flagsChanged.rawValue) |
             (1 << CGEventType.scrollWheel.rawValue)
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
@@ -214,6 +249,8 @@ public final class HotkeyInterceptor: ObservableObject {
     }
 
     public func stop() {
+        isModifierTriggerPressed = false
+        modifierComboAborted = false
         stateMachine.reset()
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -223,10 +260,239 @@ public final class HotkeyInterceptor: ObservableObject {
         }
         eventTap = nil
         runLoopSource = nil
-        DispatchQueue.main.async {
-            self.isTapRunning = false
+        DispatchQueue.main.async { [weak self] in
+            self?.isTapRunning = false
         }
     }
+
+    // MARK: - Testable Core Event Processing
+
+    /// Processes a `.flagsChanged` event for single-modifier trigger recording and modifier push-to-talk.
+    /// Callers MUST always pass the original `.flagsChanged` `CGEvent` through to macOS so system modifier state is never blocked.
+    public func processFlagsChanged(keyCode: UInt16, flags: CGEventFlags) {
+        // 1. Single-key trigger recording: capture modifier press (e.g. Right Option 61 / Right Command 54 / Fn 63)
+        if let completion = keyRecordingCompletion {
+            if KeyCodeNames.modifierKeyCodes.contains(keyCode),
+               let expectedFlag = KeyCodeNames.modifierFlag(for: keyCode),
+               flags.contains(expectedFlag) {
+                keyRecordingCompletion = nil
+                DispatchQueue.main.async {
+                    self.isRecordingHotkey = false
+                    completion(keyCode)
+                }
+            }
+            return
+        }
+
+        // Ignore bare modifier changes during combination shortcut recording
+        if shortcutRecordingCompletion != nil {
+            return
+        }
+
+        guard isEnabled else { return }
+
+        let triggerCode = stateMachine.triggerKeyCode
+        guard KeyCodeNames.modifierKeyCodes.contains(triggerCode),
+              let triggerFlag = KeyCodeNames.modifierFlag(for: triggerCode) else {
+            return
+        }
+
+        // If user pressed ANOTHER modifier key while our modifier trigger is held (e.g. Right Option + Shift),
+        // treat as a modifier chord and abort immediately without firing voice dictation/mouthpiece.
+        if keyCode != triggerCode {
+            if isModifierTriggerPressed && !modifierComboAborted,
+               let otherFlag = KeyCodeNames.modifierFlag(for: keyCode),
+               flags.contains(otherFlag) {
+                abortActiveModifierCombo()
+            }
+            return
+        }
+
+        let isDown = flags.contains(triggerFlag)
+        if isDown && !isModifierTriggerPressed {
+            // Check whether another modifier is already held before our trigger went down (e.g. ⌘ + Right ⌥)
+            let primaryModifierMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+            let otherModifiers = flags.intersection(primaryModifierMask).subtracting(triggerFlag)
+            if !otherModifiers.isEmpty {
+                isModifierTriggerPressed = true
+                modifierComboAborted = true
+                return
+            }
+
+            isModifierTriggerPressed = true
+            modifierComboAborted = false
+            onHardwareKeyActivity?(keyCode, true)
+
+            let input = KeyEventInput(
+                keyCode: keyCode,
+                isKeyDown: true,
+                isAutorepeat: false,
+                hasCommandModifier: flags.contains(.maskCommand)
+            )
+            let outcome = stateMachine.handle(input)
+            for action in outcome.actions {
+                onAction?(action)
+            }
+        } else if !isDown && isModifierTriggerPressed {
+            isModifierTriggerPressed = false
+            onHardwareKeyActivity?(keyCode, false)
+
+            if modifierComboAborted {
+                modifierComboAborted = false
+                return
+            }
+
+            let input = KeyEventInput(
+                keyCode: keyCode,
+                isKeyDown: false,
+                isAutorepeat: false,
+                hasCommandModifier: flags.contains(.maskCommand)
+            )
+            let outcome = stateMachine.handle(input)
+            for action in outcome.actions {
+                onAction?(action)
+            }
+        }
+    }
+
+    /// Processes a `.keyDown` or `.keyUp` event. Returns `true` if the event should be consumed (swallowed).
+    @discardableResult
+    public func processKeyEvent(
+        keyCode: UInt16,
+        isKeyDown: Bool,
+        isAutorepeat: Bool,
+        flags: CGEventFlags
+    ) -> Bool {
+        if !isAutorepeat && (keyCode == stateMachine.triggerKeyCode || keyCode == 64 || keyCode == 79 || keyCode == 80 || keyCode == 90) {
+            onHardwareKeyActivity?(keyCode, isKeyDown)
+        }
+
+        // 1. Full shortcut recorder (`⌘ / ⌥ / ⌃ / ⇧ + Key`)
+        if let shortcutCompletion = shortcutRecordingCompletion {
+            if isKeyDown && !isAutorepeat {
+                if KeyCodeNames.modifierKeyCodes.contains(keyCode) {
+                    return true
+                }
+                let hasCmd = flags.contains(.maskCommand)
+                let hasOpt = flags.contains(.maskAlternate)
+                let hasCtrl = flags.contains(.maskControl)
+                let hasShift = flags.contains(.maskShift)
+
+                if keyCode == KeyCodeNames.escape && !hasCmd && !hasOpt && !hasCtrl && !hasShift {
+                    cancelShortcutRecording()
+                } else {
+                    let captured = CustomKeyShortcut(
+                        keyCode: keyCode,
+                        command: hasCmd,
+                        option: hasOpt,
+                        control: hasCtrl,
+                        shift: hasShift
+                    )
+                    shortcutRecordingCompletion = nil
+                    DispatchQueue.main.async {
+                        self.isRecordingShortcut = false
+                        shortcutCompletion(captured)
+                    }
+                }
+            }
+            return true
+        }
+
+        // 2. Single-key trigger recorder
+        if let completion = keyRecordingCompletion {
+            if isKeyDown && !isAutorepeat {
+                if keyCode == KeyCodeNames.escape {
+                    cancelKeyRecording()
+                } else {
+                    keyRecordingCompletion = nil
+                    DispatchQueue.main.async {
+                        self.isRecordingHotkey = false
+                        completion(keyCode)
+                    }
+                }
+            }
+            return true
+        }
+
+        // 3. Modifier combo anti-conflict guard:
+        // If user holds a single-modifier trigger (e.g. Right Option 61) and presses ANY other key
+        // (e.g. Right Option + Arrow for word jump, or Right Option + S for Switcher),
+        // immediately abort the modifier voice session so normal typing/shortcuts work 100% cleanly.
+        if isKeyDown && isModifierTriggerPressed && !modifierComboAborted && keyCode != stateMachine.triggerKeyCode {
+            abortActiveModifierCombo()
+        }
+
+        // 4. Global Switcher keyboard shortcuts (also toggles/closes when Switcher is already visible)
+        if isEnabled && isKeyDown && !isAutorepeat {
+            if let aiShortcut = aiSessionSwitcherShortcut, aiShortcut.matches(keyCode: keyCode, flags: flags) {
+                onOpenAISessionSwitcher?()
+                return true
+            }
+            if let winShortcut = windowSwitcherShortcut, winShortcut.matches(keyCode: keyCode, flags: flags) {
+                onOpenWindowSwitcher?()
+                return true
+            }
+        }
+
+        // 5. Handle keyboard navigation while Switcher overlay is visible.
+        if isSwitcherActive?() == true {
+            if isKeyDown {
+                if onSwitcherKeyDown?(keyCode) == true {
+                    return true
+                }
+            } else {
+                let navKeys: Set<UInt16> = [
+                    KeyCodeNames.escape, KeyCodeNames.returnKey, KeyCodeNames.keypadEnter,
+                    KeyCodeNames.upArrow, KeyCodeNames.downArrow
+                ]
+                if navKeys.contains(keyCode) {
+                    return true
+                }
+            }
+        }
+
+        guard isEnabled else {
+            return false
+        }
+
+        // 6. Protocol v2 Vendor HID (0xFF00) exclusivity for F17–F20
+        if let button = ScepterHardwareButton.exactFrom(virtualKeyCode: keyCode) {
+            if isHIDTelemetryActive?() == true {
+                return true
+            }
+            if keyCode != stateMachine.triggerKeyCode {
+                if !isAutorepeat, let handler = onFallbackHardwareKey, handler(button, isKeyDown) {
+                    return true
+                }
+                return true
+            }
+        }
+
+        let input = KeyEventInput(
+            keyCode: keyCode,
+            isKeyDown: isKeyDown,
+            isAutorepeat: isAutorepeat,
+            hasCommandModifier: flags.contains(.maskCommand)
+        )
+
+        let outcome = stateMachine.handle(input)
+        for action in outcome.actions {
+            onAction?(action)
+        }
+
+        return outcome.consumeEvent
+    }
+
+    private func abortActiveModifierCombo() {
+        modifierComboAborted = true
+        let wasActiveOrPending = (stateMachine.state != .idle)
+        stateMachine.reset()
+        if wasActiveOrPending {
+            onAction?(.cancelActiveSession)
+        }
+    }
+
+    // MARK: - CGEventTap Callback
 
     private func handleCGEvent(
         proxy: CGEventTapProxy,
@@ -257,119 +523,31 @@ public final class HotkeyInterceptor: ObservableObject {
             return nil
         }
 
-        guard type == .keyDown || type == .keyUp else {
-            return Unmanaged.passUnretained(event)
-        }
-
         // Ignore synthetic events created by OpenScepter itself.
         if event.getIntegerValueField(.eventSourceUserData) == OpenScepterEventTag.userDataValue {
             return Unmanaged.passUnretained(event)
         }
 
-        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-
-        if !isAutorepeat && (keyCode == stateMachine.triggerKeyCode || keyCode == 64 || keyCode == 79 || keyCode == 80 || keyCode == 90) {
-            let isDown = (type == .keyDown)
-            onHardwareKeyActivity?(keyCode, isDown)
-        }
-
-        // Handle full shortcut recorder (`⌘ / ⌥ / ⌃ / ⇧ + Key`) first.
-        if let shortcutCompletion = shortcutRecordingCompletion {
-            if type == .keyDown && !isAutorepeat {
-                if KeyCodeNames.modifierKeyCodes.contains(keyCode) {
-                    return nil
-                }
-                let flags = event.flags
-                let hasCmd = flags.contains(.maskCommand)
-                let hasOpt = flags.contains(.maskAlternate)
-                let hasCtrl = flags.contains(.maskControl)
-                let hasShift = flags.contains(.maskShift)
-
-                if keyCode == KeyCodeNames.escape && !hasCmd && !hasOpt && !hasCtrl && !hasShift {
-                    cancelShortcutRecording()
-                } else {
-                    let captured = CustomKeyShortcut(
-                        keyCode: keyCode,
-                        command: hasCmd,
-                        option: hasOpt,
-                        control: hasCtrl,
-                        shift: hasShift
-                    )
-                    shortcutRecordingCompletion = nil
-                    DispatchQueue.main.async {
-                        self.isRecordingShortcut = false
-                        shortcutCompletion(captured)
-                    }
-                }
-            }
-            return nil
-        }
-
-        // Handle legacy single-key recorder mode.
-        if let completion = keyRecordingCompletion {
-            if type == .keyDown && !isAutorepeat {
-                if keyCode == KeyCodeNames.escape {
-                    cancelKeyRecording()
-                } else {
-                    keyRecordingCompletion = nil
-                    DispatchQueue.main.async {
-                        self.isRecordingHotkey = false
-                        completion(keyCode)
-                    }
-                }
-            }
-            return nil
-        }
-
-        // Handle keyboard navigation while Switcher overlay is visible.
-        if isSwitcherActive?() == true {
-            if type == .keyDown {
-                if onSwitcherKeyDown?(keyCode) == true {
-                    return nil
-                }
-            } else if type == .keyUp {
-                let navKeys: Set<UInt16> = [
-                    KeyCodeNames.escape, KeyCodeNames.returnKey, KeyCodeNames.keypadEnter,
-                    KeyCodeNames.upArrow, KeyCodeNames.downArrow
-                ]
-                if navKeys.contains(keyCode) {
-                    return nil
-                }
-            }
-        }
-
-        guard isEnabled else {
+        if type == .flagsChanged {
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            processFlagsChanged(keyCode: keyCode, flags: event.flags)
+            // Never swallow flagsChanged so system modifier state remains intact.
             return Unmanaged.passUnretained(event)
         }
 
-        // When Protocol v2 Vendor HID (0xFF00) is connected, it exclusively drives F17(64)/F18(79)/F19(80)/F20(90).
-        // Still consume keyboard-channel echoes to silence macOS alert beeps, and NEVER invoke onFallbackHardwareKey.
-        if let button = ScepterHardwareButton.exactFrom(virtualKeyCode: keyCode) {
-            if isHIDTelemetryActive?() == true {
-                return nil
-            }
-            if keyCode != stateMachine.triggerKeyCode {
-                if !isAutorepeat, let handler = onFallbackHardwareKey, handler(button, type == .keyDown) {
-                    return nil
-                }
-                return nil
-            }
+        guard type == .keyDown || type == .keyUp else {
+            return Unmanaged.passUnretained(event)
         }
 
-        let input = KeyEventInput(
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let shouldConsume = processKeyEvent(
             keyCode: keyCode,
             isKeyDown: type == .keyDown,
             isAutorepeat: isAutorepeat,
-            hasCommandModifier: event.flags.contains(.maskCommand)
+            flags: event.flags
         )
-
-        let outcome = stateMachine.handle(input)
-        for action in outcome.actions {
-            onAction?(action)
-        }
-
-        return outcome.consumeEvent ? nil : Unmanaged.passUnretained(event)
+        return shouldConsume ? nil : Unmanaged.passUnretained(event)
     }
 }
 

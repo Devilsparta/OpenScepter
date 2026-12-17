@@ -118,7 +118,8 @@ public final class StatusBarController: NSObject {
         case .processing:
             statusTitle = "DeepSeek-Flash 正在改写…"
         case .idle:
-            statusTitle = "就绪 · 按住 \(keyName) \(holdDesc) / 单击 \(tapDesc)"
+            let modePrefix = config.standaloneKeyboardMode ? "纯键盘模式" : "就绪"
+            statusTitle = "\(modePrefix) · 按住 \(keyName) \(holdDesc) / 单击 \(tapDesc)"
         }
 
         let statusLine = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
