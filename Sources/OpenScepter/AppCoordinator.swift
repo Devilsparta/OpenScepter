@@ -30,6 +30,7 @@ public final class AppCoordinator: ObservableObject {
 
     public let configStore: ConfigStore
     public let historyStore: HistoryStore
+    public let vocabMemoryStore: VocabularyMemoryStore
     public let deviceManager: AudioDeviceManager
     public let telemetryMonitor: DeviceTelemetryMonitor
     public let audioCapture: AudioCaptureService
@@ -52,6 +53,7 @@ public final class AppCoordinator: ObservableObject {
     private var audioSenderTask: Task<Void, Never>?
     private var activeSessionTask: Task<Void, Never>?
     private var activeTargetApp: ForegroundAppInfo?
+    private var activeDictationSkill: VoiceSkill?
     private var activeCapturedContext: CapturedFocusContext?
     private var permissionMonitorTimer: Timer?
     private var appActiveObserver: NSObjectProtocol?
@@ -72,6 +74,7 @@ public final class AppCoordinator: ObservableObject {
     public init() {
         self.configStore = ConfigStore()
         self.historyStore = HistoryStore()
+        self.vocabMemoryStore = VocabularyMemoryStore()
         self.deviceManager = AudioDeviceManager(
             preferredKeyword: configStore.config.preferredMicrophoneKeyword,
             manuallySelectedUID: configStore.config.selectedMicrophoneUID
@@ -115,6 +118,29 @@ public final class AppCoordinator: ObservableObject {
         installAppActivationObserver()
         refreshAllPermissionStates(autoRecover: true)
         updatePermissionPollingSchedule()
+
+        // v0.9.0: Immediately scan existing history.json for mouthpiece word-level edits
+        // and silently trigger today's daily vocab summary in background if enabled & pending.
+        vocabMemoryStore.ingestRecords(
+            historyStore.records,
+            existingVocabulary: configStore.config.customVocabulary
+        )
+        if configStore.config.autoDailyVocabSummaryEnabled {
+            let todayKey = VocabularyMemoryStore.dateKey()
+            let alreadySummarizedToday = (vocabMemoryStore.latestReport?.dateKey == todayKey)
+                || (vocabMemoryStore.lastAutoSummaryDateKey == todayKey)
+            let hasMouthpieceRecords = historyStore.records.contains { $0.kind == .mouthpiece }
+            if !alreadySummarizedToday && hasMouthpieceRecords {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.vocabMemoryStore.runSummary(
+                        records: self.historyStore.records,
+                        configStore: self.configStore,
+                        scopeTitle: "今日"
+                    )
+                }
+            }
+        }
 
         // Auto-open main console on launch if permissions are incomplete or API keys are both empty
         // (prevents users on notch Macs from losing track of the menu bar icon on first launch).
@@ -895,6 +921,12 @@ public final class AppCoordinator: ObservableObject {
         let tapMode = isTapMode ?? configStore.config.swapHoldAndTapActions
         let badge = currentMicAndEngineBadge()
         let vocab = configStore.config.customVocabulary
+        let matchedSkill = SkillMatcher.matchedSkill(
+            for: activeTargetApp?.bundleIdentifier,
+            in: configStore.config
+        )
+        activeDictationSkill = matchedSkill
+        let effectiveEngineLabel = matchedSkill.map { "\(badge.engineLabel) · ⚡\($0.name)" } ?? badge.engineLabel
 
         hudViewModel.presentation = .dictation(
             partialText: "",
@@ -902,7 +934,7 @@ public final class AppCoordinator: ObservableObject {
             isTapMode: tapMode,
             micLabel: badge.micLabel,
             isHandsetMic: badge.isHandsetMic,
-            engineLabel: badge.engineLabel
+            engineLabel: effectiveEngineLabel
         )
 
         let asr = makeASRProvider()
@@ -981,7 +1013,7 @@ public final class AppCoordinator: ObservableObject {
                                 isTapMode: tapMode,
                                 micLabel: badge.micLabel,
                                 isHandsetMic: badge.isHandsetMic,
-                                engineLabel: badge.engineLabel
+                                engineLabel: effectiveEngineLabel
                             )
                         }
                     },
@@ -1018,6 +1050,11 @@ public final class AppCoordinator: ObservableObject {
         menuBarState = .processing
         let asr = activeASR
         let targetApp = activeTargetApp ?? focusBridge.currentForegroundApp()
+        let matchedSkill = activeDictationSkill ?? SkillMatcher.matchedSkill(
+            for: targetApp.bundleIdentifier,
+            in: configStore.config
+        )
+        activeDictationSkill = nil
         let vocab = configStore.config.customVocabulary
         activeASR = nil
 
@@ -1039,19 +1076,132 @@ public final class AppCoordinator: ObservableObject {
                     return
                 }
 
-                self.historyStore.append(
-                    HistoryRecord(
-                        kind: .dictation,
-                        appName: targetApp.name,
-                        resultText: finalText
+                guard let skill = matchedSkill else {
+                    self.historyStore.append(
+                        HistoryRecord(
+                            kind: .dictation,
+                            appName: targetApp.name,
+                            resultText: finalText
+                        )
                     )
+
+                    await self.deliverTextToFocus(
+                        finalText,
+                        targetPID: targetApp.processIdentifier,
+                        replaceWholeField: false
+                    )
+                    return
+                }
+
+                // Short-utterance 0ms bypass protection
+                guard SkillMatcher.shouldTriggerRewrite(skill: skill, transcript: finalText) else {
+                    self.historyStore.append(
+                        HistoryRecord(
+                            kind: .dictation,
+                            appName: targetApp.name,
+                            resultText: finalText
+                        )
+                    )
+
+                    await self.deliverTextToFocus(
+                        finalText,
+                        targetPID: targetApp.processIdentifier,
+                        replaceWholeField: false,
+                        successToastMessage: "已上屏（短句直出 · \(finalText.count) 字）"
+                    )
+                    return
+                }
+
+                // Matched skill rewrite with zero-drop fallback guarantee
+                let cfg = self.configStore.config
+                let creds = self.configStore.credentials
+                let trimmedAPIKey = creds.llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedAPIKey.isEmpty else {
+                    self.historyStore.append(
+                        HistoryRecord(
+                            kind: .dictation,
+                            appName: targetApp.name,
+                            resultText: finalText
+                        )
+                    )
+                    await self.deliverTextToFocus(
+                        finalText,
+                        targetPID: targetApp.processIdentifier,
+                        replaceWholeField: false,
+                        successToastMessage: "技能未生效，已保底上屏原话（\(finalText.count) 字）"
+                    )
+                    return
+                }
+
+                self.hudViewModel.presentation = .mouthpieceThinking(
+                    capturedCharCount: finalText.count,
+                    streamingOutput: "",
+                    skillName: skill.name
                 )
 
-                await self.deliverTextToFocus(
-                    finalText,
-                    targetPID: targetApp.processIdentifier,
-                    replaceWholeField: false
+                let llmConfig = MouthpieceConfiguration(
+                    baseURL: cfg.llmBaseURL,
+                    apiKey: trimmedAPIKey,
+                    model: cfg.llmModel,
+                    disableThinking: cfg.llmDisableThinking,
+                    temperature: cfg.llmTemperature,
+                    prompts: cfg.prompts
                 )
+                let skillService = SkillRewriteService(configuration: llmConfig)
+
+                do {
+                    let rewritten = try await skillService.streamApply(
+                        skill: skill,
+                        transcript: finalText,
+                        appName: targetApp.name,
+                        bundleID: targetApp.bundleIdentifier,
+                        customVocabulary: VocabularyCorrector.hotwords(from: cfg.customVocabulary),
+                        globalExtraRule: cfg.globalSkillExtraRule
+                    ) { [weak self] partial in
+                        Task { @MainActor [weak self] in
+                            self?.hudViewModel.presentation = .mouthpieceThinking(
+                                capturedCharCount: finalText.count,
+                                streamingOutput: partial,
+                                skillName: skill.name
+                            )
+                        }
+                    }
+
+                    self.historyStore.append(
+                        HistoryRecord(
+                            kind: .dictation,
+                            appName: targetApp.name,
+                            sourceText: finalText,
+                            resultText: rewritten,
+                            appliedSkillName: skill.name
+                        )
+                    )
+
+                    await self.deliverTextToFocus(
+                        rewritten,
+                        targetPID: targetApp.processIdentifier,
+                        replaceWholeField: false,
+                        successToastMessage: "⚡ \(skill.name) 已上屏（\(rewritten.count) 字）"
+                    )
+                } catch is CancellationError {
+                    self.hudViewModel.presentation = .hidden
+                    self.refreshIdleMenuBarState(forceExitActiveSession: true)
+                } catch {
+                    // Zero-drop fallback: never lose dictated speech when skill LLM fails
+                    self.historyStore.append(
+                        HistoryRecord(
+                            kind: .dictation,
+                            appName: targetApp.name,
+                            resultText: finalText
+                        )
+                    )
+                    await self.deliverTextToFocus(
+                        finalText,
+                        targetPID: targetApp.processIdentifier,
+                        replaceWholeField: false,
+                        successToastMessage: "技能未生效，已保底上屏原话（\(finalText.count) 字）"
+                    )
+                }
             } catch {
                 self.abortWithError(error.localizedDescription)
             }
@@ -1281,14 +1431,17 @@ public final class AppCoordinator: ObservableObject {
                     }
                 }
 
-                self.historyStore.append(
-                    HistoryRecord(
-                        kind: .mouthpiece,
-                        appName: captured.app.name,
-                        sourceText: captured.sourceText,
-                        voiceInstruction: instruction,
-                        resultText: rewritten
-                    )
+                let newRecord = HistoryRecord(
+                    kind: .mouthpiece,
+                    appName: captured.app.name,
+                    sourceText: captured.sourceText,
+                    voiceInstruction: instruction,
+                    resultText: rewritten
+                )
+                self.historyStore.append(newRecord)
+                self.vocabMemoryStore.ingestRecords(
+                    [newRecord],
+                    existingVocabulary: self.configStore.config.customVocabulary
                 )
 
                 await self.deliverTextToFocus(
@@ -1318,6 +1471,7 @@ public final class AppCoordinator: ObservableObject {
     private func cancelActiveSession() {
         cancelPreRollTimeoutTimer()
         activeRecordingSessionID = nil
+        activeDictationSkill = nil
         v2GestureRouter.reset()
         activeSessionTask?.cancel()
         activeSessionTask = nil
@@ -1337,7 +1491,8 @@ public final class AppCoordinator: ObservableObject {
     private func deliverTextToFocus(
         _ text: String,
         targetPID: pid_t?,
-        replaceWholeField: Bool
+        replaceWholeField: Bool,
+        successToastMessage: String? = nil
     ) async {
         let outcome = await focusBridge.writeBack(
             text: text,
@@ -1349,7 +1504,7 @@ public final class AppCoordinator: ObservableObject {
 
         switch outcome {
         case .pastedAutomatically:
-            hudViewModel.presentation = .toast(message: "已上屏（\(text.count) 字）")
+            hudViewModel.presentation = .toast(message: successToastMessage ?? "已上屏（\(text.count) 字）")
         case .requiresManualCopy(let preservedText, let reason):
             hudViewModel.copiedFeedback = false
             hudViewModel.presentation = .manualCopy(text: preservedText, reason: reason)
@@ -1359,6 +1514,7 @@ public final class AppCoordinator: ObservableObject {
     private func abortWithError(_ message: String) {
         cancelPreRollTimeoutTimer()
         activeRecordingSessionID = nil
+        activeDictationSkill = nil
         v2GestureRouter.reset()
         resetAudioSenderPipeline()
         audioCapture.stop(flushRemaining: false)

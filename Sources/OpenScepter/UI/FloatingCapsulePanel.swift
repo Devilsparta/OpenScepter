@@ -24,7 +24,7 @@ public enum HUDPresentation: Equatable {
         isHandsetMic: Bool = true,
         engineLabel: String = "豆包2.0"
     )
-    case mouthpieceThinking(capturedCharCount: Int?, streamingOutput: String)
+    case mouthpieceThinking(capturedCharCount: Int?, streamingOutput: String, skillName: String? = nil)
     case manualCopy(text: String, reason: String)
     case error(message: String)
     case toast(message: String)
@@ -36,7 +36,7 @@ public enum HUDPresentation: Equatable {
         case .hidden: return "hidden"
         case .dictation: return "dictation"
         case .mouthpieceRecording: return "mouthpieceRecording"
-        case .mouthpieceThinking(_, let output): return output.isEmpty ? "mouthpieceThinkingCompact" : "mouthpieceThinkingExpanded"
+        case .mouthpieceThinking(_, let output, _): return output.isEmpty ? "mouthpieceThinkingCompact" : "mouthpieceThinkingExpanded"
         case .manualCopy: return "manualCopy"
         case .error: return "error"
         case .toast: return "toast"
@@ -293,18 +293,22 @@ struct CapsuleHUDView: View {
                     )
                 }
 
-            case .mouthpieceThinking(let capturedCharCount, let streamingOutput):
+            case .mouthpieceThinking(let capturedCharCount, let streamingOutput, let skillName):
                 if streamingOutput.isEmpty {
                     compactCapsuleShell(width: 488) {
-                        mouthpieceThinkingCompactContent(capturedCharCount: capturedCharCount)
+                        mouthpieceThinkingCompactContent(capturedCharCount: capturedCharCount, skillName: skillName)
                     }
                 } else {
                     expandedPorcelainCard(
-                        statusPill: capturedCharCount != nil
-                            ? "智能嘴替正在改写（原文 \(capturedCharCount!) 字）"
-                            : "智能嘴替正在生成内容…",
+                        statusPill: skillName != nil
+                            ? "⚡ \(skillName!) 正在整理…"
+                            : (capturedCharCount != nil
+                                ? "智能嘴替正在改写（原文 \(capturedCharCount!) 字）"
+                                : "智能嘴替正在生成内容…"),
                         bodyText: streamingOutput,
-                        footerHint: "DeepSeek-Chat 非思考流式直出中…",
+                        footerHint: skillName != nil
+                            ? "DeepSeek-Chat 场景技能流式直出中…"
+                            : "DeepSeek-Chat 非思考流式直出中…",
                         isStreaming: true,
                         showCopyButton: false
                     )
@@ -508,7 +512,7 @@ struct CapsuleHUDView: View {
         )
     }
 
-    private func mouthpieceThinkingCompactContent(capturedCharCount: Int?) -> some View {
+    private func mouthpieceThinkingCompactContent(capturedCharCount: Int?, skillName: String? = nil) -> some View {
         HStack(spacing: 12) {
             ZStack {
                 TriColorAuraRing(size: 35, lineWidth: 2.5)
@@ -517,9 +521,11 @@ struct CapsuleHUDView: View {
             .frame(width: 36, height: 36)
 
             Text(
-                capturedCharCount != nil
-                    ? "智能嘴替正在精准改写原文（\(capturedCharCount!) 字）…"
-                    : "智能嘴替正在整理生成内容…"
+                skillName != nil
+                    ? "⚡ \(skillName!) 正在整理…"
+                    : (capturedCharCount != nil
+                        ? "智能嘴替正在精准改写原文（\(capturedCharCount!) 字）…"
+                        : "智能嘴替正在整理生成内容…")
             )
             .font(.system(size: 13.5, weight: .medium))
             .foregroundStyle(OSTheme.inkPrimary)

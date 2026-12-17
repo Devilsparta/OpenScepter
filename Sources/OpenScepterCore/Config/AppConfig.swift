@@ -315,6 +315,13 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var autoSelectAllEnabled: Bool
     public var autoSelectAllBundleIDs: [String]
 
+    // v0.9.0 Vocabulary daily summary & app-bound voice skills
+    public var autoDailyVocabSummaryEnabled: Bool
+    public var skillsGlobalEnabled: Bool
+    public var globalSkillExtraRule: String
+    public var voiceSkills: [VoiceSkill]
+    public var didImportOfficialSkills: Bool
+
     public init(
         isEnabled: Bool = true,
         triggerKeyCode: UInt16 = 64, // F17
@@ -339,7 +346,12 @@ public struct AppConfig: Codable, Equatable, Sendable {
         llmTemperature: Double = 0.2,
         prompts: MouthpiecePrompts = MouthpiecePrompts(),
         autoSelectAllEnabled: Bool = true,
-        autoSelectAllBundleIDs: [String] = ["com.google.antigravity"]
+        autoSelectAllBundleIDs: [String] = ["com.google.antigravity"],
+        autoDailyVocabSummaryEnabled: Bool = true,
+        skillsGlobalEnabled: Bool = true,
+        globalSkillExtraRule: String = "",
+        voiceSkills: [VoiceSkill] = VoiceSkill.defaultPresets,
+        didImportOfficialSkills: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.triggerKeyCode = triggerKeyCode
@@ -370,6 +382,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.prompts = prompts
         self.autoSelectAllEnabled = autoSelectAllEnabled
         self.autoSelectAllBundleIDs = autoSelectAllBundleIDs
+        self.autoDailyVocabSummaryEnabled = autoDailyVocabSummaryEnabled
+        self.skillsGlobalEnabled = skillsGlobalEnabled
+        self.globalSkillExtraRule = globalSkillExtraRule
+        self.voiceSkills = voiceSkills
+        self.didImportOfficialSkills = didImportOfficialSkills
     }
 
     public init(from decoder: Decoder) throws {
@@ -413,6 +430,12 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.prompts = try c.decodeIfPresent(MouthpiecePrompts.self, forKey: .prompts) ?? d.prompts
         self.autoSelectAllEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSelectAllEnabled) ?? d.autoSelectAllEnabled
         self.autoSelectAllBundleIDs = try c.decodeIfPresent([String].self, forKey: .autoSelectAllBundleIDs) ?? d.autoSelectAllBundleIDs
+        self.autoDailyVocabSummaryEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoDailyVocabSummaryEnabled) ?? d.autoDailyVocabSummaryEnabled
+        self.skillsGlobalEnabled = try c.decodeIfPresent(Bool.self, forKey: .skillsGlobalEnabled) ?? d.skillsGlobalEnabled
+        self.globalSkillExtraRule = try c.decodeIfPresent(String.self, forKey: .globalSkillExtraRule) ?? d.globalSkillExtraRule
+        let decodedSkills = try c.decodeIfPresent([VoiceSkill].self, forKey: .voiceSkills) ?? []
+        self.voiceSkills = decodedSkills.isEmpty ? VoiceSkill.defaultPresets : decodedSkills
+        self.didImportOfficialSkills = try c.decodeIfPresent(Bool.self, forKey: .didImportOfficialSkills) ?? false
     }
 
     public static func defaultBindings(for button: ScepterHardwareButton) -> ButtonGestureBindings {
@@ -621,6 +644,28 @@ public final class ConfigStore: ObservableObject {
             }
         }
 
+        // Auto-import official WhisPrompt skills.json once (read-only, lossless merge).
+        if !self.config.didImportOfficialSkills {
+            let officialSkillsURL = whisPromptSupportDirectory.appendingPathComponent("skills.json")
+            if let imported = OfficialSkillsImporter.importSkills(
+                from: officialSkillsURL,
+                mergingInto: self.config.voiceSkills,
+                existingGlobalRule: self.config.globalSkillExtraRule,
+                fileManager: fileManager
+            ) {
+                self.config.voiceSkills = imported.skills
+                if let rule = imported.globalRule,
+                   !rule.isEmpty,
+                   self.config.globalSkillExtraRule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.config.globalSkillExtraRule = rule
+                }
+                self.config.didImportOfficialSkills = true
+                if hadExistingConfigFile {
+                    didMigrate = true
+                }
+            }
+        }
+
         // Auto-activate Volcengine Doubao 2.0 when credentials are configured and user has not opted into Apple Native.
         if reconcileASRProviderWithCredentials() && hadExistingConfigFile {
             didMigrate = true
@@ -629,6 +674,30 @@ public final class ConfigStore: ObservableObject {
         if didMigrate {
             saveSilently()
         }
+    }
+
+    /// Manually re-imports official WhisPrompt `skills.json` (read-only), merging custom prompts,
+    /// app bindings, enabled states, and global extra rule, then persists to disk.
+    @discardableResult
+    public func reimportOfficialSkills(from customURL: URL? = nil) -> Int {
+        let targetURL = customURL ?? whisPromptSupportDirectory.appendingPathComponent("skills.json")
+        guard let imported = OfficialSkillsImporter.importSkills(
+            from: targetURL,
+            mergingInto: config.voiceSkills,
+            existingGlobalRule: config.globalSkillExtraRule,
+            fileManager: fileManager
+        ) else {
+            return 0
+        }
+        config.voiceSkills = imported.skills
+        if let rule = imported.globalRule,
+           !rule.isEmpty,
+           config.globalSkillExtraRule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            config.globalSkillExtraRule = rule
+        }
+        config.didImportOfficialSkills = true
+        saveSilently()
+        return imported.importedCount
     }
 
     @discardableResult

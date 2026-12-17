@@ -15,6 +15,7 @@ struct HistoryAndVocabPageView: View {
     @ObservedObject var coordinator: AppCoordinator
     @ObservedObject var configStore: ConfigStore
     @ObservedObject var historyStore: HistoryStore
+    @ObservedObject var vocabMemoryStore: VocabularyMemoryStore
 
     @State private var selectedTab: HistoryFilterTab = .all
     @State private var searchQuery: String = ""
@@ -27,13 +28,14 @@ struct HistoryAndVocabPageView: View {
         self.coordinator = coordinator
         self.configStore = coordinator.configStore
         self.historyStore = coordinator.historyStore
+        self.vocabMemoryStore = coordinator.vocabMemoryStore
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             PageHeaderView(
                 title: "历史与词库",
-                subtitle: "回顾语音直输与智能嘴替改写轨迹，管理专有名词热词库"
+                subtitle: "回顾语音直输、场景技能与智能嘴替改写轨迹，沉淀每日改词记忆与个人热词库"
             )
             .padding(.horizontal, 28)
             .padding(.top, 28)
@@ -43,20 +45,33 @@ struct HistoryAndVocabPageView: View {
                 HStack(spacing: 4) {
                     ForEach(HistoryFilterTab.allCases) { tab in
                         let active = selectedTab == tab
-                        Button(tab.rawValue) {
+                        let pendingCount = vocabMemoryStore.pendingCandidates.count
+                        Button {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 selectedTab = tab
                             }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(tab.rawValue)
+                                if tab == .vocabulary && pendingCount > 0 {
+                                    Text(pendingCount > 99 ? "99+" : "\(pendingCount)")
+                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 5)
+                                        .frame(minWidth: 16, minHeight: 16)
+                                        .background(OSTheme.brandOrange, in: Capsule())
+                                }
+                            }
+                            .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? OSTheme.inkPrimary : OSTheme.inkSecondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule().fill(active ? Color.white : Color.clear)
+                            )
+                            .shadow(color: active ? Color.black.opacity(0.06) : .clear, radius: 4, y: 1)
                         }
                         .buttonStyle(.plain)
-                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
-                        .foregroundStyle(active ? OSTheme.inkPrimary : OSTheme.inkSecondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule().fill(active ? Color.white : Color.clear)
-                        )
-                        .shadow(color: active ? Color.black.opacity(0.06) : .clear, radius: 4, y: 1)
                     }
                 }
                 .padding(4)
@@ -99,6 +114,12 @@ struct HistoryAndVocabPageView: View {
                 historyListContent
             }
         }
+        .onAppear {
+            vocabMemoryStore.ingestRecords(
+                historyStore.records,
+                existingVocabulary: configStore.config.customVocabulary
+            )
+        }
     }
 
     // MARK: - History List
@@ -118,6 +139,7 @@ struct HistoryAndVocabPageView: View {
             return rec.resultText.lowercased().contains(query)
                 || (rec.sourceText?.lowercased().contains(query) ?? false)
                 || (rec.voiceInstruction?.lowercased().contains(query) ?? false)
+                || (rec.appliedSkillName?.lowercased().contains(query) ?? false)
                 || rec.appName.lowercased().contains(query)
         }
     }
@@ -125,6 +147,12 @@ struct HistoryAndVocabPageView: View {
     private var historyListContent: some View {
         ScrollView {
             VStack(spacing: 12) {
+                // Quick orange banner on All / Mouthpiece tabs when pending vocabulary candidates exist
+                if (selectedTab == .all || selectedTab == .mouthpiece),
+                   !vocabMemoryStore.pendingCandidates.isEmpty {
+                    pendingVocabQuickBanner(count: vocabMemoryStore.pendingCandidates.count)
+                }
+
                 if filteredRecords.isEmpty {
                     PorcelainCard(background: OSTheme.cardSubtleBg, borderColor: OSTheme.cardBorder, padding: 36) {
                         VStack(spacing: 10) {
@@ -162,10 +190,44 @@ struct HistoryAndVocabPageView: View {
         }
     }
 
+    private func pendingVocabQuickBanner(count: Int) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(OSTheme.brandOrange)
+
+            Text("嘴替改词记忆已提炼出 \(count) 条待确认词条，确认入库后豆包 2.0 与实时纠错将立即生效")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(OSTheme.brandOrangeDeep)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Button("前往个人热词库确认") {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    selectedTab = .vocabulary
+                }
+            }
+            .buttonStyle(CoralPillButtonStyle())
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(OSTheme.brandOrangeSoftBg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(OSTheme.coralButtonBorder, lineWidth: 1)
+        )
+    }
+
     private func historyCard(_ record: HistoryRecord) -> some View {
         let isExpanded = expandedRecordIDs.contains(record.id)
         let isHovered = hoveredRecordID == record.id
         let isCopied = copiedRecordID == record.id
+        let hasSkillSource = (record.appliedSkillName != nil && !(record.sourceText?.isEmpty ?? true))
+        let canExpand = (record.kind == .mouthpiece) || hasSkillSource
 
         return PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 16) {
             VStack(alignment: .leading, spacing: 10) {
@@ -187,6 +249,16 @@ struct HistoryAndVocabPageView: View {
                             .background(OSTheme.mouthpieceGradient, in: Capsule())
                     }
 
+                    if let skillName = record.appliedSkillName, !skillName.isEmpty {
+                        Text("⚡ \(skillName)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(OSTheme.brandOrangeDeep)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(OSTheme.brandOrangeSoftBg, in: Capsule())
+                            .overlay(Capsule().strokeBorder(OSTheme.coralButtonBorder, lineWidth: 0.8))
+                    }
+
                     Text(record.appName)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(OSTheme.inkSecondary)
@@ -197,8 +269,14 @@ struct HistoryAndVocabPageView: View {
 
                     Spacer()
 
-                    if record.kind == .mouthpiece {
-                        Button(isExpanded ? "收起过程" : "查看改写过程") {
+                    if canExpand {
+                        let expandLabel: String = {
+                            if record.kind == .mouthpiece {
+                                return isExpanded ? "收起过程" : "查看改写过程"
+                            }
+                            return isExpanded ? "收起原话" : "查看口述原话"
+                        }()
+                        Button(expandLabel) {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 if isExpanded {
                                     expandedRecordIDs.remove(record.id)
@@ -237,12 +315,15 @@ struct HistoryAndVocabPageView: View {
                     .lineSpacing(3)
                     .textSelection(.enabled)
 
-                if record.kind == .mouthpiece && isExpanded {
+                if canExpand && isExpanded {
                     VStack(alignment: .leading, spacing: 8) {
                         if let src = record.sourceText, !src.isEmpty {
-                            detailBlock(title: "修改前原文", content: src)
+                            detailBlock(
+                                title: record.kind == .mouthpiece ? "修改前原文" : "口述原话",
+                                content: src
+                            )
                         }
-                        if let instr = record.voiceInstruction, !instr.isEmpty {
+                        if record.kind == .mouthpiece, let instr = record.voiceInstruction, !instr.isEmpty {
                             detailBlock(title: "口述指令", content: instr)
                         }
                     }
@@ -270,11 +351,13 @@ struct HistoryAndVocabPageView: View {
         .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    // MARK: - Personal Vocabulary Pill Cloud
+    // MARK: - Personal Vocabulary Pill Cloud & Daily Memory Summary
 
     private var vocabularyContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                vocabDailySummaryCard
+
                 PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 20) {
                     VStack(alignment: .leading, spacing: 14) {
                         Text("添加专有名词与个人热词")
@@ -350,6 +433,261 @@ struct HistoryAndVocabPageView: View {
             .padding(.horizontal, 28)
             .padding(.bottom, 28)
         }
+    }
+
+    private var vocabDailySummaryCard: some View {
+        let pending = vocabMemoryStore.pendingCandidates
+
+        return PorcelainCard(
+            background: pending.isEmpty ? .white : OSTheme.warmHintBg,
+            borderColor: pending.isEmpty ? OSTheme.cardBorder : OSTheme.coralButtonBorder,
+            padding: 20
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                // Header row
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                        .background(OSTheme.mouthpieceGradient, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("✨ 嘴替改词每日总结与待确认词条")
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(OSTheme.inkPrimary)
+                            if !pending.isEmpty {
+                                Text("\(pending.count) 条待确认")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(OSTheme.brandOrange, in: Capsule())
+                            }
+                        }
+                        Text("自动从智能嘴替改词轨迹中提炼安全短语纠错与专有名词热词（内置防单字误伤与词边界护栏）")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        Text("自动每日总结")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                        Toggle("", isOn: $configStore.config.autoDailyVocabSummaryEnabled)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .tint(OSTheme.brandOrange)
+                            .onChange(of: configStore.config.autoDailyVocabSummaryEnabled) { _, _ in
+                                coordinator.saveConfiguration()
+                            }
+                    }
+                }
+
+                // Latest summary report box
+                HStack(alignment: .top, spacing: 10) {
+                    if vocabMemoryStore.isSummarizing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(OSTheme.brandOrange)
+                    } else {
+                        Image(systemName: "text.quote")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(OSTheme.brandOrange)
+                            .padding(.top, 2)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        if vocabMemoryStore.isSummarizing {
+                            Text("正在分析智能嘴替改词规律并提炼高质量词条…")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(OSTheme.inkPrimary)
+                        } else if let report = vocabMemoryStore.latestReport {
+                            Text(report.summaryText)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(OSTheme.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("分析 \(report.analyzedCount) 条记录 · 更新于 \(Self.timeFormatter.string(from: report.generatedAt))")
+                                .font(.system(size: 11))
+                                .foregroundStyle(OSTheme.inkMuted)
+                        } else {
+                            let mouthpieceCount = historyStore.records.filter { $0.kind == .mouthpiece }.count
+                            Text("本地已即时扫描 \(mouthpieceCount) 条嘴替记录，当前待确认 \(pending.count) 条。点击下方按钮可立即触发深度总结。")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(OSTheme.inkSecondary)
+                        }
+
+                        if let notice = vocabMemoryStore.lastSummaryNotice {
+                            Text(notice)
+                                .font(.system(size: 11))
+                                .foregroundStyle(OSTheme.brandOrangeDeep)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .padding(12)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
+                )
+
+                // Action buttons row
+                HStack(spacing: 10) {
+                    Button {
+                        Task {
+                            await vocabMemoryStore.runSummary(
+                                records: historyStore.records,
+                                configStore: configStore,
+                                scopeTitle: "今日"
+                            )
+                        }
+                    } label: {
+                        Text("✨ 总结今日改词")
+                    }
+                    .buttonStyle(BrandOrangePillButtonStyle())
+                    .disabled(vocabMemoryStore.isSummarizing)
+
+                    Button("扫描近 7 天") {
+                        Task {
+                            await vocabMemoryStore.runSummary(
+                                records: historyStore.records,
+                                configStore: configStore,
+                                scopeTitle: "近 7 天"
+                            )
+                        }
+                    }
+                    .buttonStyle(CoralPillButtonStyle())
+                    .disabled(vocabMemoryStore.isSummarizing)
+
+                    Spacer()
+
+                    if !pending.isEmpty {
+                        Button("一键全部入库 (\(pending.count))") {
+                            vocabMemoryStore.approveAllPending(into: configStore)
+                            coordinator.applyConfiguration()
+                        }
+                        .buttonStyle(CoralPillButtonStyle(isSuccess: true))
+                    }
+                }
+
+                // Pending candidates list
+                if !pending.isEmpty {
+                    Divider().overlay(OSTheme.cardBorder)
+
+                    VStack(spacing: 8) {
+                        ForEach(pending) { candidate in
+                            candidateRow(candidate)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func candidateRow(_ candidate: VocabularyCandidate) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    if candidate.kind == .replacement, let src = candidate.source, !src.isEmpty {
+                        Text(src)
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                            .strikethrough(true, color: OSTheme.inkMuted)
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(OSTheme.brandOrange)
+                        Text(candidate.target)
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundStyle(OSTheme.inkPrimary)
+                    } else {
+                        Text(candidate.target)
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundStyle(OSTheme.inkPrimary)
+                    }
+
+                    // Kind tags
+                    if candidate.kind == .replacement {
+                        tagPill("纠错规则", bg: OSTheme.brandOrangeSoftBg, fg: OSTheme.brandOrangeDeep)
+                        if candidate.alsoAddHotword {
+                            tagPill("+豆包热词", bg: OSTheme.statusGreenBg, fg: OSTheme.statusGreenText)
+                        }
+                    } else {
+                        tagPill("+豆包热词", bg: OSTheme.statusGreenBg, fg: OSTheme.statusGreenText)
+                    }
+
+                    if candidate.occurrenceCount > 1 {
+                        tagPill("×\(candidate.occurrenceCount)", bg: OSTheme.cardSubtleBg, fg: OSTheme.inkSecondary)
+                    }
+                }
+
+                let subtitleText: String = {
+                    var pieces: [String] = []
+                    if !candidate.reason.isEmpty { pieces.append(candidate.reason) }
+                    if let instr = candidate.sampleInstruction, !instr.isEmpty {
+                        pieces.append("指令：「\(String(instr.prefix(36)))」")
+                    }
+                    if let app = candidate.appName, !app.isEmpty {
+                        pieces.append(app)
+                    }
+                    return pieces.joined(separator: " · ")
+                }()
+
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(OSTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Button("入库") {
+                    vocabMemoryStore.approve(candidate.id, hotwordOnly: false, into: configStore)
+                    coordinator.applyConfiguration()
+                }
+                .buttonStyle(BrandOrangePillButtonStyle())
+
+                if candidate.kind == .replacement {
+                    Button("仅加目标词") {
+                        vocabMemoryStore.approve(candidate.id, hotwordOnly: true, into: configStore)
+                        coordinator.applyConfiguration()
+                    }
+                    .buttonStyle(CoralPillButtonStyle())
+                }
+
+                Button("忽略") {
+                    vocabMemoryStore.dismiss(candidate.id)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(OSTheme.inkMuted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+            }
+        }
+        .padding(12)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func tagPill(_ text: String, bg: Color, fg: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2)
+            .background(bg, in: Capsule())
     }
 
     private func addNewWords() {

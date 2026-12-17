@@ -162,6 +162,14 @@ public final class StatusBarController: NSObject {
         consoleItem.target = self
         menu.addItem(consoleItem)
 
+        let skillsItem = NSMenuItem(
+            title: "配置场景技能…",
+            action: #selector(openSkillsTab),
+            keyEquivalent: ""
+        )
+        skillsItem.target = self
+        menu.addItem(skillsItem)
+
         let historyItem = NSMenuItem(
             title: "查看历史与词库…",
             action: #selector(openHistoryTab),
@@ -248,6 +256,10 @@ public final class StatusBarController: NSObject {
 
     @objc private func openMainConsole() {
         coordinator?.showMainConsole(tab: .home)
+    }
+
+    @objc private func openSkillsTab() {
+        coordinator?.showMainConsole(tab: .skills)
     }
 
     @objc private func openHistoryTab() {

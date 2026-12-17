@@ -13,6 +13,7 @@ public struct HistoryRecord: Identifiable, Codable, Equatable, Sendable {
     public let sourceText: String?
     public let voiceInstruction: String?
     public let resultText: String
+    public let appliedSkillName: String?
 
     public init(
         id: UUID = UUID(),
@@ -21,7 +22,8 @@ public struct HistoryRecord: Identifiable, Codable, Equatable, Sendable {
         appName: String,
         sourceText: String? = nil,
         voiceInstruction: String? = nil,
-        resultText: String
+        resultText: String,
+        appliedSkillName: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -30,6 +32,7 @@ public struct HistoryRecord: Identifiable, Codable, Equatable, Sendable {
         self.sourceText = sourceText
         self.voiceInstruction = voiceInstruction
         self.resultText = resultText
+        self.appliedSkillName = appliedSkillName
     }
 
     public var characterCount: Int {

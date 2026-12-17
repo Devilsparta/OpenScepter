@@ -7,6 +7,7 @@ public enum ConsoleNavItem: String, CaseIterable, Identifiable {
     case keyBinding = "按键绑定"
     case voiceEngine = "语音引擎"
     case mouthpiece = "智能嘴替"
+    case skills = "场景技能"
     case history = "历史与词库"
 
     public var id: String { rawValue }
@@ -18,6 +19,7 @@ public enum ConsoleNavItem: String, CaseIterable, Identifiable {
         case .keyBinding: return "command"
         case .voiceEngine: return "waveform"
         case .mouthpiece: return "sparkles"
+        case .skills: return "square.grid.2x2"
         case .history: return "clock.arrow.circlepath"
         }
     }
@@ -91,6 +93,7 @@ struct MainConsoleRootView: View {
     @ObservedObject var deviceManager: AudioDeviceManager
     @ObservedObject var hotkeyInterceptor: HotkeyInterceptor
     @ObservedObject var telemetryMonitor: DeviceTelemetryMonitor
+    @ObservedObject var vocabMemoryStore: VocabularyMemoryStore
 
     @State private var hoveredNav: ConsoleNavItem?
     @State private var showRobotStatusPopover = false
@@ -102,6 +105,7 @@ struct MainConsoleRootView: View {
         self.deviceManager = coordinator.deviceManager
         self.hotkeyInterceptor = coordinator.hotkeyInterceptor
         self.telemetryMonitor = coordinator.telemetryMonitor
+        self.vocabMemoryStore = coordinator.vocabMemoryStore
     }
 
     var body: some View {
@@ -127,6 +131,8 @@ struct MainConsoleRootView: View {
                         VoiceEnginePageView(coordinator: coordinator)
                     case .mouthpiece:
                         MouthpiecePageView(coordinator: coordinator)
+                    case .skills:
+                        SkillsPageView(coordinator: coordinator)
                     case .history:
                         HistoryAndVocabPageView(coordinator: coordinator)
                     }
@@ -249,6 +255,16 @@ struct MainConsoleRootView: View {
                     .foregroundStyle(isSelected ? Color.white : OSTheme.inkNavInactive)
 
                 Spacer()
+
+                if item == .history && !vocabMemoryStore.pendingCandidates.isEmpty {
+                    let count = vocabMemoryStore.pendingCandidates.count
+                    Text(count > 99 ? "99+" : "\(count)")
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .frame(minWidth: 18, minHeight: 18)
+                        .background(OSTheme.brandOrange, in: Capsule())
+                }
             }
             .padding(.horizontal, 14)
             .frame(height: 40)
