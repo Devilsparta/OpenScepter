@@ -365,7 +365,7 @@ struct SkillsPageView: View {
                                 .font(.system(size: 16, weight: .bold))
                                 .foregroundStyle(OSTheme.inkPrimary)
                         }
-                        Text("未绑定专属应用技能且未长按 C 临时切技能时，自动对口述内容去口癖改口、同音纠错并执行句内口头指令")
+                        Text("保留聊天口吻，去口癖、整理改口，让口语倒装语序归位，纠正同音误听并执行句内口头指令")
                             .font(.system(size: 12))
                             .foregroundStyle(OSTheme.inkSecondary)
                     }

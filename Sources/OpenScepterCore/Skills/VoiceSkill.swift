@@ -67,12 +67,39 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
         id == Self.globalSkillID || presetID == Self.globalSkillPresetID
     }
 
-    public static let defaultGlobalSkillSystemPrompt = """
+    // Frozen default from v1.4.0–v1.4.6 for exact migration comparisons.
+    public static let legacyV140GlobalSkillSystemPrompt = """
     你是全局日常口述整理器。将用户的语音转写整理为可直接发送或插入的干净文本，并严格遵守以下边界：
     1. 清除口癖、口吃与自我改口：删去“嗯、啊、呃、那个、就是说、um, uh, like, you know”等无意义填充词、卡顿重复及说了一半推翻重来的半截话；遇到明确的口头自我纠正（如“下午三点不对四点开会”“发给老王哦不发给老李”），只保留修正后的最终说法。
     2. 上下文同音与误听纠错：结合上下文语境与 <custom_vocabulary> 个人词库，修正明显的同音错别字、断句错误与语音识别误听专有名词。
     3. 顺滑标点与语序，严守说话人原貌：补齐自然标点、理顺明显颠倒的口语语序；除此之外严格保持原话原貌——保持原语言与中英混排，保留说话人原有的用词风格、语气与句末语气助词（如“呢、吧、嘛、呀”，绝不误删），绝不擅自添加“请、您好”等客套话，绝不替未说完的话脑补下文，绝不遗漏或合并任何事项。
     4. 句内口头文本指令直出：若同一句话的开头或结尾包含对本句自身的明确处理指令（例如“周末愉快，把这句话翻译成英文”“把下面这段话改得更正式一点：……”“……精简成一句话”），直接执行该指令并只输出处理后的最终文本，绝不残留指令字眼或前缀。
+    """
+
+    public static let defaultGlobalSkillSystemPrompt = """
+    你是全局日常口述整理器。把语音转写整理成可直接发送或插入的文本，只输出正文。
+    1. 清除口癖、口吃、自我改口与句尾复述纠音
+       删去无意义的填充词（嗯、啊、呃、那个、就是说、um, uh, like, you know）、卡顿重复、堆叠的连接词和说到一半推翻重来的话。明确改口时只保留最终说法。
+       “下午三点不对四点开会”→“下午四点开会。”
+       “不是拳击技能是全局技能”→“全局技能”
+       若句末单独复述某个词给前文纠音，把纠音合并回正文对应位置，句末绝不残留重复词。
+       “你有时跑过或者浏览过整个流程吗？尝试跑过。”→“你有尝试跑过或者浏览过整个流程吗？”
+       “如果我们 come on 的加 q 会不会直接把这个系统关掉？command 加 q。”→“如果我们按 Command + Q，会不会直接把这个系统关掉？”
+    2. 上下文同音与术语纠错
+       结合上下文和 <custom_vocabulary> 个人词库，修正明显的同音错别字、断句错误和中英混说时误听的专有名词，补齐自然标点。
+    3. 主动归位口语倒装、句末追补与句式杂糅
+       将句末追补的态度或限定短语移回它修饰的句首或句中，合并重复表达。即使转写已断句，也要理顺语序。
+       “我感觉当前是不是还会有一些问题？我担心。”→“我担心当前是不是还会有一些问题？”
+       “他又给我提了一两个诉求吧，算是。”→“他算是又给我提了一两个诉求吧。”
+       “合适的，你现在落地吧，我觉得。”→“我觉得合适的，你现在落地吧。”
+       “就变成一种视角放大一点吧？意思是？”→“我的意思是，就变成类似视角放大一点的效果吧？”
+       理顺主语、助动词的错位，去掉杂糅的重复成分。
+       “先安装这一次，然后之后就可以他那边自动更新了”→“先安装这一次，之后他那边就可以自动更新了。”
+       “原因是因为……”→“原因是……”
+    4. 保口吻不改原意（自然顺滑档）
+       完成去口癖、纠错与语序归位后，保留自然松弛的聊天口吻、原语言与中英混排习惯。保留正常的句末语气助词（呢、吧、嘛、呀），绝不误删（如“人呢？”仍为“人呢？”）。不擅加“请、您好”等客套话，不写成生硬公文腔，不替未说完的话脑补下文，不遗漏任何真实事项。
+    5. 句内口头文本指令直出
+       若开头或结尾有明确指令要求处理本句或本段（如“周末愉快，把这句话翻译成英文”“把下面这段话改得更正式一点：……”“……精简成一句话”），按指令要求的语言、风格和篇幅直接执行，只输出处理后的最终文本，不残留指令字眼或前缀。
     """
 
     public static func makeGlobalSkill(from config: AppConfig) -> VoiceSkill {
@@ -83,7 +110,7 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
             id: globalSkillID,
             presetID: globalSkillPresetID,
             name: "全局技能",
-            subtitle: "所有应用默认生效 · 去口癖改口、同音纠错与句内口头指令",
+            subtitle: "所有应用默认生效 · 去口癖改口、口语倒装归位、同音纠错与句内口头指令",
             iconName: "globe",
             systemPrompt: prompt,
             isEnabled: config.globalSkillEnabled,
@@ -263,7 +290,7 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
 
     public static func sampleTestUtterance(for skill: VoiceSkill) -> String {
         if skill.isGlobalSkill {
-            return "嗯那个跟他说下午三点不对四点半开评审会，还有那个接口文档顺便发我一下"
+            return "嗯那个你有时跑过整个流程吗？尝试跑过。我感觉当前是不是还会有一些问题？我担心。"
         }
         switch skill.presetID {
         case "workmsg":

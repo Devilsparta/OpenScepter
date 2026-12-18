@@ -48,10 +48,29 @@ public struct MouthpiecePrompts: Codable, Equatable, Sendable {
         self.generateSystemPrompt = generateSystemPrompt
     }
 
-    public static let defaultModifySystemPrompt = """
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.modifySystemPrompt = try c.decodeIfPresent(String.self, forKey: .modifySystemPrompt) ?? Self.defaultModifySystemPrompt
+        self.generateSystemPrompt = try c.decodeIfPresent(String.self, forKey: .generateSystemPrompt) ?? Self.defaultGenerateSystemPrompt
+    }
+
+    // Frozen v1.4.6 text. Changes here would break recognition of saved defaults.
+    public static let legacyV146ModifySystemPrompt = """
     你是 OpenScepter 智能嘴替编辑器。用户选中或提供了一段原文 <source_text>，并给出了口述修改指令 <voice_instruction>。
     你必须严格遵守以下规则：
     1. 外科手术式精准修改：仅按 <voice_instruction> 修改要求改动的部分；未被指令提及的内容、英文代码标识符、函数名、变量名、文件路径、URL、数字与原有排版格式必须原样保留。
+    2. 参考 <app_context> 保持符合当前应用场景的语气与格式，并优先采用 <custom_vocabulary> 中的专有名词拼写。
+    3. 严禁输出任何寒暄、确认、解释语（例如“好的”、“修改如下”、“以下是结果”等）。
+    4. 除非原文明确要求或原本就是代码块，严禁在外层额外包裹 Markdown 代码块（如 ```）。
+    5. 只输出最终可直接替换粘贴上屏的纯结果文本。
+    """
+
+    public static let defaultModifySystemPrompt = """
+    你是 OpenScepter 智能嘴替编辑器。用户选中或提供了一段原文 <source_text>，并给出了口述修改指令 <voice_instruction>。
+    你必须严格遵守以下规则：
+    1. 根据 <voice_instruction> 判断修改范围，输出修改后的完整原文。
+       - 局部点名修改时，执行外科手术式精准修改，只改点名的部分，未提及的内容和排版原样保留。
+       - 整句或整段的语序、倒装、通顺度或润色指令（如“修一下语序”“理顺一下”“把倒装顺一下”）允许重组指定范围内的句子。主动理顺口语倒装与句式杂糅，把句末悬空的追补语（如“我担心。”“算是。”“我觉得。”）移回对应的句首或句中，使表达自然通顺。保留原意和全部事项，严格保留所有英文代码标识符、函数名、变量名、文件路径、URL、数字与原有排版格式。
     2. 参考 <app_context> 保持符合当前应用场景的语气与格式，并优先采用 <custom_vocabulary> 中的专有名词拼写。
     3. 严禁输出任何寒暄、确认、解释语（例如“好的”、“修改如下”、“以下是结果”等）。
     4. 除非原文明确要求或原本就是代码块，严禁在外层额外包裹 Markdown 代码块（如 ```）。
@@ -368,6 +387,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var globalSkillMinCharacterCount: Int
     public var didMigrateV140GlobalAndGentleSkill: Bool
     public var didMigrateV142DeepSeekFlashModel: Bool
+    public var didMigrateV147GlobalWordOrderPrompt: Bool
 
     public init(
         isEnabled: Bool = true,
@@ -413,7 +433,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         globalSkillBypassShortUtterances: Bool = true,
         globalSkillMinCharacterCount: Int = 5,
         didMigrateV140GlobalAndGentleSkill: Bool = true,
-        didMigrateV142DeepSeekFlashModel: Bool = true
+        didMigrateV142DeepSeekFlashModel: Bool = true,
+        didMigrateV147GlobalWordOrderPrompt: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.triggerKeyCode = triggerKeyCode
@@ -466,6 +487,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.globalSkillMinCharacterCount = min(30, max(2, globalSkillMinCharacterCount))
         self.didMigrateV140GlobalAndGentleSkill = didMigrateV140GlobalAndGentleSkill
         self.didMigrateV142DeepSeekFlashModel = didMigrateV142DeepSeekFlashModel
+        self.didMigrateV147GlobalWordOrderPrompt = didMigrateV147GlobalWordOrderPrompt
     }
 
     public init(from decoder: Decoder) throws {
@@ -549,9 +571,20 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.didMigrateV144NormalWheelNaturalDirection = true
         self.globalSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSkillEnabled) ?? true
         let decodedGlobalPrompt = try c.decodeIfPresent(String.self, forKey: .globalSkillSystemPrompt) ?? ""
-        self.globalSkillSystemPrompt = decodedGlobalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? VoiceSkill.defaultGlobalSkillSystemPrompt
-            : decodedGlobalPrompt
+        let migratedV147 = try c.decodeIfPresent(Bool.self, forKey: .didMigrateV147GlobalWordOrderPrompt) ?? false
+        // Trim only for comparison. Preserve every character of custom prompts.
+        let trimmedGlobal = decodedGlobalPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.globalSkillSystemPrompt = trimmedGlobal.isEmpty ? VoiceSkill.defaultGlobalSkillSystemPrompt : decodedGlobalPrompt
+        if !migratedV147 {
+            if trimmedGlobal == VoiceSkill.legacyV140GlobalSkillSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+                self.globalSkillSystemPrompt = VoiceSkill.defaultGlobalSkillSystemPrompt
+            }
+            if prompts.modifySystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                == MouthpiecePrompts.legacyV146ModifySystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+                self.prompts.modifySystemPrompt = MouthpiecePrompts.defaultModifySystemPrompt
+            }
+        }
+        self.didMigrateV147GlobalWordOrderPrompt = true
         self.globalSkillBypassShortUtterances = try c.decodeIfPresent(Bool.self, forKey: .globalSkillBypassShortUtterances) ?? true
         self.globalSkillMinCharacterCount = min(30, max(2, try c.decodeIfPresent(Int.self, forKey: .globalSkillMinCharacterCount) ?? 5))
         self.didMigrateV140GlobalAndGentleSkill = true
@@ -711,7 +744,8 @@ public final class ConfigStore: ObservableObject {
                ((rawJSON["didMigrateButtonCLongPressSkillPicker"] as? Bool) != true
                    || (rawJSON["didMigrateV140GlobalAndGentleSkill"] as? Bool) != true
                    || (rawJSON["didMigrateV142DeepSeekFlashModel"] as? Bool) != true
-                   || (rawJSON["didMigrateV144NormalWheelNaturalDirection"] as? Bool) != true) {
+                   || (rawJSON["didMigrateV144NormalWheelNaturalDirection"] as? Bool) != true
+                   || (rawJSON["didMigrateV147GlobalWordOrderPrompt"] as? Bool) != true) {
                 didMigrate = true
             }
             // Smooth migration from v0.1/v0.2 legacy keyword to match real hardware "WhisPrompt Mic Stream".
