@@ -76,10 +76,11 @@ public struct HUDQuickSkillPill: Identifiable, Equatable, Sendable {
 }
 
 /// Deterministic state machine for live chorded skill switching while holding Button A during dictation:
-/// - Single-tap Button C -> `cycleNext()` highlights the next candidate skill in a floating preview strip.
-/// - Single-tap Button B or Double-tap Button C -> `confirmPreviewSelection()` locks the highlighted skill.
-/// - Releasing Button A without confirming keeps `confirmedOption` unchanged (accidental-tap safe).
-/// - Manually confirmed skills bypass the short-utterance length threshold.
+/// - Tapping Button C -> `cycleNext()` immediately selects & highlights the next option in the floating preview strip;
+///   releasing Button A applies the highlighted skill right away (no extra confirm key needed).
+/// - Tapping Button B -> `confirmPreviewSelection()` collapses the preview strip while keeping the active skill locked
+///   (or jumps straight to the first skill if currently on raw dictation with the strip closed).
+/// - Manually selected skills bypass the short-utterance length threshold.
 public struct DictationSkillSelector: Equatable, Sendable {
     public let options: [QuickSkillOption]
     public private(set) var confirmedOption: QuickSkillOption
@@ -109,22 +110,24 @@ public struct DictationSkillSelector: Equatable, Sendable {
         self.wasManuallyConfirmed = false
     }
 
-    /// Single-tap Button C: opens the preview ring directly on the NEXT option after `confirmedOption`,
-    /// or advances `previewIndex` cyclically if already open.
+    /// Button C: immediately advances to the next option and applies it (`confirmedOption` + `wasManuallyConfirmed`),
+    /// while keeping the bottom preview marquee open so releasing Button A directly uses the highlighted skill.
     public mutating func cycleNext() {
         guard options.count > 1 else { return }
+        let nextIdx: Int
         if let currentPreview = previewIndex {
-            previewIndex = (currentPreview + 1) % options.count
+            nextIdx = (currentPreview + 1) % options.count
         } else {
             let currentConfirmedIndex = options.firstIndex(of: confirmedOption) ?? 0
-            previewIndex = (currentConfirmedIndex + 1) % options.count
+            nextIdx = (currentConfirmedIndex + 1) % options.count
         }
+        previewIndex = nextIdx
+        confirmedOption = options[nextIdx]
+        wasManuallyConfirmed = true
     }
 
-    /// Single-tap Button B or Double-tap Button C: confirms the currently previewed option.
-    /// If the user confirmed directly without tapping C first:
-    /// - when currently `.rawDictation` and skills exist, selects the first skill (`options[1]`);
-    /// - otherwise confirms & locks the current `confirmedOption`.
+    /// Button B: collapses the preview marquee while keeping the highlighted skill locked,
+    /// or immediately activates the first skill (`options[1]`) if tapped directly from `.rawDictation`.
     public mutating func confirmPreviewSelection() {
         if let idx = previewIndex, options.indices.contains(idx) {
             confirmedOption = options[idx]
@@ -206,14 +209,16 @@ public struct DictationSkillSelector: Equatable, Sendable {
 }
 
 /// 0ms `.trigger`-driven gesture tracker for chorded Button C / Button B skill switching
-/// while holding Button A during dictation (eliminates 250ms `.single` delay, handles heavy
-/// `.longStart` presses on C/B, and accurately restores pre-double-tap snapshots on C `.double`).
+/// while holding Button A during dictation:
+/// - Every physical press of Button C advances strictly 1 skill at 0ms (instant-apply on A release),
+///   supporting slow taps, heavy presses (`.longStart`), and rapid multi-taps (`.double` / onboard `⌘Z`)
+///   with exact 1:1 physical tap accounting.
+/// - Button B confirms/collapses the preview strip at 0ms idempotently.
 public struct ChordedSkillGestureTracker: Equatable, Sendable {
     public var doubleTapWindow: TimeInterval
 
-    private var snapshotBeforeCTapSequence: DictationSkillSelector? = nil
+    private var pendingTriggerCount: Int = 0
     private var lastCTriggerTime: TimeInterval? = nil
-    private var cCycleHandledOnTrigger: Bool = false
     private var bConfirmHandledOnTrigger: Bool = false
 
     public init(doubleTapWindow: TimeInterval = 0.36) {
@@ -221,9 +226,8 @@ public struct ChordedSkillGestureTracker: Equatable, Sendable {
     }
 
     public mutating func reset() {
-        snapshotBeforeCTapSequence = nil
+        pendingTriggerCount = 0
         lastCTriggerTime = nil
-        cCycleHandledOnTrigger = false
         bConfirmHandledOnTrigger = false
     }
 
@@ -240,37 +244,45 @@ public struct ChordedSkillGestureTracker: Equatable, Sendable {
         case .buttonC:
             switch gesture {
             case .trigger:
-                let isSecondRapidTap = lastCTriggerTime.map { (now - $0) <= doubleTapWindow } ?? false
-                if !isSecondRapidTap {
-                    snapshotBeforeCTapSequence = selector
-                    selector.cycleNext()
-                    lastCTriggerTime = now
-                    cCycleHandledOnTrigger = true
-                    return true
+                selector.cycleNext()
+                if let last = lastCTriggerTime, (now - last) <= doubleTapWindow {
+                    pendingTriggerCount += 1
                 } else {
-                    // Second rapid tap of a potential double-tap: keep original snapshot & do NOT advance yet.
-                    lastCTriggerTime = now
-                    cCycleHandledOnTrigger = false
-                    return false
+                    pendingTriggerCount = 1
                 }
+                lastCTriggerTime = now
+                return true
 
             case .single, .longStart:
-                if cCycleHandledOnTrigger {
-                    cCycleHandledOnTrigger = false
+                if pendingTriggerCount >= 1 {
+                    pendingTriggerCount -= 1
+                    if pendingTriggerCount == 0 {
+                        lastCTriggerTime = nil
+                    }
                     return false
                 }
                 selector.cycleNext()
                 return true
 
             case .double:
-                if let snap = snapshotBeforeCTapSequence {
-                    selector = snap
+                if pendingTriggerCount >= 2 {
+                    pendingTriggerCount -= 2
+                    if pendingTriggerCount == 0 {
+                        lastCTriggerTime = nil
+                    }
+                    return false
+                } else if pendingTriggerCount == 1 {
+                    selector.cycleNext()
+                    pendingTriggerCount = 0
+                    lastCTriggerTime = nil
+                    return true
+                } else {
+                    // Keyboard fallback onboard double-tap C emits a single ⌘Z with 0 prior triggers -> advance 2 steps.
+                    selector.cycleNext()
+                    selector.cycleNext()
+                    lastCTriggerTime = nil
+                    return true
                 }
-                selector.confirmPreviewSelection()
-                snapshotBeforeCTapSequence = nil
-                cCycleHandledOnTrigger = false
-                lastCTriggerTime = nil
-                return true
 
             case .longEnd:
                 return false
@@ -292,7 +304,7 @@ public struct ChordedSkillGestureTracker: Equatable, Sendable {
                 return true
 
             case .double:
-                if !bConfirmHandledOnTrigger && !selector.wasManuallyConfirmed {
+                if !bConfirmHandledOnTrigger && (selector.previewIndex != nil || !selector.wasManuallyConfirmed) {
                     selector.confirmPreviewSelection()
                     return true
                 }

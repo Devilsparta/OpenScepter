@@ -352,11 +352,11 @@ struct SkillsPageView: View {
                             Image(systemName: "arrow.triangle.2.circlepath")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(OSTheme.brandOrange)
-                            Text("加入 C 键快捷切换环（按住 A 键说话时单击 C 切换，单击 B / 双击 C 选中）")
+                            Text("加入 C 键快捷切换环（按住 A 键说话时按 C 即时切技能，松开 A 直接生效）")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(OSTheme.inkPrimary)
                         }
-                        Text("即便未开启自动应用绑定，也可在任意应用按住 A 键说话时随时用 C+B 临时调出该技能")
+                        Text("即便未开启自动应用绑定，也可在任意应用按住 A 键说话时按 C 即切即选、松开 A 直接生效（按 B 可收起预览条）")
                             .font(.system(size: 11))
                             .foregroundStyle(OSTheme.inkSecondary)
                     }

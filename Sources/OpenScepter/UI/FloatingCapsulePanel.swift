@@ -507,7 +507,7 @@ struct CapsuleHUDView: View {
 
             Spacer(minLength: 4)
 
-            Text("C切技能 · B/双击C选中")
+            Text("C切技能 · 松开A即生效")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(OSTheme.inkMuted)
                 .lineLimit(1)

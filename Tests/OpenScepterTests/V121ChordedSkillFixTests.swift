@@ -42,17 +42,18 @@ struct V121ChordedSkillFixTests {
         var selector = DictationSkillSelector(voiceSkills: Self.sampleSkills, initialMatchedSkill: nil)
         var tracker = ChordedSkillGestureTracker()
 
-        // 0ms: physical press C (.trigger) immediately advances to index 1 (workmsg)
+        // 0ms: physical press C (.trigger) immediately advances to index 1 (workmsg) and applies it
         let changedOnTrigger = tracker.handle(button: .buttonC, gesture: .trigger, now: 10.00, selector: &selector)
         #expect(changedOnTrigger == true)
         #expect(selector.previewIndex == 1)
-        #expect(selector.confirmedOption == .rawDictation)
+        #expect(selector.effectiveSkillForFinish?.id == "workmsg")
+        #expect(selector.wasManuallyConfirmed == true)
 
         // 250ms: firmware confirms .single — must NOT advance a second time
         let changedOnSingle = tracker.handle(button: .buttonC, gesture: .single, now: 10.25, selector: &selector)
         #expect(changedOnSingle == false)
         #expect(selector.previewIndex == 1)
-        #expect(selector.confirmedOption == .rawDictation)
+        #expect(selector.effectiveSkillForFinish?.id == "workmsg")
     }
 
     @Test("Heavy press C (.trigger -> .longStart -> .longEnd) advances strictly 1 skill without being swallowed or double-stepping")
@@ -77,48 +78,22 @@ struct V121ChordedSkillFixTests {
         #expect(synthSelector.previewIndex == 1)
     }
 
-    @Test("Tapping C twice to reach translate, then double-tapping C restores snapshot and locks translate (not aiprompt)")
-    func doubleTapCRestoresSnapshotAndLocksHighlightedSkill() {
+    @Test("Rapid double-tap C advances strictly 2 steps (no firmware double-tap step swallowing)")
+    func rapidDoubleTapCAdvancesStrictlyTwoSteps() {
         var selector = DictationSkillSelector(voiceSkills: Self.sampleSkills, initialMatchedSkill: nil)
         var tracker = ChordedSkillGestureTracker()
 
-        // Tap 1: rawDictation -> workmsg (index 1)
-        #expect(tracker.handle(button: .buttonC, gesture: .trigger, now: 10.00, selector: &selector) == true)
-        #expect(tracker.handle(button: .buttonC, gesture: .single, now: 10.24, selector: &selector) == false)
-        #expect(selector.previewIndex == 1)
+        // Rapid double-tap C: trigger @ 5.00 (+1 -> workmsg), trigger @ 5.10 (+1 -> translate), .double @ 5.15 (+0)
+        #expect(tracker.handle(button: .buttonC, gesture: .trigger, now: 5.00, selector: &selector) == true)
+        #expect(selector.effectiveSkillForFinish?.id == "workmsg")
 
-        // Tap 2 (after 0.5s): workmsg -> translate (index 2)
-        #expect(tracker.handle(button: .buttonC, gesture: .trigger, now: 10.50, selector: &selector) == true)
-        #expect(tracker.handle(button: .buttonC, gesture: .single, now: 10.74, selector: &selector) == false)
+        #expect(tracker.handle(button: .buttonC, gesture: .trigger, now: 5.10, selector: &selector) == true)
+        #expect(selector.effectiveSkillForFinish?.id == "translate")
+
+        #expect(tracker.handle(button: .buttonC, gesture: .double, now: 5.15, selector: &selector) == false)
         #expect(selector.previewIndex == 2)
-
-        // Wait 0.5s, then rapid double-tap C:
-        // 1st trigger @ 11.00 temporarily peeks index 3, 2nd trigger @ 11.11 does NOT advance further,
-        // .double @ 11.16 restores snapshot (index 2 = translate) and locks translate!
-        #expect(tracker.handle(button: .buttonC, gesture: .trigger, now: 11.00, selector: &selector) == true)
-        #expect(selector.previewIndex == 3)
-
-        #expect(tracker.handle(button: .buttonC, gesture: .trigger, now: 11.11, selector: &selector) == false)
-        #expect(selector.previewIndex == 3)
-
-        #expect(tracker.handle(button: .buttonC, gesture: .double, now: 11.16, selector: &selector) == true)
-        #expect(selector.previewIndex == nil)
         #expect(selector.wasManuallyConfirmed == true)
         #expect(selector.effectiveSkillForFinish?.id == "translate")
-    }
-
-    @Test("Direct double-tap C without prior C preview immediately locks first skill (workmsg)")
-    func directDoubleTapCLocksFirstSkill() {
-        var selector = DictationSkillSelector(voiceSkills: Self.sampleSkills, initialMatchedSkill: nil)
-        var tracker = ChordedSkillGestureTracker()
-
-        #expect(tracker.handle(button: .buttonC, gesture: .trigger, now: 5.00, selector: &selector) == true)
-        #expect(tracker.handle(button: .buttonC, gesture: .trigger, now: 5.10, selector: &selector) == false)
-        #expect(tracker.handle(button: .buttonC, gesture: .double, now: 5.15, selector: &selector) == true)
-
-        #expect(selector.previewIndex == nil)
-        #expect(selector.wasManuallyConfirmed == true)
-        #expect(selector.effectiveSkillForFinish?.id == "workmsg")
     }
 
     @Test("Button B confirms immediately on 0ms .trigger and remains idempotent across .single / .longStart")

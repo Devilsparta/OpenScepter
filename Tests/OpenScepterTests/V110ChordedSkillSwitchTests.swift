@@ -38,8 +38,8 @@ struct V110ChordedSkillSwitchTests {
         )
     ]
 
-    @Test("First C tap jumps directly to first skill, wraps around to rawDictation, and requires B/double-C confirmation")
-    func cycleAndAccidentalTapProtection() {
+    @Test("First C tap jumps directly to first skill and applies immediately, wraps around to rawDictation, and B collapses preview strip")
+    func cycleAndInstantApply() {
         var selector = DictationSkillSelector(
             voiceSkills: Self.sampleSkills,
             initialMatchedSkill: nil
@@ -53,27 +53,30 @@ struct V110ChordedSkillSwitchTests {
         #expect(selector.wasManuallyConfirmed == false)
         #expect(selector.hudPreviewPills() == nil)
 
-        // First tap C -> jumps immediately to index 1 (workmsg), does NOT waste a tap on rawDictation
+        // First tap C -> jumps immediately to index 1 (workmsg) and applies right away (v1.2.2 instant-apply)
         selector.cycleNext()
         #expect(selector.previewIndex == 1)
-        #expect(selector.confirmedOption == .rawDictation) // still unconfirmed!
-        #expect(selector.effectiveSkillForFinish == nil)   // releasing A right now does NOT trigger workmsg!
+        #expect(selector.confirmedOption == .skill(Self.sampleSkills[0]))
+        #expect(selector.effectiveSkillForFinish?.id == "workmsg")
+        #expect(selector.wasManuallyConfirmed == true)
 
         let pills = selector.hudPreviewPills()
         #expect(pills?.count == 3)
         #expect(pills?[1].isPreviewHighlighted == true)
-        #expect(pills?[0].isCurrentlyConfirmed == true)
+        #expect(pills?[1].isCurrentlyConfirmed == true)
 
-        // Second tap C -> index 2 (translate)
+        // Second tap C -> index 2 (translate) applied immediately
         selector.cycleNext()
         #expect(selector.previewIndex == 2)
-        #expect(selector.confirmedOption == .rawDictation)
+        #expect(selector.effectiveSkillForFinish?.id == "translate")
 
-        // Third tap C -> wraps around to index 0 (.rawDictation)
+        // Third tap C -> wraps around to index 0 (.rawDictation) applied immediately
         selector.cycleNext()
         #expect(selector.previewIndex == 0)
+        #expect(selector.confirmedOption == .rawDictation)
+        #expect(selector.effectiveSkillForFinish == nil)
 
-        // Fourth tap C -> back to index 1 (workmsg), then confirm via B / double-C
+        // Fourth tap C -> back to index 1 (workmsg), then Button B collapses preview strip while keeping workmsg locked
         selector.cycleNext()
         #expect(selector.previewIndex == 1)
         selector.confirmPreviewSelection()

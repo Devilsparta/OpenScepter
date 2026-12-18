@@ -703,7 +703,7 @@ struct KeyBindingPageView: View {
                             HStack(alignment: .top, spacing: 8) {
                                 Text("💡")
                                     .font(.system(size: 12))
-                                Text("聆听期组合键：按住按键 A 说话期间，单击 C 键可循环切换场景技能，单击 B 键或双击 C 键即可确认选中（不会触发退格或回车）。")
+                                Text("聆听期组合键：按住按键 A 说话期间，按 C 键即可实时循环切换技能，松开 A 键直接按当前高亮技能生效；按 B 键可收起预览条（不会触发退格或回车）。")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(OSTheme.brandOrangeDeep)
                                     .lineSpacing(2.5)
