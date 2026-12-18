@@ -7,6 +7,7 @@ public enum KeyCodeNames {
     public static let keyZ: UInt16 = 6
     public static let keyC: UInt16 = 8
     public static let keyV: UInt16 = 9
+    public static let keyW: UInt16 = 13
     public static let returnKey: UInt16 = 36
     public static let keyL: UInt16 = 37
     public static let keyK: UInt16 = 40

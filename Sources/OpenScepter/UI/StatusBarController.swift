@@ -101,9 +101,9 @@ public final class StatusBarController: NSObject {
         let menu = NSMenu()
 
         // 1. Header status
-        let keyName = KeyCodeNames.name(for: config.triggerKeyCode)
-        let holdDesc = config.swapHoldAndTapActions ? "嘴替" : "直输"
-        let tapDesc = config.swapHoldAndTapActions ? "直输" : "嘴替"
+        let keyName = KeyCodeNames.name(for: coordinator.effectiveTriggerKeyCode)
+        let holdDesc = coordinator.swapHoldAndTap ? "嘴替" : "直输"
+        let tapDesc = coordinator.swapHoldAndTap ? "直输" : "嘴替"
 
         let statusTitle: String
         switch coordinator.menuBarState {
@@ -118,7 +118,7 @@ public final class StatusBarController: NSObject {
         case .processing:
             statusTitle = "DeepSeek-Flash 正在改写…"
         case .idle:
-            let modePrefix = config.standaloneKeyboardMode ? "纯键盘模式" : "就绪"
+            let modePrefix = coordinator.isKeyboardFirstMode ? "键盘就绪" : "手持硬件就绪"
             statusTitle = "\(modePrefix) · 按住 \(keyName) \(holdDesc) / 单击 \(tapDesc)"
         }
 
@@ -126,7 +126,7 @@ public final class StatusBarController: NSObject {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
 
-        if let telemetrySummary = coordinator.telemetryMonitor.telemetry.compactSummaryLine {
+        if !coordinator.isKeyboardFirstMode, let telemetrySummary = coordinator.telemetryMonitor.telemetry.compactSummaryLine {
             let telemetryItem = NSMenuItem(title: telemetrySummary, action: nil, keyEquivalent: "")
             telemetryItem.isEnabled = false
             menu.addItem(telemetryItem)
@@ -192,16 +192,17 @@ public final class StatusBarController: NSObject {
 
         // 4. Microphone submenu
         let activeMicName = coordinator.deviceManager.activeDevice?.name ?? "未检测到输入设备"
-        let micMenuItem = NSMenuItem(title: "麦克风：\(activeMicName)", action: nil, keyEquivalent: "")
+        let micMenuItem = NSMenuItem(title: "输入麦克风", action: nil, keyEquivalent: "")
+        micMenuItem.toolTip = activeMicName
         let micSubmenu = NSMenu()
 
         let autoMicItem = NSMenuItem(
-            title: "自动优先 WhisPrompt（默认）",
+            title: "自动优先（WhisPrompt / 系统默认）",
             action: #selector(selectAutoMicrophone),
             keyEquivalent: ""
         )
         autoMicItem.target = self
-        autoMicItem.state = (config.selectedMicrophoneUID == nil || config.selectedMicrophoneUID?.isEmpty == true) ? .on : .off
+        autoMicItem.state = (coordinator.selectedMicrophoneUID ?? "").isEmpty ? .on : .off
         micSubmenu.addItem(autoMicItem)
         micSubmenu.addItem(.separator())
 
@@ -214,7 +215,7 @@ public final class StatusBarController: NSObject {
             )
             item.target = self
             item.representedObject = device.uid
-            item.state = (config.selectedMicrophoneUID == device.uid) ? .on : .off
+            item.state = coordinator.deviceManager.activeDevice?.uid == device.uid ? .on : .off
             micSubmenu.addItem(item)
         }
         micMenuItem.submenu = micSubmenu

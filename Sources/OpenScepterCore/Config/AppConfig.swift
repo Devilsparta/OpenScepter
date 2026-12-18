@@ -147,6 +147,8 @@ public struct CustomKeyShortcut: Codable, Equatable, Sendable {
     public static let returnKey = CustomKeyShortcut(keyCode: KeyCodeNames.returnKey)
     public static let optionReturn = CustomKeyShortcut(keyCode: KeyCodeNames.returnKey, option: true)
     public static let optionS = CustomKeyShortcut(keyCode: KeyCodeNames.keyS, option: true)
+    public static let optionC = CustomKeyShortcut(keyCode: KeyCodeNames.keyC, option: true)
+    public static let optionW = CustomKeyShortcut(keyCode: KeyCodeNames.keyW, option: true)
     public static let deleteKey = CustomKeyShortcut(keyCode: KeyCodeNames.deleteKey)
     public static let commandZ = CustomKeyShortcut(keyCode: KeyCodeNames.keyZ, command: true)
     public static let commandA = CustomKeyShortcut(keyCode: KeyCodeNames.keyA, command: true)
@@ -367,6 +369,42 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var standaloneKeyboardMode: Bool
     public var aiSessionSwitcherShortcut: CustomKeyShortcut?
     public var windowSwitcherShortcut: CustomKeyShortcut?
+    public var keyboardTriggerKeyCode: UInt16
+    public var skillQuickPickerShortcut: CustomKeyShortcut?
+    public var didClearDefaultAISwitcherShortcut: Bool
+    public var didClearDefaultSkillPickerShortcut: Bool
+
+    // Editing the keyboard console must not change button A or the receiver's microphone.
+    public struct KeyboardInput: Codable, Equatable, Sendable {
+        public var microphoneUID: String?
+        public var holdThresholdMs: Int
+        public var swapHoldAndTapActions: Bool
+    }
+    public var keyboardInput: KeyboardInput
+
+    public func isKeyboardFirstMode(isHardwareConnected: Bool) -> Bool {
+        standaloneKeyboardMode || !isHardwareConnected
+    }
+
+    public func effectiveTriggerKeyCode(isHardwareConnected: Bool) -> UInt16 {
+        guard isKeyboardFirstMode(isHardwareConnected: isHardwareConnected) else {
+            return triggerKeyCode == KeyCodeNames.rightOption ? KeyCodeNames.f17 : triggerKeyCode
+        }
+        if standaloneKeyboardMode && triggerKeyCode != KeyCodeNames.f17 && keyboardTriggerKeyCode == KeyCodeNames.rightOption {
+            return triggerKeyCode
+        }
+        return keyboardTriggerKeyCode
+    }
+
+    public func effectiveAISessionSwitcherShortcut(isHardwareConnected: Bool) -> CustomKeyShortcut? {
+        if let aiSessionSwitcherShortcut { return aiSessionSwitcherShortcut }
+        return isKeyboardFirstMode(isHardwareConnected: isHardwareConnected) && !didClearDefaultAISwitcherShortcut ? .optionS : nil
+    }
+
+    public func effectiveSkillQuickPickerShortcut(isHardwareConnected: Bool) -> CustomKeyShortcut? {
+        if let skillQuickPickerShortcut { return skillQuickPickerShortcut }
+        return isKeyboardFirstMode(isHardwareConnected: isHardwareConnected) && !didClearDefaultSkillPickerShortcut ? .optionC : nil
+    }
 
     // Ordinary discrete scrolling and the switcher have independent direction preferences.
     public var reverseSwitcherWheelDirection: Bool
@@ -374,7 +412,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var didMigrateV144NormalWheelNaturalDirection: Bool
 
     public var shouldReverseNormalWheel: Bool {
-        isEnabled && !standaloneKeyboardMode && reverseNormalWheelDirection
+        shouldReverseNormalWheel(isHardwareConnected: true)
+    }
+
+    public func shouldReverseNormalWheel(isHardwareConnected: Bool) -> Bool {
+        isEnabled && !isKeyboardFirstMode(isHardwareConnected: isHardwareConnected) && reverseNormalWheelDirection
     }
 
     // v1.3.0 One-time migration upgrading buttonC.longPress (.none -> .skillQuickPicker)
@@ -424,6 +466,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         standaloneKeyboardMode: Bool = false,
         aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
         windowSwitcherShortcut: CustomKeyShortcut? = nil,
+        keyboardTriggerKeyCode: UInt16 = KeyCodeNames.rightOption,
+        skillQuickPickerShortcut: CustomKeyShortcut? = nil,
+        didClearDefaultAISwitcherShortcut: Bool = false,
+        didClearDefaultSkillPickerShortcut: Bool = false,
         reverseSwitcherWheelDirection: Bool = false,
         reverseNormalWheelDirection: Bool = true,
         didMigrateV144NormalWheelNaturalDirection: Bool = true,
@@ -475,6 +521,12 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.standaloneKeyboardMode = standaloneKeyboardMode
         self.aiSessionSwitcherShortcut = aiSessionSwitcherShortcut
         self.windowSwitcherShortcut = windowSwitcherShortcut
+        self.keyboardTriggerKeyCode = keyboardTriggerKeyCode
+        self.skillQuickPickerShortcut = skillQuickPickerShortcut
+        self.didClearDefaultAISwitcherShortcut = didClearDefaultAISwitcherShortcut
+        self.didClearDefaultSkillPickerShortcut = didClearDefaultSkillPickerShortcut
+        self.keyboardInput = KeyboardInput(microphoneUID: selectedMicrophoneUID, holdThresholdMs: holdThresholdMs,
+                                           swapHoldAndTapActions: swapHoldAndTapActions)
         self.reverseSwitcherWheelDirection = reverseSwitcherWheelDirection
         self.reverseNormalWheelDirection = reverseNormalWheelDirection
         self.didMigrateV144NormalWheelNaturalDirection = didMigrateV144NormalWheelNaturalDirection
@@ -563,6 +615,20 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.standaloneKeyboardMode = try c.decodeIfPresent(Bool.self, forKey: .standaloneKeyboardMode) ?? false
         self.aiSessionSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .aiSessionSwitcherShortcut)
         self.windowSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .windowSwitcherShortcut)
+        let oldKeyboardTrigger = standaloneKeyboardMode && triggerKeyCode != KeyCodeNames.f17
+        self.keyboardTriggerKeyCode = try c.decodeIfPresent(UInt16.self, forKey: .keyboardTriggerKeyCode)
+            ?? (oldKeyboardTrigger ? triggerKeyCode : KeyCodeNames.rightOption)
+        // Before v1.5 a standalone recording replaced the only trigger slot. Move it
+        // to the keyboard profile once so plugging in restores button A, even after F5/F6.
+        if oldKeyboardTrigger && !c.contains(.keyboardTriggerKeyCode) {
+            self.triggerKeyCode = KeyCodeNames.f17
+        }
+        self.skillQuickPickerShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .skillQuickPickerShortcut)
+        self.didClearDefaultAISwitcherShortcut = try c.decodeIfPresent(Bool.self, forKey: .didClearDefaultAISwitcherShortcut) ?? false
+        self.didClearDefaultSkillPickerShortcut = try c.decodeIfPresent(Bool.self, forKey: .didClearDefaultSkillPickerShortcut) ?? false
+        self.keyboardInput = try c.decodeIfPresent(KeyboardInput.self, forKey: .keyboardInput)
+            ?? KeyboardInput(microphoneUID: selectedMicrophoneUID, holdThresholdMs: holdThresholdMs,
+                             swapHoldAndTapActions: swapHoldAndTapActions)
         self.reverseSwitcherWheelDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseSwitcherWheelDirection) ?? false
         let migratedWheel = try c.decodeIfPresent(Bool.self, forKey: .didMigrateV144NormalWheelNaturalDirection) ?? false
         // A saved preference wins even when it predates the migration marker.
@@ -745,7 +811,8 @@ public final class ConfigStore: ObservableObject {
                    || (rawJSON["didMigrateV140GlobalAndGentleSkill"] as? Bool) != true
                    || (rawJSON["didMigrateV142DeepSeekFlashModel"] as? Bool) != true
                    || (rawJSON["didMigrateV144NormalWheelNaturalDirection"] as? Bool) != true
-                   || (rawJSON["didMigrateV147GlobalWordOrderPrompt"] as? Bool) != true) {
+                   || (rawJSON["didMigrateV147GlobalWordOrderPrompt"] as? Bool) != true
+                   || rawJSON["keyboardTriggerKeyCode"] == nil) {
                 didMigrate = true
             }
             // Smooth migration from v0.1/v0.2 legacy keyword to match real hardware "WhisPrompt Mic Stream".

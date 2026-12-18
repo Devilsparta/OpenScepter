@@ -74,6 +74,10 @@ public final class MainConsoleWindowController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    public func windowDidMiniaturize(_ notification: Notification) {
+        coordinator?.micPreview.stop()
+    }
+
     public func windowWillClose(_ notification: Notification) {
         coordinator?.hotkeyInterceptor.cancelKeyRecording()
         coordinator?.saveConfiguration()
@@ -146,6 +150,7 @@ struct MainConsoleRootView: View {
         .background(OSTheme.windowBg)
         .ignoresSafeArea(.all, edges: .top)
         .preferredColorScheme(.light)
+        .onChange(of: navState.selectedItem) { _, _ in coordinator.micPreview.stop() }
         .onAppear {
             withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                 dotBreathing = true
@@ -298,13 +303,13 @@ struct MainConsoleRootView: View {
     }
 
     private var isHardwareAndPermissionsHealthy: Bool {
-        if coordinator.configStore.config.standaloneKeyboardMode {
+        if coordinator.isKeyboardFirstMode {
             return coordinator.isMicrophoneAuthorized && coordinator.isAccessibilityAuthorized
         }
         let inputOK = coordinator.isInputMonitoringAuthorized
             && !telemetryMonitor.isHIDPermissionDenied
             && !telemetryMonitor.hidOpenNeedsRestart
-        let hwOnline = deviceManager.activeDevice?.isWhisPrompt == true || telemetryMonitor.telemetry.isReceiverConnected
+        let hwOnline = coordinator.isWhisPromptHardwareConnected
         return coordinator.isMicrophoneAuthorized
             && coordinator.isAccessibilityAuthorized
             && inputOK
@@ -315,7 +320,7 @@ struct MainConsoleRootView: View {
 
     private var sidebarRobotPopover: some View {
         let snap = telemetryMonitor.telemetry
-        let standalone = coordinator.configStore.config.standaloneKeyboardMode
+        let standalone = coordinator.isKeyboardFirstMode
         let inputReady = coordinator.isInputMonitoringAuthorized
             && !telemetryMonitor.isHIDPermissionDenied
             && !telemetryMonitor.hidOpenNeedsRestart
@@ -329,7 +334,7 @@ struct MainConsoleRootView: View {
                         .foregroundStyle(OSTheme.inkPrimary)
                     Text(
                         standalone
-                            ? "麦克风：\(deviceManager.activeDevice?.name ?? "系统默认") · 触发键 \(KeyCodeNames.name(for: coordinator.configStore.config.triggerKeyCode))"
+                            ? "麦克风：\(deviceManager.activeDevice?.name ?? "系统默认") · 触发键 \(coordinator.triggerLabel)"
                             : (snap.compactSummaryLine ?? (deviceManager.activeDevice?.name ?? "等待 WhisPrompt 接收器"))
                     )
                         .font(.system(size: 11))

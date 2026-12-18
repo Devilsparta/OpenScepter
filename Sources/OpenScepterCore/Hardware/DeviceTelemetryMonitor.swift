@@ -1066,8 +1066,9 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
             hidManager = nil
         }
-        DispatchQueue.main.async {
-            self.isHIDTelemetryConnected = false
+        // stop() also runs during deinit. Never resurrect the monitor in the queued update.
+        DispatchQueue.main.async { [weak self] in
+            self?.isHIDTelemetryConnected = false
         }
     }
 

@@ -96,7 +96,33 @@ struct KeyBindingPageView: View {
         configStore.config.totalActiveBindingCount
     }
 
+    @State private var previewHardware = false
+
     var body: some View {
+        Group {
+            if coordinator.isKeyboardFirstMode && !previewHardware {
+                ScrollView {
+                    KeyboardWorkbench(coordinator: coordinator) {
+                        if coordinator.isWhisPromptHardwareConnected {
+                            coordinator.switchToUSBHardwareMode()
+                        } else {
+                            previewHardware = true
+                        }
+                    }
+                    .padding(24)
+                }
+            } else {
+                hardwareStage
+            }
+        }
+        .onChange(of: coordinator.isWhisPromptHardwareConnected) { _, _ in
+            previewHardware = false
+            drawerControl = nil
+            hoveredControl = nil
+        }
+    }
+
+    private var hardwareStage: some View {
         GeometryReader { geo in
             let size = geo.size
             let isDrawerOpen = drawerControl != nil
@@ -310,6 +336,17 @@ struct KeyBindingPageView: View {
                 .foregroundStyle(OSTheme.inkSecondary)
             }
             .buttonStyle(.plain)
+
+            Divider().frame(height: 14)
+            Button {
+                if previewHardware { previewHardware = false }
+                else { coordinator.enableStandaloneKeyboardMode() }
+            } label: {
+                Label(previewHardware ? "返回键盘控制台" : "键盘备用", systemImage: "keyboard")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(OSTheme.inkSecondary)
+            }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 16)
         .frame(height: 36)
@@ -446,7 +483,7 @@ struct KeyBindingPageView: View {
         }
 
         if control == .wheel && configStore.config.reverseNormalWheelDirection {
-            let active = configStore.config.shouldReverseNormalWheel
+            let active = configStore.config.shouldReverseNormalWheel(isHardwareConnected: coordinator.isWhisPromptHardwareConnected)
             Label(active ? "自然方向已开启" : "自然方向已暂停", systemImage: "arrow.up.arrow.down")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(active ? OSTheme.brandOrangeDeep : OSTheme.inkSecondary)
@@ -825,15 +862,17 @@ struct KeyBindingPageView: View {
                 }
 
                 if ctrl == .keyA {
+                    let hardwareTrigger = configStore.config.triggerKeyCode == KeyCodeNames.rightOption
+                        ? KeyCodeNames.f17 : configStore.config.triggerKeyCode
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("键盘通道备用语音触发键")
+                        Text("硬件通道语音触发键")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(OSTheme.inkSecondary)
                         HStack {
                             Text(
                                 hotkeyInterceptor.isRecordingHotkey
                                     ? "请按键 (支持右⌥/Esc取消)…"
-                                    : "\(KeyCodeNames.name(for: configStore.config.triggerKeyCode)) (\(configStore.config.triggerKeyCode))"
+                                    : "\(KeyCodeNames.name(for: hardwareTrigger)) (\(hardwareTrigger))"
                             )
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(OSTheme.inkPrimary)
@@ -851,7 +890,7 @@ struct KeyBindingPageView: View {
                                     recordingTarget = nil
                                     isRecordingAISwitcherShortcut = false
                                     hotkeyInterceptor.beginKeyRecording { newCode in
-                                        configStore.config.triggerKeyCode = newCode
+                                        configStore.config.triggerKeyCode = newCode == KeyCodeNames.rightOption ? KeyCodeNames.f17 : newCode
                                         coordinator.saveConfiguration()
                                     }
                                 }
@@ -859,14 +898,14 @@ struct KeyBindingPageView: View {
                             .buttonStyle(CoralPillButtonStyle())
                         }
 
-                        // Quick keyboard trigger presets (Right Option / F5 / F17)
+                        // Hardware fallback trigger presets
                         HStack(spacing: 6) {
                             ForEach([
-                                ("右 Option (⌥)", KeyCodeNames.rightOption),
+                                ("F6", KeyCodeNames.f6),
                                 ("F5", KeyCodeNames.f5),
                                 ("F17", KeyCodeNames.f17)
                             ], id: \.1) { label, code in
-                                let active = configStore.config.triggerKeyCode == code
+                                let active = hardwareTrigger == code
                                 Button {
                                     hotkeyInterceptor.cancelKeyRecording()
                                     configStore.config.triggerKeyCode = code
@@ -912,6 +951,7 @@ struct KeyBindingPageView: View {
                                 Button("设为 ⌥S") {
                                     stopShortcutRecordingIfNeeded()
                                     configStore.config.aiSessionSwitcherShortcut = .optionS
+                                    configStore.config.didClearDefaultAISwitcherShortcut = false
                                     coordinator.saveConfiguration()
                                 }
                                 .buttonStyle(CoralPillButtonStyle())
@@ -924,6 +964,7 @@ struct KeyBindingPageView: View {
                                         isRecordingAISwitcherShortcut = true
                                         hotkeyInterceptor.beginShortcutRecording { captured in
                                             configStore.config.aiSessionSwitcherShortcut = captured
+                                            configStore.config.didClearDefaultAISwitcherShortcut = false
                                             coordinator.saveConfiguration()
                                             isRecordingAISwitcherShortcut = false
                                         }
@@ -935,6 +976,7 @@ struct KeyBindingPageView: View {
                                     Button("清除") {
                                         stopShortcutRecordingIfNeeded()
                                         configStore.config.aiSessionSwitcherShortcut = nil
+                                        configStore.config.didClearDefaultAISwitcherShortcut = true
                                         coordinator.saveConfiguration()
                                     }
                                     .buttonStyle(.plain)

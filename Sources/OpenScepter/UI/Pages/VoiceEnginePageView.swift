@@ -162,11 +162,8 @@ struct VoiceEnginePageView: View {
 
                 HStack(spacing: 12) {
                     Picker("", selection: Binding(
-                        get: { configStore.config.selectedMicrophoneUID ?? "" },
-                        set: { newVal in
-                            configStore.config.selectedMicrophoneUID = newVal.isEmpty ? nil : newVal
-                            coordinator.saveConfiguration()
-                        }
+                        get: { coordinator.selectedMicrophoneUID ?? "" },
+                        set: { coordinator.selectMicrophone(uid: $0.isEmpty ? nil : $0) }
                     )) {
                         Text("自动优先 WhisPrompt USB 麦克风（热插拔自动切换系统默认）").tag("")
                         ForEach(deviceManager.inputDevices) { device in

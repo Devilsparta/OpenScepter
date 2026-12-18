@@ -71,6 +71,9 @@ public enum HUDPresentation: Equatable {
 
 @MainActor
 public final class HUDViewModel: ObservableObject {
+    var preselectTrigger = "按键 A"
+    var preselectTap = false
+    var preselectShortcut: String?
     @Published public var presentation: HUDPresentation = .hidden
     /// 7 rounded dynamic waveform bars driven by real microphone RMS.
     @Published public var waveformBars: [CGFloat] = [0.16, 0.22, 0.18, 0.26, 0.18, 0.22, 0.16]
@@ -463,7 +466,9 @@ struct CapsuleHUDView: View {
                             )
                     }
 
-                    Text("现在按住 按键 A 说话，松手即按此技能上屏…")
+                    Text(viewModel.preselectTap
+                         ? "单击 \(viewModel.preselectTrigger) 说话，再次单击完成输入"
+                         : "按住 \(viewModel.preselectTrigger) 说话，松手即按此技能上屏")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(OSTheme.inkSecondary)
                         .lineLimit(1)
@@ -477,7 +482,7 @@ struct CapsuleHUDView: View {
 
             if !pills.isEmpty {
                 Divider().overlay(OSTheme.cardBorder)
-                skillPreviewMarqueeRow(pills: pills, hintText: "单击C切换 · 按住A开说 · B取消")
+                skillPreviewMarqueeRow(pills: pills, hintText: viewModel.preselectShortcut.map { "\($0) 切换 · Esc 取消" } ?? "单击 C 切换 · B 取消")
             }
         }
     }

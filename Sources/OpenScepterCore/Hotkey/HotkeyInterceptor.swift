@@ -23,12 +23,15 @@ public final class HotkeyInterceptor: ObservableObject {
     @Published public private(set) var isRecordingShortcut: Bool = false
 
     public var isEnabled: Bool = true
+    public var hardwareKeysEnabled = true
     public var aiSessionSwitcherShortcut: CustomKeyShortcut?
     public var windowSwitcherShortcut: CustomKeyShortcut?
+    public var skillQuickPickerShortcut: CustomKeyShortcut?
 
     public var onAction: ((HotkeyAction) -> Void)?
     public var onOpenAISessionSwitcher: (() -> Void)?
     public var onOpenWindowSwitcher: (() -> Void)?
+    public var onOpenSkillQuickPicker: (() -> Void)?
 
     /// Fires on hardware key down/up for monitored keys (F17/F18/F19/F20 or active trigger key),
     /// enabling real-time 3D press feedback and HID battery wake-up queries.
@@ -92,10 +95,12 @@ public final class HotkeyInterceptor: ObservableObject {
         swapHoldAndTapActions: Bool = false,
         aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
         windowSwitcherShortcut: CustomKeyShortcut? = nil,
+        skillQuickPickerShortcut: CustomKeyShortcut? = nil,
         scheduler: HotkeyScheduler = DispatchHotkeyScheduler()
     ) {
         self.aiSessionSwitcherShortcut = aiSessionSwitcherShortcut
         self.windowSwitcherShortcut = windowSwitcherShortcut
+        self.skillQuickPickerShortcut = skillQuickPickerShortcut
         self.stateMachine = HotkeyStateMachine(
             triggerKeyCode: triggerKeyCode,
             holdThresholdMs: holdThresholdMs,
@@ -158,23 +163,21 @@ public final class HotkeyInterceptor: ObservableObject {
         swapHoldAndTapActions: Bool,
         isEnabled: Bool,
         aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
-        windowSwitcherShortcut: CustomKeyShortcut? = nil
+        windowSwitcherShortcut: CustomKeyShortcut? = nil,
+        skillQuickPickerShortcut: CustomKeyShortcut? = nil
     ) {
         let triggerChanged = stateMachine.triggerKeyCode != triggerKeyCode
         self.isEnabled = isEnabled
         self.aiSessionSwitcherShortcut = aiSessionSwitcherShortcut
         self.windowSwitcherShortcut = windowSwitcherShortcut
+        self.skillQuickPickerShortcut = skillQuickPickerShortcut
         stateMachine.triggerKeyCode = triggerKeyCode
         stateMachine.holdThresholdMs = holdThresholdMs
         stateMachine.doubleTapAvoidanceEnabled = doubleTapAvoidanceEnabled
         stateMachine.doubleTapAvoidanceMs = doubleTapAvoidanceMs
         stateMachine.swapHoldAndTapActions = swapHoldAndTapActions
         if !isEnabled || triggerChanged {
-            isModifierTriggerPressed = false
-            modifierComboAborted = false
-            consumedChordKeyCodes.removeAll()
-            consumedPreselectKeyCodes.removeAll()
-            stateMachine.reset()
+            resetInputState()
         }
     }
 
@@ -273,12 +276,16 @@ public final class HotkeyInterceptor: ObservableObject {
         return true
     }
 
-    public func stop() {
+    public func resetInputState() {
         isModifierTriggerPressed = false
         modifierComboAborted = false
         consumedChordKeyCodes.removeAll()
         consumedPreselectKeyCodes.removeAll()
         stateMachine.reset()
+    }
+
+    public func stop() {
+        resetInputState()
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
@@ -459,6 +466,10 @@ public final class HotkeyInterceptor: ObservableObject {
                 onOpenWindowSwitcher?()
                 return true
             }
+            if skillQuickPickerShortcut?.matches(keyCode: keyCode, flags: flags) == true {
+                onOpenSkillQuickPicker?()
+                return true
+            }
         }
 
         // 5. Handle keyboard navigation while Switcher overlay is visible.
@@ -516,7 +527,7 @@ public final class HotkeyInterceptor: ObservableObject {
         // When the receiver emits onboard keycodes (Backspace 51 / ⌘Z / Return 36 / ⌥Return) while holding
         // hardware Button A (F17 or HID dictation/pre-roll), intercept and route to chorded skill switching.
         let isNonModifierTrigger = !KeyCodeNames.modifierKeyCodes.contains(stateMachine.triggerKeyCode)
-        let isLocalF17HoldActive = isNonModifierTrigger
+        let isLocalF17HoldActive = hardwareKeysEnabled && isNonModifierTrigger
             && ScepterHardwareButton.exactFrom(virtualKeyCode: stateMachine.triggerKeyCode) == .buttonA
             && stateMachine.state != .idle
         let isHardwareChordWindowActive = isLocalF17HoldActive || (isHardwareDictationChordActive?() == true)
@@ -536,7 +547,7 @@ public final class HotkeyInterceptor: ObservableObject {
         }
 
         // 6. Protocol v2 Vendor HID (0xFF00) exclusivity for F17–F20
-        if let button = ScepterHardwareButton.exactFrom(virtualKeyCode: keyCode) {
+        if hardwareKeysEnabled, let button = ScepterHardwareButton.exactFrom(virtualKeyCode: keyCode) {
             if isHIDTelemetryActive?() == true {
                 return true
             }

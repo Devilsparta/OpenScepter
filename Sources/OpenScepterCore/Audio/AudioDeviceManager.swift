@@ -90,9 +90,9 @@ public final class AudioDeviceManager: ObservableObject {
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
 
-        let resolved = selectDevice(from: discovered)
-
         let apply = {
+            // A manual selection or hot-plug profile change can occur during enumeration.
+            let resolved = self.selectDevice(from: discovered)
             let previous = self.activeDevice
             self.inputDevices = discovered
             self.activeDevice = resolved

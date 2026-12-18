@@ -83,6 +83,7 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
     private var activeDeviceUID: String?
     private var activeDeviceName: String?
     private var activeDigitalGain: Float = standardDigitalGain
+    private var levelsOnly = false
 
     private var resampler: AVAudioConverter?
     private var resamplerInputSampleRate: Double = 0
@@ -138,9 +139,23 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         deviceName: String? = nil,
         onLevel: ((Float) -> Void)? = nil
     ) throws {
+        try startCapture(deviceUID: deviceUID, deviceName: deviceName, levelsOnly: false, onLevel: onLevel)
+    }
+
+    public func startLevelPreview(_ device: AudioInputDevice, level: @escaping (Float) -> Void) throws {
+        try startCapture(deviceUID: device.uid, deviceName: device.name, levelsOnly: true, onLevel: level)
+    }
+
+    private func startCapture(
+        deviceUID: String?,
+        deviceName: String?,
+        levelsOnly: Bool,
+        onLevel: ((Float) -> Void)?
+    ) throws {
         stateLock.lock()
         let alreadyRunning = (
             mode != .stopped
+                && self.levelsOnly == levelsOnly
                 && activeDeviceUID == deviceUID
                 && captureSession?.isRunning == true
         )
@@ -163,7 +178,7 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         let resolvedDevice: AVCaptureDevice
         if let uid = deviceUID, !uid.isEmpty, let matched = AVCaptureDevice(uniqueID: uid) {
             resolvedDevice = matched
-        } else if let fallback = AVCaptureDevice.default(for: .audio) {
+        } else if !levelsOnly, let fallback = AVCaptureDevice.default(for: .audio) {
             resolvedDevice = fallback
         } else {
             throw AudioCaptureError.noInputDeviceAvailable
@@ -204,6 +219,7 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
 
         stateLock.lock()
         self.captureSession = session
+        self.levelsOnly = levelsOnly
         self.audioOutput = output
         self.activeDeviceUID = deviceUID ?? resolvedUID
         self.activeDeviceName = resolvedName
@@ -236,6 +252,7 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         stateLock.lock()
         let needsStart = (
             captureSession == nil
+                || levelsOnly
                 || captureSession?.isRunning == false
                 || mode == .stopped
                 || (deviceUID != nil && activeDeviceUID != deviceUID)
@@ -271,11 +288,13 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         let currentFrameHandler = frameHandler
         let currentLevelHandler = levelHandler
         let currentUID = activeDeviceUID
+        let previewing = levelsOnly
         stateLock.unlock()
 
         guard currentMode != .stopped, currentUID != deviceUID else { return }
 
         stop()
+        guard !previewing else { return }
         do {
             switch currentMode {
             case .preRoll:
@@ -339,6 +358,7 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         stateLock.lock()
         let currentMode = mode
         let gain = activeDigitalGain
+        let meter = levelsOnly ? levelHandler : nil
         stateLock.unlock()
         guard currentMode != .stopped else { return }
 
@@ -355,6 +375,14 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
             return
         }
 
+        // Preview uses the selected device's native rate. Never buffer or forward its PCM.
+        if let meter {
+            let samples = Self.applySoftLimitedGain(samples: monoFloat, gain: gain)
+            samples.withUnsafeBufferPointer { buffer in
+                if let base = buffer.baseAddress { meter(Self.computeNormalizedRMS(samples: base, count: buffer.count)) }
+            }
+            return
+        }
         let resampled16k = resampleMonoFloatTo16k(monoFloat, inputSampleRate: asbd.mSampleRate)
         guard !resampled16k.isEmpty else { return }
 

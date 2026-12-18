@@ -31,6 +31,13 @@ struct SkillsPageView: View {
         self.configStore = coordinator.configStore
     }
 
+    private var quickPickerLabel: String {
+        guard coordinator.isKeyboardFirstMode else { return "长按 C" }
+        return configStore.config.effectiveSkillQuickPickerShortcut(
+            isHardwareConnected: coordinator.isWhisPromptHardwareConnected
+        )?.displayString ?? "快捷键未设置"
+    }
+
     private var isGlobalSkillSelected: Bool {
         selectedSkillID == nil || selectedSkillID == VoiceSkill.globalSkillID
     }
@@ -139,7 +146,7 @@ struct SkillsPageView: View {
                         .overlay(OSTheme.cardBorder)
                         .padding(.vertical, 4)
 
-                    Text("普通场景技能（App 绑定 / 长按 C 切换）")
+                    Text("普通场景技能（App 绑定 / \(quickPickerLabel)）")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(OSTheme.inkMuted)
                         .padding(.horizontal, 8)
@@ -401,7 +408,7 @@ struct SkillsPageView: View {
                     Text("生效优先级：")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(OSTheme.inkSecondary)
-                    Text("长按 C 临时预选  ›  当前应用专属技能  ›  🌐 全局技能  ›  原话直出")
+                    Text("\(quickPickerLabel) 临时预选  ›  当前应用专属技能  ›  🌐 全局技能  ›  原话直出")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(OSTheme.brandOrangeDeep)
                 }
@@ -693,11 +700,13 @@ struct SkillsPageView: View {
                             Image(systemName: "arrow.triangle.2.circlepath")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(OSTheme.brandOrange)
-                            Text("加入 C 键快捷切换环（长按 C 唤出技能胶囊 → 单击 C 切换 → 按住 A 说话直接生效）")
+                            Text("加入技能快捷预选（\(quickPickerLabel)）")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(OSTheme.inkPrimary)
                         }
-                        Text("即便未开启自动应用绑定，也可在任意应用长按 C 键唤出预选胶囊、单击 C 切换到该技能后按住 A 说话松手即生效（平时单击 C 仍为 0ms 退格）")
+                        Text(coordinator.isKeyboardFirstMode
+                             ? "在「按键绑定」设置预选快捷键。反复按快捷键切换技能，再用 \(coordinator.triggerLabel) 语音直输。"
+                             : "长按 C 唤出预选胶囊，单击 C 切换技能，用按键 A 语音直输。平时单击 C 仍为退格。")
                             .font(.system(size: 11))
                             .foregroundStyle(OSTheme.inkSecondary)
                     }

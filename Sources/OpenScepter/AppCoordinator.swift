@@ -24,8 +24,31 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var isResettingAccessibility: Bool = false
     @Published public private(set) var lastHardwareKeyPulse: HardwareKeyPulse?
 
+    @Published public private(set) var isWhisPromptHardwareConnected = false
+    let micPreview = MicrophoneLevelPreviewer()
+
+    public var isKeyboardFirstMode: Bool {
+        configStore.config.isKeyboardFirstMode(isHardwareConnected: isWhisPromptHardwareConnected)
+    }
+
+    public var effectiveTriggerKeyCode: UInt16 {
+        configStore.config.effectiveTriggerKeyCode(isHardwareConnected: isWhisPromptHardwareConnected)
+    }
+
+    var triggerLabel: String { triggerDisplayLabel(for: effectiveTriggerKeyCode) }
+
+    var swapHoldAndTap: Bool {
+        let cfg = configStore.config
+        return isKeyboardFirstMode ? cfg.keyboardInput.swapHoldAndTapActions : cfg.swapHoldAndTapActions
+    }
+
+    var selectedMicrophoneUID: String? {
+        let cfg = configStore.config
+        return isKeyboardFirstMode ? cfg.keyboardInput.microphoneUID : cfg.selectedMicrophoneUID
+    }
+
     public var allPermissionsReady: Bool {
-        if configStore.config.standaloneKeyboardMode {
+        if isKeyboardFirstMode {
             return isMicrophoneAuthorized && isAccessibilityAuthorized
         }
         return isMicrophoneAuthorized && isAccessibilityAuthorized && isInputMonitoringAuthorized
@@ -94,31 +117,25 @@ public final class AppCoordinator: ObservableObject {
     private var fallbackPendingSingleTap: [ScepterHardwareButton: DispatchWorkItem] = [:]
     private var fallbackSequence: UInt64 = 10_000
 
-    public init() {
-        self.configStore = ConfigStore()
-        self.historyStore = HistoryStore()
-        self.vocabMemoryStore = VocabularyMemoryStore()
+    public init(configStore: ConfigStore = ConfigStore()) {
+        self.configStore = configStore
+        self.historyStore = HistoryStore(baseDirectory: configStore.baseDirectory)
+        self.vocabMemoryStore = VocabularyMemoryStore(baseDirectory: configStore.baseDirectory)
         self.deviceManager = AudioDeviceManager(
             preferredKeyword: configStore.config.preferredMicrophoneKeyword,
             manuallySelectedUID: configStore.config.selectedMicrophoneUID
         )
         self.telemetryMonitor = DeviceTelemetryMonitor()
         self.audioCapture = AudioCaptureService()
-        self.hotkeyInterceptor = HotkeyInterceptor(
-            triggerKeyCode: configStore.config.triggerKeyCode,
-            holdThresholdMs: configStore.config.holdThresholdMs,
-            doubleTapAvoidanceEnabled: configStore.config.doubleTapAvoidanceEnabled,
-            doubleTapAvoidanceMs: configStore.config.doubleTapAvoidanceMs,
-            swapHoldAndTapActions: configStore.config.swapHoldAndTapActions,
-            aiSessionSwitcherShortcut: configStore.config.aiSessionSwitcherShortcut,
-            windowSwitcherShortcut: configStore.config.windowSwitcherShortcut
-        )
+        self.hotkeyInterceptor = HotkeyInterceptor()
         self.focusBridge = FocusTextBridge()
         self.hudViewModel = HUDViewModel()
         self.switcherViewModel = SwitcherViewModel()
         self.sessionActivator = AgentSessionActivator(focusBridge: focusBridge)
 
+        isWhisPromptHardwareConnected = deviceManager.inputDevices.contains(where: \.isWhisPrompt)
         setupCallbacks()
+        applyConfiguration()
         self.hudPanel = FloatingCapsulePanel(viewModel: hudViewModel)
         self.switcherPanel = SwitcherPanel(viewModel: switcherViewModel)
         self.statusBarController = StatusBarController(coordinator: self)
@@ -182,6 +199,8 @@ public final class AppCoordinator: ObservableObject {
         isMainConsoleVisible = visible
         if visible {
             refreshAllPermissionStates(autoRecover: true)
+        } else {
+            micPreview.stop()
         }
         updatePermissionPollingSchedule()
     }
@@ -193,52 +212,74 @@ public final class AppCoordinator: ObservableObject {
 
     public func applyConfiguration() {
         let cfg = configStore.config
+        let connected = isWhisPromptHardwareConnected
+        let keyboard = isKeyboardFirstMode
+        let trigger = effectiveTriggerKeyCode
+        if lastKeyboardMode != keyboard || hotkeyInterceptor.stateMachine.triggerKeyCode != trigger
+            || (hotkeyInterceptor.isEnabled && !cfg.isEnabled) {
+            resetPendingInput()
+        }
+        lastKeyboardMode = keyboard
         setWheelDirectionFlags(cfg)
-        deviceManager.preferredKeyword = cfg.preferredMicrophoneKeyword
-        deviceManager.manuallySelectedUID = cfg.selectedMicrophoneUID
-
+        if deviceManager.preferredKeyword != cfg.preferredMicrophoneKeyword {
+            deviceManager.preferredKeyword = cfg.preferredMicrophoneKeyword
+            deviceManager.refreshDevices()
+        }
+        if deviceManager.manuallySelectedUID != selectedMicrophoneUID {
+            deviceManager.manuallySelectedUID = selectedMicrophoneUID
+        }
+        hotkeyInterceptor.hardwareKeysEnabled = !keyboard
         hotkeyInterceptor.updateConfiguration(
-            triggerKeyCode: cfg.triggerKeyCode,
-            holdThresholdMs: cfg.holdThresholdMs,
-            doubleTapAvoidanceEnabled: cfg.doubleTapAvoidanceEnabled,
+            triggerKeyCode: trigger,
+            holdThresholdMs: keyboard ? cfg.keyboardInput.holdThresholdMs : cfg.holdThresholdMs,
+            doubleTapAvoidanceEnabled: !keyboard && cfg.doubleTapAvoidanceEnabled,
             doubleTapAvoidanceMs: cfg.doubleTapAvoidanceMs,
-            swapHoldAndTapActions: cfg.swapHoldAndTapActions,
+            swapHoldAndTapActions: swapHoldAndTap,
             isEnabled: cfg.isEnabled,
-            aiSessionSwitcherShortcut: cfg.aiSessionSwitcherShortcut,
-            windowSwitcherShortcut: cfg.windowSwitcherShortcut
+            aiSessionSwitcherShortcut: cfg.effectiveAISessionSwitcherShortcut(isHardwareConnected: connected),
+            windowSwitcherShortcut: cfg.windowSwitcherShortcut,
+            skillQuickPickerShortcut: cfg.effectiveSkillQuickPickerShortcut(isHardwareConnected: connected)
         )
         refreshIdleMenuBarState()
+        if isSkillPreselectActive { refreshSkillPreselectHUDPresentation() }
     }
 
-    /// Switches into standalone keyboard-only mode and optionally applies recommended MacBook presets
-    /// (`右 Option ⌥` push-to-talk + `⌥ + S` AI Session Switcher).
-    public func enableStandaloneKeyboardMode(applyRecommendedKeys: Bool = true) {
-        configStore.config.standaloneKeyboardMode = true
-        if applyRecommendedKeys {
-            if configStore.config.triggerKeyCode == KeyCodeNames.f17 {
-                configStore.config.triggerKeyCode = KeyCodeNames.rightOption
-            }
-            if configStore.config.aiSessionSwitcherShortcut == nil {
-                configStore.config.aiSessionSwitcherShortcut = .optionS
-            }
+    private var lastKeyboardMode: Bool?
+
+    private func resetPendingInput() {
+        micPreview.stop()
+        hotkeyInterceptor.cancelKeyRecording()
+        fallbackHoldTimers.values.forEach { $0.cancel() }
+        fallbackPendingSingleTap.values.forEach { $0.cancel() }
+        fallbackHoldTimers.removeAll()
+        fallbackPendingSingleTap.removeAll()
+        fallbackDidFireLongStart.removeAll()
+        // A missing key-up after removal must not leave the microphone running.
+        if activeRecordingSessionID != nil || v2GestureRouter.isPreRollArmed || hotkeyInterceptor.stateMachine.state != .idle {
+            cancelActiveSession()
         }
-        saveConfiguration()
+        hotkeyInterceptor.resetInputState()
+    }
+
+    func updateHardwareConnection(_ connected: Bool) {
+        guard connected != isWhisPromptHardwareConnected else { return }
+        isWhisPromptHardwareConnected = connected
+        if connected && configStore.config.standaloneKeyboardMode {
+            configStore.config.standaloneKeyboardMode = false
+            configStore.saveSilently()
+        }
+        applyConfiguration()
         updatePermissionPollingSchedule()
     }
 
-    public func applyRecommendedStandaloneShortcuts() {
+    public func enableStandaloneKeyboardMode() {
         configStore.config.standaloneKeyboardMode = true
-        configStore.config.triggerKeyCode = KeyCodeNames.rightOption
-        configStore.config.aiSessionSwitcherShortcut = .optionS
         saveConfiguration()
         updatePermissionPollingSchedule()
     }
 
     public func switchToUSBHardwareMode() {
         configStore.config.standaloneKeyboardMode = false
-        if configStore.config.triggerKeyCode == KeyCodeNames.rightOption {
-            configStore.config.triggerKeyCode = KeyCodeNames.f17
-        }
         saveConfiguration()
         updatePermissionPollingSchedule()
     }
@@ -249,8 +290,21 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func selectMicrophone(uid: String?) {
-        configStore.config.selectedMicrophoneUID = uid
+        if isKeyboardFirstMode {
+            configStore.config.keyboardInput.microphoneUID = uid
+        } else {
+            configStore.config.selectedMicrophoneUID = uid
+        }
         saveConfiguration()
+    }
+
+    func toggleMicPreview() {
+        if micPreview.isRunning { micPreview.stop(); return }
+        guard isMicrophoneAuthorized else { requestMicrophoneAuthorization(); return }
+        guard isKeyboardFirstMode, menuBarState != .processing,
+              activeRecordingSessionID == nil, hotkeyInterceptor.stateMachine.state == .idle,
+              !v2GestureRouter.isPreRollArmed, let device = deviceManager.activeDevice else { return }
+        micPreview.start(device: device)
     }
 
     public func selectASRProvider(_ provider: ASRProviderType) {
@@ -281,7 +335,7 @@ public final class AppCoordinator: ObservableObject {
             if axOK && (!hotkeyInterceptor.isTapRunning || !prevAX) {
                 _ = hotkeyInterceptor.start()
             }
-            if inputOK && (!prevInput || !telemetryMonitor.isHIDTelemetryConnected) {
+            if inputOK && (!prevInput || (isWhisPromptHardwareConnected && !telemetryMonitor.isHIDTelemetryConnected)) {
                 telemetryMonitor.restartHIDManager()
                 telemetryMonitor.refreshAll()
             } else if axOK && !prevAX {
@@ -429,9 +483,29 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func setupCallbacks() {
+        // @Published emits in willSet. Combine the emitted values, then apply on the next
+        // main queue turn so resolving a microphone cannot recursively change the mode.
+        Publishers.CombineLatest3(telemetryMonitor.$telemetry, deviceManager.$inputDevices, deviceManager.$activeDevice)
+            .map { telemetry, devices, active in
+                telemetry.isReceiverConnected || active?.isWhisPrompt == true || devices.contains(where: \.isWhisPrompt)
+            }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] connected in self?.updateHardwareConnection(connected) }
+            .store(in: &cancellables)
+
+        // A pinned non-USB input does not change when the receiver is removed.
+        // Reprobe CDC/HID then too, so a stale receiver snapshot cannot keep F17 active.
+        deviceManager.$inputDevices
+            .map { $0.contains(where: \.isWhisPrompt) }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in self?.telemetryMonitor.refreshAll() }
+            .store(in: &cancellables)
+
         deviceManager.onActiveDeviceChanged = { [weak self] newDevice in
+            self?.micPreview.stop()
             self?.audioCapture.switchDeviceIfActive(to: newDevice?.uid, deviceName: newDevice?.name)
-            self?.telemetryMonitor.refreshAll()
         }
 
         telemetryMonitor.onOfficialClientQuitReprobe = { [weak self] in
@@ -456,19 +530,27 @@ public final class AppCoordinator: ObservableObject {
 
         hotkeyInterceptor.onOpenAISessionSwitcher = { [weak self] in
             Task { @MainActor [weak self] in
+                if self?.isSkillPreselectActive == true { self?.dismissSkillPreselect() }
                 self?.openSwitcher(mode: .aiSessions, openedViaWheelHold: false)
+            }
+        }
+
+        hotkeyInterceptor.onOpenSkillQuickPicker = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.openOrCycleSkillPreselect()
             }
         }
 
         hotkeyInterceptor.onOpenWindowSwitcher = { [weak self] in
             Task { @MainActor [weak self] in
+                if self?.isSkillPreselectActive == true { self?.dismissSkillPreselect() }
                 self?.openSwitcher(mode: .windows, openedViaWheelHold: false)
             }
         }
 
         hotkeyInterceptor.onHardwareKeyActivity = { [weak self] keyCode, isDown in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isKeyboardFirstMode else { return }
                 self.lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: isDown)
                 if isDown {
                     self.telemetryMonitor.notifyHardwareActivity()
@@ -635,13 +717,13 @@ public final class AppCoordinator: ObservableObject {
     private func setWheelDirectionFlags(_ config: AppConfig) {
         switcherLock.withLock {
             _reverseSwitcherWheelDirectionFlag = config.reverseSwitcherWheelDirection
-            _reverseNormalWheelDirectionFlag = config.shouldReverseNormalWheel
+            _reverseNormalWheelDirectionFlag = config.shouldReverseNormalWheel(isHardwareConnected: isWhisPromptHardwareConnected)
         }
     }
 
     private func refreshHardwareDictationChordFlag() {
         let cfg = configStore.config
-        let isHardwareCapable = !cfg.standaloneKeyboardMode || (cfg.triggerKeyCode == KeyCodeNames.f17)
+        let isHardwareCapable = !isKeyboardFirstMode
         let isV2PreRollForDictation = v2GestureRouter.isPreRollArmed
             && (v2GestureRouter.preRollButton.map { cfg.bindings(for: $0).longPress == .voiceDictation } ?? false)
         let active = isHardwareCapable && (
@@ -715,7 +797,7 @@ public final class AppCoordinator: ObservableObject {
 
     /// Processes a hardware Protocol v2 `Report ID 0x02` wheel detent on the MainActor with zero throttling.
     private func handleHardwareHIDWheelStep(_ rawStep: Int) {
-        guard switcherViewModel.isVisible else { return }
+        guard !isKeyboardFirstMode, switcherViewModel.isVisible else { return }
         let now = CFAbsoluteTimeGetCurrent()
 
         switcherLock.lock()
@@ -796,7 +878,7 @@ public final class AppCoordinator: ObservableObject {
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard !self.telemetryMonitor.isHIDTelemetryConnected else { return }
+            guard !self.isKeyboardFirstMode, !self.telemetryMonitor.isHIDTelemetryConnected else { return }
             let holdSec = Double(max(80, self.configStore.config.holdThresholdMs)) / 1000.0
             self.fallbackSequence += 1
             let seq = self.fallbackSequence
@@ -887,7 +969,7 @@ public final class AppCoordinator: ObservableObject {
         }
 
         let cfg = configStore.config
-        guard cfg.isEnabled else { return }
+        guard cfg.isEnabled, !isKeyboardFirstMode else { return }
 
         if let cancel = v2GestureRouter.consumeMouthpieceCancel(event, menuBarState: menuBarState) {
             executeV2Command(cancel, sourceKeyCode: keyCode)
@@ -1073,13 +1155,13 @@ public final class AppCoordinator: ObservableObject {
     // MARK: - Hotkey Action Pipeline (CGEventTap Keyboard Channel)
 
     private func handleHotkeyAction(_ action: HotkeyAction) {
-        let swapped = configStore.config.swapHoldAndTapActions
+        let swapped = swapHoldAndTap
         switch action {
         case .startPreRoll:
             if isSkillPreselectActive {
                 pauseSkillPreselectDismissTimer()
             }
-            if configStore.config.triggerKeyCode == KeyCodeNames.f17 {
+            if !isKeyboardFirstMode && effectiveTriggerKeyCode == KeyCodeNames.f17 {
                 isKeyboardF17PreRollActive = true
                 refreshHardwareDictationChordFlag()
             }
@@ -1115,6 +1197,13 @@ public final class AppCoordinator: ObservableObject {
             v2GestureRouter.reset()
             finishMouthpieceSession()
         case .cancelActiveSession:
+            // Right Option starts pre-roll on every chord. Keep the existing selection
+            // so a second Option+C advances it rather than reopening at item one.
+            if isSkillPreselectActive && activeRecordingSessionID == nil {
+                cancelPreRollSilently()
+                resetSkillPreselectDismissTimer()
+                return
+            }
             isKeyboardF17PreRollActive = false
             v2GestureRouter.reset()
             cancelActiveSession()
@@ -1151,6 +1240,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func beginPreRoll() {
+        micPreview.stop()
         prewarmLLMConnectionIfNeeded()
         audioSessionGeneration &+= 1
         telemetryMonitor.setVoiceSleepInhibit(active: true)
@@ -1225,6 +1315,9 @@ public final class AppCoordinator: ObservableObject {
         let pills = selector.hudPreviewPills() ?? []
         let isRaw = (selector.confirmedOption == .rawDictation)
         let label = selector.confirmedOption.compactBadgeLabel
+        hudViewModel.preselectTrigger = isKeyboardFirstMode ? triggerLabel : "按键 A"
+        hudViewModel.preselectTap = swapHoldAndTap
+        hudViewModel.preselectShortcut = isKeyboardFirstMode ? (hotkeyInterceptor.skillQuickPickerShortcut?.displayString ?? "Delete") : nil
         hudViewModel.presentation = .skillPreselect(
             selectedLabel: label,
             isRawDictation: isRaw,
@@ -1428,6 +1521,7 @@ public final class AppCoordinator: ObservableObject {
         includePreRoll: Bool = true,
         sourceKeyCode: UInt16? = nil
     ) {
+        micPreview.stop()
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
         audioSessionGeneration &+= 1
@@ -1441,8 +1535,8 @@ public final class AppCoordinator: ObservableObject {
         refreshHardwareDictationChordFlag()
         telemetryMonitor.setVoiceSleepInhibit(active: true)
 
-        let keyName = triggerDisplayLabel(for: sourceKeyCode ?? configStore.config.triggerKeyCode)
-        let tapMode = isTapMode ?? configStore.config.swapHoldAndTapActions
+        let keyName = triggerDisplayLabel(for: sourceKeyCode ?? effectiveTriggerKeyCode)
+        let tapMode = isTapMode ?? swapHoldAndTap
         let badge = currentMicAndEngineBadge()
         let vocab = configStore.config.customVocabulary
         if isSkillPreselectActive, var preselected = preselectedSkillSelector {
@@ -1773,6 +1867,7 @@ public final class AppCoordinator: ObservableObject {
         sourceKeyCode: UInt16? = nil
     ) {
         activeCapturedContext = nil
+        micPreview.stop()
         prewarmLLMConnectionIfNeeded()
         if isSkillPreselectActive {
             clearSkillPreselectState()
@@ -1786,8 +1881,8 @@ public final class AppCoordinator: ObservableObject {
         menuBarState = .mouthpiece
         telemetryMonitor.setVoiceSleepInhibit(active: true)
 
-        let keyName = triggerDisplayLabel(for: sourceKeyCode ?? configStore.config.triggerKeyCode)
-        let holdMode = isHoldMode ?? configStore.config.swapHoldAndTapActions
+        let keyName = triggerDisplayLabel(for: sourceKeyCode ?? effectiveTriggerKeyCode)
+        let holdMode = isHoldMode ?? swapHoldAndTap
         let cfg = configStore.config
         let badge = currentMicAndEngineBadge()
         let vocab = cfg.customVocabulary
@@ -2052,7 +2147,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func triggerDisplayLabel(for keyCode: UInt16) -> String {
-        if configStore.config.standaloneKeyboardMode {
+        if isKeyboardFirstMode {
             return KeyCodeNames.name(for: keyCode)
         }
         switch keyCode {
