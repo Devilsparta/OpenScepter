@@ -172,18 +172,20 @@ struct ArcWheelCarouselView: View {
     @ObservedObject var viewModel: SwitcherViewModel
     @State private var pulseRunningGlow = false
     @State private var hoveredEntryID: String?
+    @State private var pointerAtLastStep: CGPoint?
 
     private let cardWidth = SwitcherLayout.cardWidth
     private let cardHeight: CGFloat = 76
 
     var body: some View {
+        let entries = visibleEntries
+        let hoveredIndex = entries.first { $0.id == hoveredEntryID }?.index
         ZStack {
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture { viewModel.dismiss() }
 
-            // 1. Velocity-reactive crescent guide rail with rotating ticks & traveling specular sheen
-            arcGuideRail
+            arcGuideRail(hoveredIndex: hoveredIndex)
 
             // 2. Top minimal mode badge pill (pure single-mode indicator, zero tabs)
             VStack {
@@ -197,10 +199,20 @@ struct ArcWheelCarouselView: View {
             if viewModel.currentItemCount == 0 {
                 emptyArcCard
             } else {
-                arcCardsLayer
+                arcCardsLayer(entries)
             }
         }
         .frame(width: SwitcherLayout.panelSize.width, height: SwitcherLayout.panelSize.height)
+        .onReceive(viewModel.$selectedIndex.dropFirst()) { _ in
+            // Includes repeated steps against an end stop. Cards moving under a
+            // stationary pointer must not immediately reclaim the preview.
+            hoveredEntryID = nil
+            pointerAtLastStep = NSEvent.mouseLocation
+        }
+        .onChange(of: viewModel.isVisible) { _, _ in
+            hoveredEntryID = nil
+            pointerAtLastStep = nil
+        }
         .onAppear {
             withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
                 pulseRunningGlow = true
@@ -208,149 +220,18 @@ struct ArcWheelCarouselView: View {
         }
     }
 
-    // MARK: - Velocity-Reactive Crescent Guide Rail
-
-    private var arcGuideRail: some View {
-        let isRight = (viewModel.expandSide == .right)
-        let scrollPos = viewModel.scrollPosition
-        let velocity = viewModel.scrollVelocity
-        let entrance = viewModel.entranceProgress
-
-        return Canvas { context, size in
-            let midY = size.height / 2.0
-            let topY: CGFloat = 52 + SwitcherLayout.verticalBleed
-            let botY: CGFloat = size.height - topY
-            let anchorX: CGFloat = isRight ? 28 : (size.width - 28)
-            let controlX: CGFloat = isRight ? 62 : (size.width - 62)
-
-            let p0 = CGPoint(x: anchorX, y: topY)
-            let p1 = CGPoint(x: controlX, y: midY)
-            let p2 = CGPoint(x: anchorX, y: botY)
-
-            func quadPoint(_ t: CGFloat) -> CGPoint {
-                let u = 1.0 - t
-                let x = u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x
-                let y = u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y
-                return CGPoint(x: x, y: y)
-            }
-
-            func quadNormal(_ t: CGFloat) -> CGVector {
-                let dx = 2 * (1 - t) * (p1.x - p0.x) + 2 * t * (p2.x - p1.x)
-                let dy = 2 * (1 - t) * (p1.y - p0.y) + 2 * t * (p2.y - p1.y)
-                let len = max(0.001, hypot(dx, dy))
-                let sign: CGFloat = isRight ? 1.0 : -1.0
-                return CGVector(dx: sign * (dy / len), dy: -sign * (dx / len))
-            }
-
-            var arcPath = Path()
-            arcPath.move(to: p0)
-            arcPath.addQuadCurve(to: p2, control: p1)
-
-            // Base luminous arc rail
-            let baseGradient = Gradient(stops: [
-                .init(color: Color.white.opacity(0.0), location: 0.0),
-                .init(color: Color.white.opacity(0.18 * entrance), location: 0.24),
-                .init(color: OSTheme.brandOrange.opacity(0.86 * entrance), location: 0.50),
-                .init(color: Color.white.opacity(0.18 * entrance), location: 0.76),
-                .init(color: Color.white.opacity(0.0), location: 1.0)
-            ])
-
-            context.stroke(
-                arcPath,
-                with: .linearGradient(baseGradient, startPoint: p0, endPoint: p2),
-                style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
-            )
-
-            // Fine rotating wheel detent tick marks along the crescent rail
-            let tickSpacing = 0.075
-            let fractional = scrollPos - floor(scrollPos)
-            let tickPhase = CGFloat(fractional) * tickSpacing
-            var tVal: CGFloat = 0.14 - tickPhase
-            while tVal <= 0.88 {
-                if tVal >= 0.10 && tVal <= 0.90 {
-                    let pt = quadPoint(tVal)
-                    let norm = quadNormal(tVal)
-                    let distFromMid = abs(tVal - 0.5)
-                    let fade = max(0.0, 1.0 - distFromMid / 0.42)
-                    let tickLen: CGFloat = (distFromMid < 0.05) ? 7.5 : 4.5
-
-                    var tick = Path()
-                    tick.move(to: CGPoint(x: pt.x - norm.dx * 1.5, y: pt.y - norm.dy * 1.5))
-                    tick.addLine(to: CGPoint(x: pt.x - norm.dx * (1.5 + tickLen), y: pt.y - norm.dy * (1.5 + tickLen)))
-                    context.stroke(
-                        tick,
-                        with: .color(
-                            distFromMid < 0.06
-                                ? OSTheme.brandOrange.opacity(0.85 * Double(fade) * entrance)
-                                : Color.white.opacity(0.28 * Double(fade) * entrance)
-                        ),
-                        style: StrokeStyle(lineWidth: distFromMid < 0.06 ? 1.5 : 1.0, lineCap: .round)
-                    )
-                }
-                tVal += tickSpacing
-            }
-
-            // Velocity-reactive traveling specular sheen comet along the arc
-            let speedNorm = min(1.0, abs(velocity) / 14.0)
-            if speedNorm > 0.02 {
-                let cometShift = CGFloat(max(-0.24, min(0.24, -velocity * 0.015)))
-                let cometCenter = max(0.16, min(0.84, 0.50 + cometShift))
-                let halfSpan = CGFloat(0.08 + 0.12 * speedNorm)
-                let tStart = max(0.05, cometCenter - halfSpan)
-                let tEnd = min(0.95, cometCenter + halfSpan)
-
-                var sheenPath = Path()
-                let steps = 16
-                for i in 0...steps {
-                    let frac = CGFloat(i) / CGFloat(steps)
-                    let pt = quadPoint(tStart + (tEnd - tStart) * frac)
-                    if i == 0 { sheenPath.move(to: pt) } else { sheenPath.addLine(to: pt) }
-                }
-
-                let sheenGradient = Gradient(stops: [
-                    .init(color: OSTheme.brandOrange.opacity(0.0), location: 0.0),
-                    .init(color: Color.white.opacity(0.85 * speedNorm), location: 0.5),
-                    .init(color: OSTheme.brandOrange.opacity(0.0), location: 1.0)
-                ])
-                context.stroke(
-                    sheenPath,
-                    with: .linearGradient(sheenGradient, startPoint: quadPoint(tStart), endPoint: quadPoint(tEnd)),
-                    style: StrokeStyle(lineWidth: 3.4 + CGFloat(speedNorm * 1.4), lineCap: .round)
-                )
-            }
-
-            // Center focal amber diamond + soft outer halo on arc apex
-            let apex = quadPoint(0.5)
-            let haloRadius: CGFloat = 9.0 + CGFloat(speedNorm * 3.5)
-            let haloRect = CGRect(
-                x: apex.x - haloRadius,
-                y: apex.y - haloRadius,
-                width: haloRadius * 2,
-                height: haloRadius * 2
-            )
-            context.fill(
-                Path(ellipseIn: haloRect),
-                with: .radialGradient(
-                    Gradient(colors: [
-                        OSTheme.brandOrange.opacity((0.52 + 0.28 * speedNorm) * entrance),
-                        OSTheme.brandOrange.opacity(0.0)
-                    ]),
-                    center: apex,
-                    startRadius: 1,
-                    endRadius: haloRadius
-                )
-            )
-
-            let diamondHalf: CGFloat = 4.5
-            var diamond = Path()
-            diamond.move(to: CGPoint(x: apex.x, y: apex.y - diamondHalf))
-            diamond.addLine(to: CGPoint(x: apex.x + diamondHalf, y: apex.y))
-            diamond.addLine(to: CGPoint(x: apex.x, y: apex.y + diamondHalf))
-            diamond.addLine(to: CGPoint(x: apex.x - diamondHalf, y: apex.y))
-            diamond.closeSubpath()
-            context.fill(diamond, with: .color(OSTheme.brandOrange.opacity(entrance)))
-            context.stroke(diamond, with: .color(Color.white.opacity(0.75 * entrance)), lineWidth: 0.8)
-        }
+    private func arcGuideRail(hoveredIndex: Int?) -> some View {
+        let layout = VernierScaleLayout(count: viewModel.currentItemCount)
+        let position = viewModel.scrollPosition
+        return VernierScaleAxis(
+            layout: layout,
+            side: viewModel.expandSide,
+            scrollPosition: position,
+            boundaryBump: viewModel.boundaryBumpOffset,
+            previewOffset: layout.previewOffset(scrollPosition: position, hoveredIndex: hoveredIndex)
+        )
+        .animation(.spring(response: 0.22, dampingFraction: 0.82), value: hoveredIndex)
+        .opacity(viewModel.entranceProgress)
         .allowsHitTesting(false)
     }
 
@@ -415,7 +296,7 @@ struct ArcWheelCarouselView: View {
         }
     }
 
-    private var arcCardsLayer: some View {
+    private func arcCardsLayer(_ entries: [ArcCarouselEntry]) -> some View {
         let isRight = (viewModel.expandSide == .right)
         let tuckSign: CGFloat = isRight ? -1.0 : 1.0
         let entrance = viewModel.entranceProgress
@@ -426,7 +307,7 @@ struct ArcWheelCarouselView: View {
         let introSlideX: CGFloat = (isRight ? -18.0 : 18.0) * CGFloat(1.0 - entrance)
 
         return ZStack {
-            ForEach(visibleEntries) { entry in
+            ForEach(entries) { entry in
                 let u = Double(entry.index) - viewModel.scrollPosition
                 let absU = abs(u)
                 let theta = max(-1.28, min(1.28, u * 0.35))
@@ -434,7 +315,9 @@ struct ArcWheelCarouselView: View {
                 // 3D cylindrical drum projection
                 let dy = CGFloat(sin(theta) * 214.0 * fan + viewModel.boundaryBumpOffset)
                 let arcDepth = (1.0 - cos(theta)) * 126.0
-                let dx = introSlideX + tuckSign * CGFloat(arcDepth)
+                // Ease the outer cards into a 32 pt tuck so they never cover the ruler.
+                let tuck = 32 * (1 - exp(-arcDepth / 32)) * fan
+                let dx = introSlideX + tuckSign * CGFloat(tuck)
 
                 // Continuous focus weight (0...1), scale, opacity & optical DOF blur
                 let focusWeight = max(0.0, 1.0 - absU)
@@ -456,8 +339,17 @@ struct ArcWheelCarouselView: View {
                 cardContent(for: entry, focusWeight: focusWeight, isHovered: isHovered)
                     // Apply opacity inside the gestures so dimmed cards still receive clicks.
                     .opacity(finalOpacity)
-                    .onHover { inside in
-                        hoveredEntryID = inside ? entry.id : (hoveredEntryID == entry.id ? nil : hoveredEntryID)
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active:
+                            if let pointerAtLastStep {
+                                guard pointerAtLastStep != NSEvent.mouseLocation else { return }
+                                self.pointerAtLastStep = nil
+                            }
+                            if !isHovered { hoveredEntryID = entry.id }
+                        case .ended:
+                            if hoveredEntryID == entry.id { hoveredEntryID = nil }
+                        }
                     }
                     .onTapGesture {
                         viewModel.selectAndConfirm(index: entry.index)
