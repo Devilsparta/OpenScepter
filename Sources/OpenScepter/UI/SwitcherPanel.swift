@@ -3,6 +3,42 @@ import Combine
 import OpenScepterCore
 import SwiftUI
 
+/// Window bounds include transparent shadow falloff. The original visual width
+/// still determines which side of the pointer opens.
+enum SwitcherLayout {
+    static let panelSize = CGSize(width: 544, height: 612)
+    static let cardWidth: CGFloat = 358
+    static let cardInset = (panelSize.width - cardWidth) / 2
+    static let verticalBleed: CGFloat = 38
+    static let railShift: CGFloat = 8
+    static let shadowPadding: CGFloat = 72
+
+    static func placement(mouse: CGPoint, visibleFrame vis: CGRect, screenFrame screen: CGRect)
+        -> (frame: CGRect, side: SwitcherExpandSide) {
+        let coreWidth: CGFloat = 468
+        let margin: CGFloat = 10
+        let cursorGap: CGFloat = 14
+        let expandRight = vis.maxX - mouse.x >= coreWidth + cursorGap + margin
+        let x = expandRight
+            ? mouse.x + cursorGap - railShift
+            : mouse.x - panelSize.width - cursorGap + railShift
+
+        // The scaled card ends 85.12 pt from the far edge. At most 64 pt can
+        // extend into a Dock inset, leaving over 18 pt of visible clearance.
+        let farBleed: CGFloat = 64
+        let nearInset: CGFloat = 18
+        let minX = expandRight ? vis.minX + nearInset : max(screen.minX, vis.minX - farBleed)
+        let maxX = (expandRight ? min(screen.maxX, vis.maxX + farBleed) : vis.maxX - nearInset) - panelSize.width
+        let minY = max(screen.minY, vis.minY + margin - verticalBleed)
+        let maxY = min(screen.maxY, vis.maxY - margin + verticalBleed) - panelSize.height
+        let origin = CGPoint(
+            x: min(max(x, minX), maxX),
+            y: min(max(mouse.y - panelSize.height / 2, minY), maxY)
+        )
+        return (CGRect(origin: origin, size: panelSize), expandRight ? .right : .left)
+    }
+}
+
 /// Non-activating cursor-side dark frosted-glass 3D Drum Arc Wheel Carousel panel
 /// for independent Desktop Window switching (short-press wheel) and AI Session switching (long-press wheel).
 public final class SwitcherPanel: NSPanel {
@@ -13,9 +49,6 @@ public final class SwitcherPanel: NSPanel {
     private let hostingView: NSHostingView<AnyView>
     private var cancellables = Set<AnyCancellable>()
     private var outsideClickMonitor: Any?
-
-    private let panelWidth: CGFloat = 468
-    private let panelHeight: CGFloat = 536
 
     @MainActor
     public init(viewModel: SwitcherViewModel) {
@@ -28,7 +61,7 @@ public final class SwitcherPanel: NSPanel {
         )
 
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight),
+            contentRect: NSRect(origin: .zero, size: SwitcherLayout.panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -70,28 +103,11 @@ public final class SwitcherPanel: NSPanel {
     private func showBesideCursor() {
         let mouse = NSEvent.mouseLocation
         let screen = activeMouseScreen(for: mouse)
-        let vis = screen.visibleFrame
-        let margin: CGFloat = 10
-        let cursorGap: CGFloat = 14
-
-        // Expand on the right of the cursor when room permits; otherwise mirror to the left.
-        let expandRight = (vis.maxX - mouse.x) >= (panelWidth + cursorGap + margin)
-        viewModel.expandSide = expandRight ? .right : .left
-
-        var x = expandRight
-            ? (mouse.x + cursorGap)
-            : (mouse.x - panelWidth - cursorGap)
-        var y = mouse.y - panelHeight / 2.0
-
-        let minX = vis.minX + margin
-        let maxX = max(minX, vis.maxX - panelWidth - margin)
-        let minY = vis.minY + margin
-        let maxY = max(minY, vis.maxY - panelHeight - margin)
-
-        x = min(max(x, minX), maxX)
-        y = min(max(y, minY), maxY)
-
-        setFrame(NSRect(x: x, y: y, width: panelWidth, height: panelHeight), display: true)
+        let placement = SwitcherLayout.placement(
+            mouse: mouse, visibleFrame: screen.visibleFrame, screenFrame: screen.frame
+        )
+        viewModel.expandSide = placement.side
+        setFrame(placement.frame, display: true)
 
         alphaValue = 0
         orderFrontRegardless()
@@ -157,22 +173,25 @@ struct ArcWheelCarouselView: View {
     @State private var pulseRunningGlow = false
     @State private var hoveredEntryID: String?
 
-    private let panelWidth: CGFloat = 468
-    private let panelHeight: CGFloat = 536
-    private let cardWidth: CGFloat = 358
+    private let cardWidth = SwitcherLayout.cardWidth
     private let cardHeight: CGFloat = 76
 
     var body: some View {
         ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { viewModel.dismiss() }
+
             // 1. Velocity-reactive crescent guide rail with rotating ticks & traveling specular sheen
             arcGuideRail
 
             // 2. Top minimal mode badge pill (pure single-mode indicator, zero tabs)
             VStack {
                 topModePill
-                    .padding(.top, 10)
+                    .padding(.top, 10 + SwitcherLayout.verticalBleed)
                 Spacer()
             }
+            .allowsHitTesting(false)
 
             // 3. True 3D cylindrical drum cards with stable item identities
             if viewModel.currentItemCount == 0 {
@@ -181,7 +200,7 @@ struct ArcWheelCarouselView: View {
                 arcCardsLayer
             }
         }
-        .frame(width: panelWidth, height: panelHeight)
+        .frame(width: SwitcherLayout.panelSize.width, height: SwitcherLayout.panelSize.height)
         .onAppear {
             withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
                 pulseRunningGlow = true
@@ -199,10 +218,10 @@ struct ArcWheelCarouselView: View {
 
         return Canvas { context, size in
             let midY = size.height / 2.0
-            let topY: CGFloat = 52
-            let botY: CGFloat = size.height - 52
-            let anchorX: CGFloat = isRight ? 20 : (size.width - 20)
-            let controlX: CGFloat = isRight ? 54 : (size.width - 54)
+            let topY: CGFloat = 52 + SwitcherLayout.verticalBleed
+            let botY: CGFloat = size.height - topY
+            let anchorX: CGFloat = isRight ? 28 : (size.width - 28)
+            let controlX: CGFloat = isRight ? 62 : (size.width - 62)
 
             let p0 = CGPoint(x: anchorX, y: topY)
             let p1 = CGPoint(x: controlX, y: midY)
@@ -375,7 +394,7 @@ struct ArcWheelCarouselView: View {
 
             if isRight { Spacer() }
         }
-        .padding(.horizontal, 58)
+        .padding(.horizontal, SwitcherLayout.cardInset)
     }
 
     // MARK: - 3D Cylindrical Drum Carousel Layer (Real Stable Business IDs)
@@ -398,11 +417,12 @@ struct ArcWheelCarouselView: View {
 
     private var arcCardsLayer: some View {
         let isRight = (viewModel.expandSide == .right)
-        let baseShiftX: CGFloat = isRight ? 30 : -30
         let tuckSign: CGFloat = isRight ? -1.0 : 1.0
         let entrance = viewModel.entranceProgress
         let fan = 0.28 + 0.72 * entrance
-        let anchor: UnitPoint = isRight ? .leading : .trailing
+        let padding = SwitcherLayout.shadowPadding
+        let hinge = padding / (cardWidth + 2 * padding)
+        let anchor = UnitPoint(x: isRight ? hinge : 1 - hinge, y: 0.5)
         let introSlideX: CGFloat = (isRight ? -18.0 : 18.0) * CGFloat(1.0 - entrance)
 
         return ZStack {
@@ -414,7 +434,7 @@ struct ArcWheelCarouselView: View {
                 // 3D cylindrical drum projection
                 let dy = CGFloat(sin(theta) * 214.0 * fan + viewModel.boundaryBumpOffset)
                 let arcDepth = (1.0 - cos(theta)) * 126.0
-                let dx = baseShiftX + introSlideX + tuckSign * CGFloat(arcDepth)
+                let dx = introSlideX + tuckSign * CGFloat(arcDepth)
 
                 // Continuous focus weight (0...1), scale, opacity & optical DOF blur
                 let focusWeight = max(0.0, 1.0 - absU)
@@ -434,6 +454,16 @@ struct ArcWheelCarouselView: View {
                 let isHovered = (hoveredEntryID == entry.id)
 
                 cardContent(for: entry, focusWeight: focusWeight, isHovered: isHovered)
+                    // Apply opacity inside the gestures so dimmed cards still receive clicks.
+                    .opacity(finalOpacity)
+                    .onHover { inside in
+                        hoveredEntryID = inside ? entry.id : (hoveredEntryID == entry.id ? nil : hoveredEntryID)
+                    }
+                    .onTapGesture {
+                        viewModel.selectAndConfirm(index: entry.index)
+                    }
+                    // Keep the rounded hit shape inside the transparent filter bounds.
+                    .padding(padding)
                     .scaleEffect(scale, anchor: anchor)
                     .rotation3DEffect(
                         .degrees(-u * 13.0 * fan),
@@ -448,15 +478,8 @@ struct ArcWheelCarouselView: View {
                         perspective: 0.65
                     )
                     .blur(radius: dofBlur)
-                    .opacity(finalOpacity)
                     .offset(x: dx, y: dy)
                     .zIndex(100.0 - absU * 10.0)
-                    .onHover { inside in
-                        hoveredEntryID = inside ? entry.id : (hoveredEntryID == entry.id ? nil : hoveredEntryID)
-                    }
-                    .onTapGesture {
-                        viewModel.selectAndConfirm(index: entry.index)
-                    }
             }
         }
     }

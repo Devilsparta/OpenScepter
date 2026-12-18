@@ -46,7 +46,7 @@ let package = Package(
         ),
         .testTarget(
             name: "OpenScepterTests",
-            dependencies: ["OpenScepterCore"],
+            dependencies: ["OpenScepterCore", "OpenScepter"],
             path: "Tests/OpenScepterTests"
         )
     ]
