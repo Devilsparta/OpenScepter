@@ -4,8 +4,12 @@ import Testing
 import OpenScepterCore
 @testable import OpenScepter
 
-@Suite("v1.4.5 vernier scale", .serialized)
-struct V145VernierScaleAxisTests {
+extension AppKitIntegrationTests {
+    @Suite("v1.4.5 vernier scale")
+    struct V145VernierScaleAxisTests {}
+}
+
+extension AppKitIntegrationTests.V145VernierScaleAxisTests {
     @Test func fixedGraduationsMapToRealItems() {
         for count in 2...18 {
             let layout = VernierScaleLayout(count: count)

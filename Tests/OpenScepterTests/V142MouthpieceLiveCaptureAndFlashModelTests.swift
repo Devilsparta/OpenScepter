@@ -2,8 +2,14 @@ import AppKit
 import Testing
 @testable import OpenScepterCore
 
-@Suite("v1.4.2 live mouthpiece capture and DeepSeek Flash")
-struct V142MouthpieceLiveCaptureAndFlashModelTests {
+extension AppKitIntegrationTests {
+    @Suite("v1.4.2 live mouthpiece capture and DeepSeek Flash")
+    struct V142MouthpieceLiveCaptureAndFlashModelTests {
+        let app = ForegroundAppInfo(name: "Test", bundleIdentifier: "com.google.antigravity", processIdentifier: 1)
+    }
+}
+
+extension AppKitIntegrationTests.V142MouthpieceLiveCaptureAndFlashModelTests {
     @Test func migrateOnceAndPersistEvenWhenOtherMigrationsAreComplete() throws {
         #expect(AppConfig().llmModel == "deepseek-flash")
         #expect(AppConfig().didMigrateV142DeepSeekFlashModel)
@@ -76,8 +82,6 @@ struct V142MouthpieceLiveCaptureAndFlashModelTests {
         #expect(commands == [.cancelMouthpiece])
         #expect(router.activeOrigin == .none)
     }
-
-    private let app = ForegroundAppInfo(name: "Test", bundleIdentifier: "com.google.antigravity", processIdentifier: 1)
 
     @Test @MainActor func successiveDraftsUseLiveCopyAndCollapseSelection() async {
         #expect(KeyCodeNames.rightArrow == 124)

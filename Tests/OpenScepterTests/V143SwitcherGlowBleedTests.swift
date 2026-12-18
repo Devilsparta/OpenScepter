@@ -4,9 +4,13 @@ import Testing
 import OpenScepterCore
 @testable import OpenScepter
 
-@Suite("v1.4.3 switcher glow bleed", .serialized)
-@MainActor
-struct V143SwitcherGlowBleedTests {
+extension AppKitIntegrationTests {
+    @Suite("v1.4.3 switcher glow bleed")
+    @MainActor
+    struct V143SwitcherGlowBleedTests {}
+}
+
+extension AppKitIntegrationTests.V143SwitcherGlowBleedTests {
     @Test(arguments: [SwitcherExpandSide.right, .left], [0.0, 0.45])
     func panelEdgesAreTransparent(side: SwitcherExpandSide, position: Double) throws {
         _ = NSApplication.shared
