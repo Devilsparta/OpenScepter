@@ -142,6 +142,13 @@ public struct DictationSkillSelector: Equatable, Sendable {
         wasManuallyConfirmed = true
     }
 
+    /// Collapses the floating preview strip (`previewIndex = nil`) while preserving the active
+    /// `confirmedOption` and `wasManuallyConfirmed` state when transitioning from the
+    /// pre-selection capsule directly into active dictation.
+    public mutating func collapsePreviewKeepingSelection() {
+        previewIndex = nil
+    }
+
     /// The skill that takes effect when dictation finishes (`nil` means raw dictation).
     public var effectiveSkillForFinish: VoiceSkill? {
         confirmedOption.skill

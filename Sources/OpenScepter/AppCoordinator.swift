@@ -56,9 +56,14 @@ public final class AppCoordinator: ObservableObject {
     private var audioFrameContinuation: AsyncStream<Data>.Continuation?
     private var audioSenderTask: Task<Void, Never>?
     private var activeSessionTask: Task<Void, Never>?
+    public static let skillPreselectTimeoutSeconds: TimeInterval = 6.0
+
     private var activeTargetApp: ForegroundAppInfo?
     private var dictationSkillSelector: DictationSkillSelector?
     private var preRollSkillSelector: DictationSkillSelector?
+    private var preselectedSkillSelector: DictationSkillSelector?
+    private var isSkillPreselectActive: Bool = false
+    private var skillPreselectDismissTimer: Timer?
     private var chordedSkillTracker = ChordedSkillGestureTracker()
     private var isKeyboardF17PreRollActive: Bool = false
     private var activeDictationHUDMeta: (
@@ -81,6 +86,7 @@ public final class AppCoordinator: ObservableObject {
     private var _isHIDTelemetryConnectedFlag: Bool = false
     private var _reverseWheelDirectionFlag: Bool = false
     private var _isHardwareDictationChordActiveFlag: Bool = false
+    private var _isSkillPreselectActiveFlag: Bool = false
     private var scrollQuantizer = SwitcherScrollQuantizer()
     private var fallbackHoldTimers: [ScepterHardwareButton: DispatchWorkItem] = [:]
     private var fallbackDidFireLongStart: Set<ScepterHardwareButton> = []
@@ -122,6 +128,7 @@ public final class AppCoordinator: ObservableObject {
 
     deinit {
         preRollTimeoutTimer?.invalidate()
+        skillPreselectDismissTimer?.invalidate()
         permissionMonitorTimer?.invalidate()
         if let observer = appActiveObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -489,7 +496,12 @@ public final class AppCoordinator: ObservableObject {
         }
 
         hudViewModel.onDismiss = { [weak self] in
-            self?.hudViewModel.presentation = .hidden
+            guard let self else { return }
+            if self.isSkillPreselectActive {
+                self.dismissSkillPreselect()
+            } else {
+                self.hudViewModel.presentation = .hidden
+            }
         }
 
         // Mirror Protocol v2 HID connection state into lock-protected fast flag for CGEventTap thread
@@ -521,6 +533,15 @@ public final class AppCoordinator: ObservableObject {
                 self?.handleKeyboardChordCompanionKey(button: button, gesture: gesture)
             }
             return true
+        }
+
+        hotkeyInterceptor.isSkillPreselectActive = { [weak self] in
+            self?.getSkillPreselectActiveFlag() ?? false
+        }
+
+        hotkeyInterceptor.onSkillPreselectKey = { [weak self] keyCode, flags in
+            guard let self else { return false }
+            return self.handleSkillPreselectKeyEvent(keyCode: keyCode, flags: flags)
         }
 
         // Hardware Report ID 0x02 1:1 physical wheel detent hook (zero idle CPU when switcher hidden)
@@ -635,6 +656,43 @@ public final class AppCoordinator: ObservableObject {
         let v = _isHardwareDictationChordActiveFlag
         switcherLock.unlock()
         return v
+    }
+
+    private func setSkillPreselectActive(_ active: Bool) {
+        isSkillPreselectActive = active
+        switcherLock.lock()
+        _isSkillPreselectActiveFlag = active
+        switcherLock.unlock()
+    }
+
+    private func getSkillPreselectActiveFlag() -> Bool {
+        switcherLock.lock()
+        let v = _isSkillPreselectActiveFlag
+        switcherLock.unlock()
+        return v
+    }
+
+    /// Thread-safe keyboard / fallback handler while the Skill Pre-Selection Capsule is open.
+    private nonisolated func handleSkillPreselectKeyEvent(keyCode: UInt16, flags: CGEventFlags) -> Bool {
+        switch keyCode {
+        case KeyCodeNames.escape, KeyCodeNames.returnKey, KeyCodeNames.keypadEnter, KeyCodeNames.f18:
+            Task { @MainActor [weak self] in
+                self?.dismissSkillPreselect()
+            }
+            return true
+        case KeyCodeNames.deleteKey, KeyCodeNames.f19:
+            Task { @MainActor [weak self] in
+                self?.cyclePreselectedSkill(steps: 1)
+            }
+            return true
+        case KeyCodeNames.keyZ where flags.contains(.maskCommand):
+            Task { @MainActor [weak self] in
+                self?.cyclePreselectedSkill(steps: 2)
+            }
+            return true
+        default:
+            return false
+        }
     }
 
     public func openSwitcher(mode: SwitcherMode, openedViaWheelHold: Bool = false) {
@@ -840,6 +898,38 @@ public final class AppCoordinator: ObservableObject {
             return
         }
 
+        // 2.2 v1.3.0 Closed-loop hardware control while Skill Pre-Selection Capsule is open
+        if isSkillPreselectActive {
+            switch (event.button, event.gesture) {
+            case (.buttonC, .longEnd):
+                // Finger lifted after long-pressing C to open capsule: keep capsule open & refresh 6s timeout
+                resetSkillPreselectDismissTimer()
+                return
+            case (.buttonC, .single), (.buttonC, .longStart):
+                cyclePreselectedSkill(steps: 1)
+                return
+            case (.buttonC, .double):
+                cyclePreselectedSkill(steps: 2)
+                return
+            case (.buttonC, .trigger):
+                return
+            case (.buttonB, .single), (.buttonB, .longStart), (.buttonB, .double):
+                dismissSkillPreselect()
+                return
+            case (.buttonB, .trigger), (.buttonB, .longEnd):
+                return
+            case (.wheel, .single), (.wheel, .longStart):
+                // Silently dismiss preselect capsule and allow switcher to open
+                clearSkillPreselectState()
+                hudViewModel.presentation = .hidden
+            case (_, .trigger) where cfg.bindings(for: event.button).hasVoiceOrMouthpiece:
+                // Pause auto-dismiss timer while user starts holding Button A (prevents 5.9s race)
+                pauseSkillPreselectDismissTimer()
+            default:
+                break
+            }
+        }
+
         // 2.5 v1.2.1 Chorded live skill switching while holding dictation button (0ms .trigger + Pre-Roll early promotion)
         let isDictationActive = (menuBarState == .dictation)
             || (v2GestureRouter.activeOrigin == .holdDictation)
@@ -916,22 +1006,30 @@ public final class AppCoordinator: ObservableObject {
             finishMouthpieceSession()
 
         case .postDoubleTapSelectAll:
+            if isSkillPreselectActive { dismissSkillPreselect() }
             _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.keyA, flags: .maskCommand)
 
         case .postCompanionKey(let code, let commandFlag, let optionFlag):
+            if isSkillPreselectActive { dismissSkillPreselect() }
             var flags: CGEventFlags = []
             if commandFlag { flags.insert(.maskCommand) }
             if optionFlag { flags.insert(.maskAlternate) }
             _ = focusBridge.postKeyPress(keyCode: code, flags: flags)
 
         case .postShortcut(let shortcut):
+            if isSkillPreselectActive { dismissSkillPreselect() }
             _ = focusBridge.postKeyPress(keyCode: shortcut.keyCode, flags: shortcut.cgEventFlags)
 
         case .openAISessionSwitcher:
+            if isSkillPreselectActive { dismissSkillPreselect() }
             openSwitcher(mode: .aiSessions, openedViaWheelHold: openedViaWheelHold)
 
         case .openWindowSwitcher:
+            if isSkillPreselectActive { dismissSkillPreselect() }
             openSwitcher(mode: .windows, openedViaWheelHold: openedViaWheelHold)
+
+        case .openSkillQuickPicker:
+            openOrCycleSkillPreselect()
         }
     }
 
@@ -962,6 +1060,9 @@ public final class AppCoordinator: ObservableObject {
         let swapped = configStore.config.swapHoldAndTapActions
         switch action {
         case .startPreRoll:
+            if isSkillPreselectActive {
+                pauseSkillPreselectDismissTimer()
+            }
             if configStore.config.triggerKeyCode == KeyCodeNames.f17 {
                 isKeyboardF17PreRollActive = true
                 refreshHardwareDictationChordFlag()
@@ -970,6 +1071,9 @@ public final class AppCoordinator: ObservableObject {
         case .cancelPreRollSilently:
             isKeyboardF17PreRollActive = false
             refreshHardwareDictationChordFlag()
+            if isSkillPreselectActive {
+                resetSkillPreselectDismissTimer()
+            }
             cancelPreRollSilently()
         case .enterDictation:
             isKeyboardF17PreRollActive = false
@@ -1049,6 +1153,88 @@ public final class AppCoordinator: ObservableObject {
         telemetryMonitor.setVoiceSleepInhibit(active: false)
         hudViewModel.resetWaveform()
         refreshIdleMenuBarState()
+    }
+
+    // MARK: - v1.3.0 Skill Pre-Selection Capsule (Long-Press C -> Tap C Cycle -> Hold A Speak)
+
+    private func openOrCycleSkillPreselect() {
+        guard menuBarState != .dictation,
+              menuBarState != .mouthpiece,
+              !switcherViewModel.isVisible else {
+            return
+        }
+
+        if isSkillPreselectActive {
+            cyclePreselectedSkill(steps: 1)
+            return
+        }
+
+        let targetApp = focusBridge.currentForegroundApp()
+        let matched = SkillMatcher.matchedSkill(for: targetApp.bundleIdentifier, in: configStore.config)
+        var selector = DictationSkillSelector(
+            voiceSkills: configStore.config.voiceSkills,
+            initialMatchedSkill: matched
+        )
+        // Immediately jump to the first skill (e.g. ⚡职场即时消息) so pressing A right away works in 0 extra taps!
+        selector.cycleNext()
+
+        preselectedSkillSelector = selector
+        setSkillPreselectActive(true)
+        hudViewModel.anchorRect = focusBridge.queryFocusedElementScreenRect()
+        refreshSkillPreselectHUDPresentation()
+        resetSkillPreselectDismissTimer()
+    }
+
+    private func cyclePreselectedSkill(steps: Int) {
+        guard isSkillPreselectActive, var selector = preselectedSkillSelector else { return }
+        for _ in 0..<max(1, steps) {
+            selector.cycleNext()
+        }
+        preselectedSkillSelector = selector
+        refreshSkillPreselectHUDPresentation()
+        resetSkillPreselectDismissTimer()
+    }
+
+    private func refreshSkillPreselectHUDPresentation() {
+        guard let selector = preselectedSkillSelector else { return }
+        let pills = selector.hudPreviewPills() ?? []
+        let isRaw = (selector.confirmedOption == .rawDictation)
+        let label = selector.confirmedOption.compactBadgeLabel
+        hudViewModel.presentation = .skillPreselect(
+            selectedLabel: label,
+            isRawDictation: isRaw,
+            pills: pills
+        )
+    }
+
+    private func resetSkillPreselectDismissTimer() {
+        skillPreselectDismissTimer?.invalidate()
+        skillPreselectDismissTimer = Timer.scheduledTimer(
+            withTimeInterval: Self.skillPreselectTimeoutSeconds,
+            repeats: false
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.dismissSkillPreselect()
+            }
+        }
+    }
+
+    private func pauseSkillPreselectDismissTimer() {
+        skillPreselectDismissTimer?.invalidate()
+        skillPreselectDismissTimer = nil
+    }
+
+    private func clearSkillPreselectState() {
+        pauseSkillPreselectDismissTimer()
+        preselectedSkillSelector = nil
+        setSkillPreselectActive(false)
+    }
+
+    private func dismissSkillPreselect() {
+        clearSkillPreselectState()
+        if case .skillPreselect = hudViewModel.presentation {
+            hudViewModel.presentation = .hidden
+        }
     }
 
     // MARK: - Chorded Live Skill Switching (Hold A + Tap C / B)
@@ -1228,7 +1414,13 @@ public final class AppCoordinator: ObservableObject {
         let tapMode = isTapMode ?? configStore.config.swapHoldAndTapActions
         let badge = currentMicAndEngineBadge()
         let vocab = configStore.config.customVocabulary
-        if let preRollSel = preRollSkillSelector {
+        if isSkillPreselectActive, var preselected = preselectedSkillSelector {
+            preselected.collapsePreviewKeepingSelection()
+            dictationSkillSelector = preselected
+            preRollSkillSelector = nil
+            chordedSkillTracker.reset()
+            clearSkillPreselectState()
+        } else if let preRollSel = preRollSkillSelector {
             dictationSkillSelector = preRollSel
             preRollSkillSelector = nil
         } else {
@@ -1544,6 +1736,9 @@ public final class AppCoordinator: ObservableObject {
         includePreRoll: Bool = true,
         sourceKeyCode: UInt16? = nil
     ) {
+        if isSkillPreselectActive {
+            clearSkillPreselectState()
+        }
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
         audioSessionGeneration &+= 1
@@ -1816,6 +2011,7 @@ public final class AppCoordinator: ObservableObject {
         activeRecordingSessionID = nil
         dictationSkillSelector = nil
         preRollSkillSelector = nil
+        clearSkillPreselectState()
         chordedSkillTracker.reset()
         isKeyboardF17PreRollActive = false
         activeDictationHUDMeta = nil
@@ -1865,6 +2061,7 @@ public final class AppCoordinator: ObservableObject {
         activeRecordingSessionID = nil
         dictationSkillSelector = nil
         preRollSkillSelector = nil
+        clearSkillPreselectState()
         chordedSkillTracker.reset()
         isKeyboardF17PreRollActive = false
         activeDictationHUDMeta = nil

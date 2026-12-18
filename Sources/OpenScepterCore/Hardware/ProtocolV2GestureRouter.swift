@@ -38,6 +38,8 @@ public enum ProtocolV2GestureCommand: Equatable, Sendable {
     case openAISessionSwitcher
     /// v0.7.0 opens the desktop application window switcher overlay.
     case openWindowSwitcher
+    /// v1.3.0 opens/cycles the floating skill pre-selection capsule.
+    case openSkillQuickPicker
 }
 
 /// Deterministic state machine for Protocol v2 `Report ID 0x04` physical button gestures.
@@ -270,6 +272,8 @@ public final class ProtocolV2GestureRouter {
             return (hadPreRoll ? [.cancelPreRollSilently] : []) + [.openAISessionSwitcher]
         case .windowSwitcher:
             return (hadPreRoll ? [.cancelPreRollSilently] : []) + [.openWindowSwitcher]
+        case .skillQuickPicker:
+            return (hadPreRoll ? [.cancelPreRollSilently] : []) + [.openSkillQuickPicker]
         case .keyboardShortcut(let shortcut):
             return (hadPreRoll ? [.cancelPreRollSilently] : []) + [.postShortcut(shortcut)]
         case .none:
@@ -283,6 +287,8 @@ public final class ProtocolV2GestureRouter {
             return [.openAISessionSwitcher]
         case .windowSwitcher:
             return [.openWindowSwitcher]
+        case .skillQuickPicker:
+            return [.openSkillQuickPicker]
         case .keyboardShortcut(let shortcut):
             return [.postShortcut(shortcut)]
         case .none, .voiceDictation, .mouthpiece:

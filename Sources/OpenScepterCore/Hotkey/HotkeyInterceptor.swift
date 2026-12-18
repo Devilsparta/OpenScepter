@@ -52,6 +52,13 @@ public final class HotkeyInterceptor: ObservableObject {
     /// hardware dictation hold/pre-roll. Return `true` to swallow the event so nothing leaks to the focused input.
     public var onChordCompanionKeyDuringHardwareHold: ((ScepterHardwareButton, ScepterHardwareGesture) -> Bool)?
 
+    /// Thread-safe check reporting whether the floating Skill Pre-Selection Capsule (v1.3.0) is open.
+    public var isSkillPreselectActive: (() -> Bool)?
+
+    /// Fires when a control key (`Esc`, `Return`, `Delete`, `⌘Z`, `F18`, `F19`) is pressed while the
+    /// Skill Pre-Selection Capsule is active. Return `true` to swallow the event.
+    public var onSkillPreselectKey: ((UInt16, CGEventFlags) -> Bool)?
+
     /// Switcher overlay hooks: checked with zero allocations on every `.scrollWheel` event.
     public var isSwitcherActive: (() -> Bool)?
     /// Receives vertical scroll wheel delta when the Switcher overlay is visible (legacy 2-arg hook).
@@ -74,6 +81,7 @@ public final class HotkeyInterceptor: ObservableObject {
 
     // KeyCodes consumed on keyDown during hardware chorded skill switching so matching keyUp/autorepeat is also swallowed.
     private var consumedChordKeyCodes: Set<UInt16> = []
+    private var consumedPreselectKeyCodes: Set<UInt16> = []
 
     public init(
         triggerKeyCode: UInt16 = KeyCodeNames.f17,
@@ -164,6 +172,7 @@ public final class HotkeyInterceptor: ObservableObject {
             isModifierTriggerPressed = false
             modifierComboAborted = false
             consumedChordKeyCodes.removeAll()
+            consumedPreselectKeyCodes.removeAll()
             stateMachine.reset()
         }
     }
@@ -267,6 +276,7 @@ public final class HotkeyInterceptor: ObservableObject {
         isModifierTriggerPressed = false
         modifierComboAborted = false
         consumedChordKeyCodes.removeAll()
+        consumedPreselectKeyCodes.removeAll()
         stateMachine.reset()
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -467,13 +477,38 @@ public final class HotkeyInterceptor: ObservableObject {
             }
         }
 
-        // Always consume trailing keyUp for any onboard companion key swallowed on keyDown during a chord.
-        if !isKeyDown && consumedChordKeyCodes.remove(keyCode) != nil {
-            return true
+        // Always consume trailing keyUp for any onboard companion key swallowed on keyDown during a chord or preselect.
+        if !isKeyDown {
+            if consumedChordKeyCodes.remove(keyCode) != nil {
+                return true
+            }
+            if consumedPreselectKeyCodes.remove(keyCode) != nil {
+                return true
+            }
         }
 
         guard isEnabled else {
             return false
+        }
+
+        // 5.2 v1.3.0 Skill Pre-Selection Capsule keyboard/fallback interception
+        if isSkillPreselectActive?() == true {
+            if isKeyDown {
+                if isAutorepeat && consumedPreselectKeyCodes.contains(keyCode) {
+                    return true
+                }
+                if !isAutorepeat && isSkillPreselectInterceptableKey(keyCode: keyCode, flags: flags) {
+                    // When Vendor HID 0xFF00 is connected, swallow F18/F19 keyboard echoes silently to avoid double-trigger.
+                    if (keyCode == KeyCodeNames.f18 || keyCode == KeyCodeNames.f19) && isHIDTelemetryActive?() == true {
+                        consumedPreselectKeyCodes.insert(keyCode)
+                        return true
+                    }
+                    if onSkillPreselectKey?(keyCode, flags) == true {
+                        consumedPreselectKeyCodes.insert(keyCode)
+                        return true
+                    }
+                }
+            }
         }
 
         // 5.5 Hardware dictation chord interception for onboard USB keyboard fallback keys (Report ID 0x01):
@@ -525,6 +560,28 @@ public final class HotkeyInterceptor: ObservableObject {
         }
 
         return outcome.consumeEvent
+    }
+
+    private func isSkillPreselectInterceptableKey(keyCode: UInt16, flags: CGEventFlags) -> Bool {
+        let hasCmd = flags.contains(.maskCommand)
+        let hasOpt = flags.contains(.maskAlternate)
+        let hasCtrl = flags.contains(.maskControl)
+        let hasShift = flags.contains(.maskShift)
+
+        switch keyCode {
+        case KeyCodeNames.escape:
+            return !hasCmd && !hasOpt && !hasCtrl && !hasShift
+        case KeyCodeNames.returnKey, KeyCodeNames.keypadEnter:
+            return !hasCmd && !hasCtrl && !hasShift
+        case KeyCodeNames.deleteKey:
+            return !hasCmd && !hasOpt && !hasCtrl && !hasShift
+        case KeyCodeNames.keyZ:
+            return hasCmd && !hasOpt && !hasCtrl && !hasShift
+        case KeyCodeNames.f18, KeyCodeNames.f19:
+            return true
+        default:
+            return false
+        }
     }
 
     private func mapOnboardChordCompanionKey(

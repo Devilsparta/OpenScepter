@@ -5,6 +5,11 @@ import SwiftUI
 
 public enum HUDPresentation: Equatable {
     case hidden
+    case skillPreselect(
+        selectedLabel: String,
+        isRawDictation: Bool,
+        pills: [HUDQuickSkillPill]
+    )
     case dictation(
         partialText: String,
         keyName: String,
@@ -37,6 +42,7 @@ public enum HUDPresentation: Equatable {
     public var modeAnimationKey: String {
         switch self {
         case .hidden: return "hidden"
+        case .skillPreselect: return "skillPreselect"
         case .dictation(_, _, _, _, _, _, _, _, let previewStrip):
             return previewStrip != nil ? "dictationSkillPicker" : "dictation"
         case .mouthpieceRecording: return "mouthpieceRecording"
@@ -52,6 +58,7 @@ public enum HUDPresentation: Equatable {
     public var targetPanelWidth: CGFloat {
         switch self {
         case .hidden: return 536
+        case .skillPreselect: return 596
         case .dictation(_, _, _, _, _, _, _, _, let previewStrip):
             return previewStrip != nil ? 596 : 536
         case .mouthpieceRecording: return 584
@@ -104,6 +111,7 @@ public final class FloatingCapsulePanel: NSPanel {
     private let hostingView: NSHostingView<AnyView>
     private var cancellables = Set<AnyCancellable>()
     private var autoHideWorkItem: DispatchWorkItem?
+    private var outsideClickMonitor: Any?
     private var lastAppliedPresentation: HUDPresentation = .hidden
 
     /// Transparent bleed insets matching `CapsuleHUDView` outer padding so soft shadows never clip.
@@ -149,11 +157,43 @@ public final class FloatingCapsulePanel: NSPanel {
             .store(in: &cancellables)
     }
 
+    deinit {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+    }
+
+    @MainActor
+    private func setOutsideClickMonitor(enabled: Bool) {
+        if enabled {
+            guard outsideClickMonitor == nil else { return }
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, case .skillPreselect = self.lastAppliedPresentation else { return }
+                    let mouseLoc = NSEvent.mouseLocation
+                    if !self.frame.contains(mouseLoc) {
+                        self.viewModel.onDismiss?()
+                    }
+                }
+            }
+        } else if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+    }
+
     @MainActor
     private func applyPresentation(_ state: HUDPresentation) {
         autoHideWorkItem?.cancel()
         autoHideWorkItem = nil
         lastAppliedPresentation = state
+
+        if case .skillPreselect = state {
+            setOutsideClickMonitor(enabled: true)
+        } else {
+            setOutsideClickMonitor(enabled: false)
+        }
 
         switch state {
         case .hidden:
@@ -165,7 +205,7 @@ public final class FloatingCapsulePanel: NSPanel {
         case .error:
             showAndResize(for: state)
             scheduleAutoHide(after: 5.5)
-        case .dictation, .mouthpieceRecording, .mouthpieceThinking, .manualCopy:
+        case .skillPreselect, .dictation, .mouthpieceRecording, .mouthpieceThinking, .manualCopy:
             showAndResize(for: state)
         }
     }
@@ -271,6 +311,15 @@ struct CapsuleHUDView: View {
             case .hidden:
                 EmptyView()
 
+            case .skillPreselect(let selectedLabel, let isRawDictation, let pills):
+                compactCapsuleShell(width: 548) {
+                    skillPreselectCompactContent(
+                        selectedLabel: selectedLabel,
+                        isRawDictation: isRawDictation,
+                        pills: pills
+                    )
+                }
+
             case .dictation(let partialText, let keyName, let isTapMode, let micLabel, let isHandsetMic, let engineLabel, let confirmedSkillLabel, let isSkillManuallyConfirmed, let skillPreviewStrip):
                 let hasPreview = (skillPreviewStrip?.isEmpty == false)
                 compactCapsuleShell(width: hasPreview ? 548 : 488) {
@@ -371,6 +420,65 @@ struct CapsuleHUDView: View {
             .shadow(color: Color.black.opacity(0.13), radius: 22, y: 8)
     }
 
+    private func skillPreselectCompactContent(
+        selectedLabel: String,
+        isRawDictation: Bool,
+        pills: [HUDQuickSkillPill]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill((isRawDictation ? OSTheme.statusGreenText : OSTheme.brandOrange).opacity(0.16))
+                        .frame(width: 36, height: 36)
+                    Circle()
+                        .fill(isRawDictation ? OSTheme.inkPrimary : OSTheme.brandOrange)
+                        .frame(width: 32, height: 32)
+                    Image(systemName: isRawDictation ? "mic.fill" : "bolt.fill")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("已预选技能")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(OSTheme.inkSecondary)
+
+                        Text(selectedLabel)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(isRawDictation ? OSTheme.statusGreenText : OSTheme.brandOrangeDeep)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isRawDictation ? OSTheme.statusGreenBg : OSTheme.brandOrangeSoftBg)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(isRawDictation ? OSTheme.statusGreenBorder : OSTheme.coralButtonBorder, lineWidth: 0.85)
+                            )
+                    }
+
+                    Text("现在按住 按键 A 说话，松手即按此技能上屏…")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(OSTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                closeCircleButton {
+                    viewModel.onDismiss?()
+                }
+            }
+
+            if !pills.isEmpty {
+                Divider().overlay(OSTheme.cardBorder)
+                skillPreviewMarqueeRow(pills: pills, hintText: "单击C切换 · 按住A开说 · B取消")
+            }
+        }
+    }
+
     private func dictationCompactContent(
         partialText: String,
         keyName: String,
@@ -459,12 +567,12 @@ struct CapsuleHUDView: View {
 
             if let pills = skillPreviewStrip, !pills.isEmpty {
                 Divider().overlay(OSTheme.cardBorder)
-                skillPreviewMarqueeRow(pills: pills)
+                skillPreviewMarqueeRow(pills: pills, hintText: "C切技能 · 松开A即生效")
             }
         }
     }
 
-    private func skillPreviewMarqueeRow(pills: [HUDQuickSkillPill]) -> some View {
+    private func skillPreviewMarqueeRow(pills: [HUDQuickSkillPill], hintText: String = "单击C切换 · 按住A开说 · B取消") -> some View {
         HStack(spacing: 6) {
             HStack(spacing: 5) {
                 ForEach(pills) { pill in
@@ -507,7 +615,7 @@ struct CapsuleHUDView: View {
 
             Spacer(minLength: 4)
 
-            Text("C切技能 · 松开A即生效")
+            Text(hintText)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(OSTheme.inkMuted)
                 .lineLimit(1)

@@ -61,7 +61,7 @@ struct V070FeaturesTests {
         #expect(defaultCfg.bindings(for: .buttonC) == ButtonGestureBindings(
             single: .keyboardShortcut(.deleteKey),
             double: .keyboardShortcut(.commandZ),
-            longPress: .none
+            longPress: .skillQuickPicker
         ))
         #expect(defaultCfg.bindings(for: .wheel) == ButtonGestureBindings(
             single: .windowSwitcher,

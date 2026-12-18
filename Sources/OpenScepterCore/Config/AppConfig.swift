@@ -155,6 +155,7 @@ public enum ScepterBoundAction: Codable, Equatable, Sendable {
     case mouthpiece
     case aiSessionSwitcher
     case windowSwitcher
+    case skillQuickPicker
     case keyboardShortcut(CustomKeyShortcut)
 
     public var isVoiceOrMouthpiece: Bool {
@@ -173,10 +174,14 @@ public enum ScepterBoundAction: Codable, Equatable, Sendable {
             return "大模型会话切换"
         case .windowSwitcher:
             return "应用窗口切换"
+        case .skillQuickPicker:
+            return "技能快捷预选"
         case .keyboardShortcut(let shortcut):
             return "自定义快捷键 (\(shortcut.displayString))"
         }
     }
+
+    public var displayName: String { displayTitle }
 
     public var compactLabel: String {
         switch self {
@@ -185,6 +190,7 @@ public enum ScepterBoundAction: Codable, Equatable, Sendable {
         case .mouthpiece: return "智能嘴替"
         case .aiSessionSwitcher: return "大模型会话"
         case .windowSwitcher: return "窗口切换"
+        case .skillQuickPicker: return "技能切换"
         case .keyboardShortcut(let shortcut): return shortcut.displayString
         }
     }
@@ -208,6 +214,8 @@ public enum ScepterBoundAction: Codable, Equatable, Sendable {
             self = .aiSessionSwitcher
         case "windowSwitcher":
             self = .windowSwitcher
+        case "skillQuickPicker":
+            self = .skillQuickPicker
         case "keyboardShortcut":
             let shortcut = try c.decode(CustomKeyShortcut.self, forKey: .shortcut)
             self = .keyboardShortcut(shortcut)
@@ -229,6 +237,8 @@ public enum ScepterBoundAction: Codable, Equatable, Sendable {
             try c.encode("aiSessionSwitcher", forKey: .type)
         case .windowSwitcher:
             try c.encode("windowSwitcher", forKey: .type)
+        case .skillQuickPicker:
+            try c.encode("skillQuickPicker", forKey: .type)
         case .keyboardShortcut(let shortcut):
             try c.encode("keyboardShortcut", forKey: .type)
             try c.encode(shortcut, forKey: .shortcut)
@@ -341,6 +351,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
     // v1.2.0 Switcher wheel direction preference
     public var reverseSwitcherWheelDirection: Bool
 
+    // v1.3.0 One-time migration upgrading buttonC.longPress (.none -> .skillQuickPicker)
+    public var didMigrateButtonCLongPressSkillPicker: Bool
+
     public init(
         isEnabled: Bool = true,
         triggerKeyCode: UInt16 = 64, // F17
@@ -375,7 +388,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         standaloneKeyboardMode: Bool = false,
         aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
         windowSwitcherShortcut: CustomKeyShortcut? = nil,
-        reverseSwitcherWheelDirection: Bool = false
+        reverseSwitcherWheelDirection: Bool = false,
+        didMigrateButtonCLongPressSkillPicker: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.triggerKeyCode = triggerKeyCode
@@ -416,6 +430,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.aiSessionSwitcherShortcut = aiSessionSwitcherShortcut
         self.windowSwitcherShortcut = windowSwitcherShortcut
         self.reverseSwitcherWheelDirection = reverseSwitcherWheelDirection
+        self.didMigrateButtonCLongPressSkillPicker = didMigrateButtonCLongPressSkillPicker
     }
 
     public init(from decoder: Decoder) throws {
@@ -429,10 +444,17 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.swapHoldAndTapActions = try c.decodeIfPresent(Bool.self, forKey: .swapHoldAndTapActions) ?? d.swapHoldAndTapActions
         self.enableCompanionButtons = try c.decodeIfPresent(Bool.self, forKey: .enableCompanionButtons) ?? d.enableCompanionButtons
         self.touchpadEnabled = try c.decodeIfPresent(Bool.self, forKey: .touchpadEnabled) ?? d.touchpadEnabled
+        let decodedMigratedButtonCSkillPicker = try c.decodeIfPresent(Bool.self, forKey: .didMigrateButtonCLongPressSkillPicker) ?? false
         if var decodedBindings = try c.decodeIfPresent([String: ButtonGestureBindings].self, forKey: .buttonBindings) {
             let defaults = Self.defaultButtonBindings()
             for (k, v) in defaults where decodedBindings[k] == nil {
                 decodedBindings[k] = v
+            }
+            if !decodedMigratedButtonCSkillPicker,
+               var cBindings = decodedBindings["buttonC"],
+               cBindings.longPress == .none {
+                cBindings.longPress = .skillQuickPicker
+                decodedBindings["buttonC"] = cBindings
             }
             self.buttonBindings = decodedBindings
         } else {
@@ -443,6 +465,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
                 enableCompanionButtons: self.enableCompanionButtons
             )
         }
+        self.didMigrateButtonCLongPressSkillPicker = true
         self.selectedMicrophoneUID = try c.decodeIfPresent(String.self, forKey: .selectedMicrophoneUID)
         self.preferredMicrophoneKeyword = try c.decodeIfPresent(String.self, forKey: .preferredMicrophoneKeyword) ?? d.preferredMicrophoneKeyword
         self.asrProvider = try c.decodeIfPresent(ASRProviderType.self, forKey: .asrProvider) ?? d.asrProvider
@@ -490,7 +513,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
             return ButtonGestureBindings(
                 single: .keyboardShortcut(.deleteKey),
                 double: .keyboardShortcut(.commandZ),
-                longPress: .none
+                longPress: .skillQuickPicker
             )
         case .wheel:
             return ButtonGestureBindings(
@@ -622,6 +645,10 @@ public final class ConfigStore: ObservableObject {
 
         if let data = try? Data(contentsOf: configFileURL),
            var decoded = try? decoder.decode(AppConfig.self, from: data) {
+            if let rawJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (rawJSON["didMigrateButtonCLongPressSkillPicker"] as? Bool) != true {
+                didMigrate = true
+            }
             // Smooth migration from v0.1/v0.2 legacy keyword to match real hardware "WhisPrompt Mic Stream".
             if decoded.preferredMicrophoneKeyword == "WhisPrompt Microphone" {
                 decoded.preferredMicrophoneKeyword = "WhisPrompt"

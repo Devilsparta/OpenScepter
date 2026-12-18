@@ -30,6 +30,7 @@ private enum BoundActionCategory: String, CaseIterable, Identifiable {
     case mouthpiece = "智能嘴替"
     case aiSessionSwitcher = "大模型会话切换"
     case windowSwitcher = "应用窗口切换"
+    case skillQuickPicker = "技能快捷预选"
     case keyboardShortcut = "自定义快捷键"
     case none = "无动作"
 
@@ -41,6 +42,7 @@ private enum BoundActionCategory: String, CaseIterable, Identifiable {
         case .mouthpiece: return "sparkles"
         case .aiSessionSwitcher: return "rectangle.stack.badge.play"
         case .windowSwitcher: return "macwindow.on.rectangle"
+        case .skillQuickPicker: return "bolt.fill"
         case .keyboardShortcut: return "keyboard"
         case .none: return "minus.circle"
         }
@@ -52,6 +54,7 @@ private enum BoundActionCategory: String, CaseIterable, Identifiable {
         case .mouthpiece: return .mouthpiece
         case .aiSessionSwitcher: return .aiSessionSwitcher
         case .windowSwitcher: return .windowSwitcher
+        case .skillQuickPicker: return .skillQuickPicker
         case .keyboardShortcut: return .keyboardShortcut
         case .none: return .none
         }
@@ -508,6 +511,20 @@ struct KeyBindingPageView: View {
                     .foregroundStyle(OSTheme.inkPrimary)
                     .fixedSize()
 
+            case .skillQuickPicker:
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(OSTheme.brandOrangeSoftBg)
+                        .frame(width: 16, height: 16)
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(OSTheme.brandOrange)
+                }
+                Text("技能切换")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                    .fixedSize()
+
             case .keyboardShortcut(let shortcut):
                 HStack(spacing: 4) {
                     ForEach(Array(shortcut.keycapBadges.enumerated()), id: \.offset) { _, badge in
@@ -703,7 +720,7 @@ struct KeyBindingPageView: View {
                             HStack(alignment: .top, spacing: 8) {
                                 Text("💡")
                                     .font(.system(size: 12))
-                                Text("聆听期组合键：按住按键 A 说话期间，按 C 键即可实时循环切换技能，松开 A 键直接按当前高亮技能生效；按 B 键可收起预览条（不会触发退格或回车）。")
+                                Text("技能快捷切换：长按 C 键唤出顶部技能胶囊，单击 C 循环切技能，随后按住 A 键说话松手直接生效（平时单击 C 仍为 0ms 退格）。")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(OSTheme.brandOrangeDeep)
                                     .lineSpacing(2.5)
@@ -1089,6 +1106,10 @@ struct KeyBindingPageView: View {
                 Text("呼出桌面应用窗口切换面板，滚轮快速置顶目标窗口")
                     .font(.system(size: 11))
                     .foregroundStyle(OSTheme.inkSecondary)
+            } else if action == .skillQuickPicker {
+                Text("长按唤出顶部技能预选胶囊，单击 C 切技能，按住 A 说话松手即按该技能上屏")
+                    .font(.system(size: 11))
+                    .foregroundStyle(OSTheme.inkSecondary)
             }
         }
         .padding(11)
@@ -1106,6 +1127,7 @@ struct KeyBindingPageView: View {
         case .mouthpiece: return OSTheme.brandOrange
         case .aiSessionSwitcher: return OSTheme.auraBlue
         case .windowSwitcher: return OSTheme.inkPrimary
+        case .skillQuickPicker: return OSTheme.brandOrange
         case .keyboardShortcut: return OSTheme.brandOrangeDeep
         case .none: return OSTheme.inkMuted
         }
@@ -1125,6 +1147,7 @@ struct KeyBindingPageView: View {
         case .mouthpiece: return .mouthpiece
         case .aiSessionSwitcher: return .aiSessionSwitcher
         case .windowSwitcher: return .windowSwitcher
+        case .skillQuickPicker: return .skillQuickPicker
         case .keyboardShortcut:
             if case .keyboardShortcut(let prev) = existing {
                 return .keyboardShortcut(prev)
