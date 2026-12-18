@@ -117,6 +117,15 @@ struct MouthpiecePageView: View {
                         )
                 )
 
+                Toggle("按键时零成本预热连接（0 Token 提前握手，消除冷启动延迟）", isOn: $configStore.config.llmPrewarmEnabled)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                    .toggleStyle(.switch)
+                    .tint(OSTheme.brandOrange)
+                    .onChange(of: configStore.config.llmPrewarmEnabled) { _, _ in
+                        coordinator.saveConfiguration()
+                    }
+
                 labeledRow("Temperature") {
                     HStack(spacing: 10) {
                         Slider(value: $configStore.config.llmTemperature, in: 0.0...1.0, step: 0.05)

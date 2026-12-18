@@ -74,7 +74,7 @@ public final class SkillRewriteService {
 
     public init(
         configuration: MouthpieceConfiguration,
-        session: URLSession = .shared
+        session: URLSession = LLMConnectionPool.sharedSession
     ) {
         self.configuration = configuration
         self.session = session
@@ -185,6 +185,7 @@ public final class SkillRewriteService {
             )
         }
 
+        LLMConnectionPrewarmer.shared.recordActiveTraffic(for: configuration.baseURL)
         var accumulated = ""
         for try await line in bytes.lines {
             try Task.checkCancellation()

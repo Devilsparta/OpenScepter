@@ -293,7 +293,7 @@ public final class MouthpieceService {
 
     public init(
         configuration: MouthpieceConfiguration,
-        session: URLSession = .shared
+        session: URLSession = LLMConnectionPool.sharedSession
     ) {
         self.configuration = configuration
         self.session = session
@@ -342,6 +342,7 @@ public final class MouthpieceService {
             )
         }
 
+        LLMConnectionPrewarmer.shared.recordActiveTraffic(for: configuration.baseURL)
         var accumulated = ""
         for try await line in bytes.lines {
             try Task.checkCancellation()

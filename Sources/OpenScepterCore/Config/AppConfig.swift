@@ -329,6 +329,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var llmBaseURL: String
     public var llmModel: String
     public var llmDisableThinking: Bool
+    public var llmPrewarmEnabled: Bool
     public var llmTemperature: Double
     public var prompts: MouthpiecePrompts
 
@@ -383,6 +384,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         llmBaseURL: String = "https://api.deepseek.com",
         llmModel: String = "deepseek-chat",
         llmDisableThinking: Bool = true,
+        llmPrewarmEnabled: Bool = true,
         llmTemperature: Double = 0.2,
         prompts: MouthpiecePrompts = MouthpiecePrompts(),
         autoSelectAllEnabled: Bool = true,
@@ -429,6 +431,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.llmBaseURL = llmBaseURL
         self.llmModel = llmModel
         self.llmDisableThinking = llmDisableThinking
+        self.llmPrewarmEnabled = llmPrewarmEnabled
         self.llmTemperature = llmTemperature
         self.prompts = prompts
         self.autoSelectAllEnabled = autoSelectAllEnabled
@@ -498,6 +501,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? d.llmBaseURL
         self.llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? d.llmModel
         self.llmDisableThinking = try c.decodeIfPresent(Bool.self, forKey: .llmDisableThinking) ?? d.llmDisableThinking
+        self.llmPrewarmEnabled = try c.decodeIfPresent(Bool.self, forKey: .llmPrewarmEnabled) ?? true
         self.llmTemperature = try c.decodeIfPresent(Double.self, forKey: .llmTemperature) ?? d.llmTemperature
         self.prompts = try c.decodeIfPresent(MouthpiecePrompts.self, forKey: .prompts) ?? d.prompts
         self.autoSelectAllEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSelectAllEnabled) ?? d.autoSelectAllEnabled

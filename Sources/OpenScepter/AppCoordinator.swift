@@ -1126,7 +1126,16 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
+    private func prewarmLLMConnectionIfNeeded() {
+        guard configStore.config.llmPrewarmEnabled else { return }
+        LLMConnectionPrewarmer.shared.prewarmIfNeeded(
+            baseURL: configStore.config.llmBaseURL,
+            apiKey: configStore.credentials.llmAPIKey
+        )
+    }
+
     private func beginPreRoll() {
+        prewarmLLMConnectionIfNeeded()
         audioSessionGeneration &+= 1
         telemetryMonitor.setVoiceSleepInhibit(active: true)
         let activeDev = deviceManager.activeDevice
@@ -1435,6 +1444,9 @@ public final class AppCoordinator: ObservableObject {
                 initialMatchedSkill: matchedSkill
             )
         }
+        if dictationSkillSelector?.effectiveSkillForFinish != nil {
+            prewarmLLMConnectionIfNeeded()
+        }
         activeDictationHUDMeta = (
             partialText: "",
             keyName: keyName,
@@ -1739,6 +1751,7 @@ public final class AppCoordinator: ObservableObject {
         includePreRoll: Bool = true,
         sourceKeyCode: UInt16? = nil
     ) {
+        prewarmLLMConnectionIfNeeded()
         if isSkillPreselectActive {
             clearSkillPreselectState()
         }

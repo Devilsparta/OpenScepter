@@ -40,12 +40,10 @@ jobs:
             TAG_NAME="${RAW_TAG}"
           fi
           VERSION="${TAG_NAME#v}"
-          BUILD_NUMBER="$(git rev-list --count HEAD 2>/dev/null || echo 12)"
 
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
-          echo "Resolved TAG_NAME=${TAG_NAME}, VERSION=${VERSION}, BUILD_NUMBER=${BUILD_NUMBER}"
+          echo "Resolved TAG_NAME=${TAG_NAME}, VERSION=${VERSION}"
 
       - name: Print Swift toolchain version
         run: |
@@ -59,7 +57,6 @@ jobs:
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APP_VERSION: ${{ steps.meta.outputs.version }}
-          APP_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: |
           SIGN_ID="${APPLE_SIGNING_IDENTITY:-"-"}"
           CODESIGN_IDENTITY="${SIGN_ID}" ./scripts/bundle-app.sh

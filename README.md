@@ -19,6 +19,11 @@
 
 ## 核心特性
 
+- **v1.4.1 按键预热大模型连接（0 Token）**
+  - 按下 A 键或键盘语音快捷键开始预录时，OpenScepter 在后台向配置的模型接口发送无请求体的 `HEAD`。预热不携带 API Key、音频或提示词，不调用模型推理。未填写 API Key 时跳过预热。
+  - 智能嘴替与技能改写共用一个持久的 `URLSession`。服务端支持 HTTP/2 且连接仍可用时，松手后可复用录音期间建立的 TLS 连接，减少握手等待。实际效果取决于网络与服务端的连接策略。
+  - 同一协议、主机和端口的预热请求不会并发重复发送。收到 HTTP 响应头（包括 401、404、405）或流式请求成功后，15 秒内跳过重复预热。探测超时为 4 秒，失败不影响录音。
+
 - **v1.4.0 独立「🌐 全局技能（所有应用默认兜底）」+ 内置第 8 个普通技能「温柔伴侣（女友专属）」**：
   - **4 级技能生效优先级**：`长按 C 临时预选 > 当前应用专属技能 > 🌐 全局技能（默认开启） > 原话直出`。平时直接按住 A 说话，未命中特定 App 技能时自动走「🌐 全局技能」执行去口癖/改口整理、同音上下文纠错、句内口头指令并叠加全局个人偏好规则；内置极短句智能免打扰阈值（纯短语如“好的/收到” 0ms 直出，含“嗯/不对/翻译”等口癖改口词的短句仍精准触发整理），并在「场景技能」页左侧置顶提供 4 张专属配置卡与实时试炼场；
   - **内置普通场景技能 #8「温柔伴侣」（`gentle_partner`）**：排在 `职场即时消息` 之后，默认加入长按 C 键快捷切换环且关闭短句跳过保护（哪怕 4 字短句如“随便你吧”也完整润色为温和耐心、自然松弛的高情商回复，拒绝油腻土味与客服腔）；老版本 `config.json` 升级时自动无损插入且 100% 保留既有自定义技能规则。
@@ -156,7 +161,8 @@ swift test
    - 或者切换为 **macOS 原生语音识别（免 Key 兜底）** 直接体验。
 3. **配置智能嘴替（DeepSeek-Chat）**：
    - 切换至 **智能嘴替** 标签页，填入你的 API Key（默认 `https://api.deepseek.com`，模型 `deepseek-chat`，默认关闭深度思考 `thinking: disabled`，旧版 `deepseek-flash` 配置自动平滑迁移）；
-   - 点击 **测试嘴替模型连接** 查看响应延迟（ms）。
+   - **按键时零成本预热连接**（`llmPrewarmEnabled`）默认开启，旧版配置升级后也会开启。即使最后只使用原声听写，按键时也可能发出预热请求。如需避免提前联网，可关闭此开关。
+   - 点击 **测试嘴替模型连接** 查看响应延迟（ms）。手动测试会发送真实推理请求，可能产生 Token 费用。
 
 > **安全与本地凭证说明**：为避免 ad-hoc 本地签名重编译后频繁弹出 macOS 钥匙串授权窗口，OpenScepter 将敏感 API Key/Token 以严格的 `0600`（仅当前用户可读写）权限保存在 `~/Library/Application Support/OpenScepter/credentials.json`，非敏感配置保存在同目录 `config.json`。代码仓库中不包含任何真实密钥。
 
@@ -185,7 +191,9 @@ OpenScepter/
 │   │   │   ├── VolcengineProtocol.swift # 火山 V3 二进制帧编解码
 │   │   │   ├── VolcengineBigModelASR.swift
 │   │   │   └── AppleNativeASR.swift     # SFSpeechRecognizer 免 Key 兜底
-│   │   ├── LLM/MouthpieceService.swift  # DeepSeek-Flash 非思考流式嘴替引擎
+│   │   ├── LLM/
+│   │   │   ├── LLMConnectionPrewarmer.swift # 共享连接池与按键预热
+│   │   │   └── MouthpieceService.swift  # DeepSeek-Chat 非思考流式嘴替引擎
 │   │   └── Bridge/FocusTextBridge.swift # AX 选区读取、Antigravity 自动全选与无损写回
 │   └── OpenScepter/                     # 菜单栏主程序
 │       ├── main.swift
