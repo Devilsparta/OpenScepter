@@ -180,12 +180,16 @@ struct ArcWheelCarouselView: View {
     var body: some View {
         let entries = visibleEntries
         let hoveredIndex = entries.first { $0.id == hoveredEntryID }?.index
+        let drum = ConcentricDrumLayout(
+            count: viewModel.currentItemCount, scrollPosition: viewModel.scrollPosition,
+            entrance: viewModel.entranceProgress, boundaryBump: viewModel.boundaryBumpOffset
+        )
         ZStack {
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture { viewModel.dismiss() }
 
-            arcGuideRail(hoveredIndex: hoveredIndex)
+            ConcentricScaleArc(drum: drum, side: viewModel.expandSide, hoveredIndex: hoveredIndex)
 
             // 2. Top minimal mode badge pill (pure single-mode indicator, zero tabs)
             VStack {
@@ -199,7 +203,7 @@ struct ArcWheelCarouselView: View {
             if viewModel.currentItemCount == 0 {
                 emptyArcCard
             } else {
-                arcCardsLayer(entries)
+                arcCardsLayer(entries, drum: drum)
             }
         }
         .frame(width: SwitcherLayout.panelSize.width, height: SwitcherLayout.panelSize.height)
@@ -218,21 +222,6 @@ struct ArcWheelCarouselView: View {
                 pulseRunningGlow = true
             }
         }
-    }
-
-    private func arcGuideRail(hoveredIndex: Int?) -> some View {
-        let layout = VernierScaleLayout(count: viewModel.currentItemCount)
-        let position = viewModel.scrollPosition
-        return VernierScaleAxis(
-            layout: layout,
-            side: viewModel.expandSide,
-            scrollPosition: position,
-            boundaryBump: viewModel.boundaryBumpOffset,
-            previewOffset: layout.previewOffset(scrollPosition: position, hoveredIndex: hoveredIndex)
-        )
-        .animation(.spring(response: 0.22, dampingFraction: 0.82), value: hoveredIndex)
-        .opacity(viewModel.entranceProgress)
-        .allowsHitTesting(false)
     }
 
     // MARK: - Minimal Top Mode Badge
@@ -296,11 +285,11 @@ struct ArcWheelCarouselView: View {
         }
     }
 
-    private func arcCardsLayer(_ entries: [ArcCarouselEntry]) -> some View {
+    private func arcCardsLayer(_ entries: [ArcCarouselEntry], drum: ConcentricDrumLayout) -> some View {
         let isRight = (viewModel.expandSide == .right)
         let tuckSign: CGFloat = isRight ? -1.0 : 1.0
-        let entrance = viewModel.entranceProgress
-        let fan = 0.28 + 0.72 * entrance
+        let entrance = drum.entrance
+        let fan = drum.fan
         let padding = SwitcherLayout.shadowPadding
         let hinge = padding / (cardWidth + 2 * padding)
         let anchor = UnitPoint(x: isRight ? hinge : 1 - hinge, y: 0.5)
@@ -308,12 +297,12 @@ struct ArcWheelCarouselView: View {
 
         return ZStack {
             ForEach(entries) { entry in
-                let u = Double(entry.index) - viewModel.scrollPosition
+                let u = Double(entry.index) - drum.scrollPosition
                 let absU = abs(u)
-                let theta = max(-1.28, min(1.28, u * 0.35))
+                let theta = drum.angle(at: Double(entry.index))
 
                 // 3D cylindrical drum projection
-                let dy = CGFloat(sin(theta) * 214.0 * fan + viewModel.boundaryBumpOffset)
+                let dy = drum.offset(at: Double(entry.index), radius: ConcentricDrumLayout.cardRadius)
                 let arcDepth = (1.0 - cos(theta)) * 126.0
                 // Ease the outer cards into a 32 pt tuck so they never cover the ruler.
                 let tuck = 32 * (1 - exp(-arcDepth / 32)) * fan
