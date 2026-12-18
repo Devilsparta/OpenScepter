@@ -444,6 +444,16 @@ struct KeyBindingPageView: View {
                 }
             }
         }
+
+        if control == .wheel && configStore.config.reverseNormalWheelDirection {
+            let active = configStore.config.shouldReverseNormalWheel
+            Label(active ? "自然方向已开启" : "自然方向已暂停", systemImage: "arrow.up.arrow.down")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(active ? OSTheme.brandOrangeDeep : OSTheme.inkSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(active ? OSTheme.brandOrangeSoftBg : OSTheme.cardSubtleBg, in: Capsule())
+        }
     }
 
     @ViewBuilder
@@ -678,42 +688,7 @@ struct KeyBindingPageView: View {
 
                     if ctrl != .touch {
                         if ctrl == .wheel {
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "dial.medium.fill")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(OSTheme.brandOrange)
-                                    Text("滚轮步进与方向")
-                                        .font(.system(size: 12.5, weight: .bold))
-                                        .foregroundStyle(OSTheme.inkPrimary)
-                                }
-
-                                Text("硬件 HID 1:1 刻度直连：滚轮每拨动 1 格严格切换 1 个会话/窗口（自动免疫系统滚轮加速度）")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(OSTheme.inkSecondary)
-                                    .lineSpacing(2.5)
-                                    .fixedSize(horizontal: false, vertical: true)
-
-                                Toggle("反转切换面板滚轮方向", isOn: Binding(
-                                    get: { configStore.config.reverseSwitcherWheelDirection },
-                                    set: { newValue in
-                                        configStore.update { $0.reverseSwitcherWheelDirection = newValue }
-                                        coordinator.applyConfiguration()
-                                    }
-                                ))
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                                .tint(OSTheme.brandOrange)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(OSTheme.inkPrimary)
-                            }
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
-                            )
+                            WheelDirectionCard(configStore: configStore, applyConfiguration: coordinator.applyConfiguration)
                         }
 
                         if ctrl == .keyB || ctrl == .keyC {
@@ -1232,5 +1207,62 @@ struct KeyBindingPageView: View {
             drawerControl = nil
         }
         resetCameraToken = UUID()
+    }
+}
+
+struct WheelDirectionCard: View {
+    @ObservedObject var configStore: ConfigStore
+    let applyConfiguration: () -> Void
+
+    private func preference(_ keyPath: WritableKeyPath<AppConfig, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { configStore.config[keyPath: keyPath] },
+            set: { value in
+                configStore.update { $0[keyPath: keyPath] = value }
+                applyConfiguration()
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "dial.medium.fill")
+                    .foregroundStyle(OSTheme.brandOrange)
+                Text("滚轮步进与方向")
+            }
+            .font(.system(size: 12.5, weight: .bold))
+            Toggle(isOn: preference(\.reverseNormalWheelDirection)) {
+                Text("自然滚动方向（反转日常上下滚轮）")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            detail("日常浏览网页、代码与对话时反转物理滚轮上下滚动方向（符合 macOS 自然方向直觉，不影响触控板双指滑动）")
+            Divider().overlay(OSTheme.cardBorder)
+            Toggle(isOn: preference(\.reverseSwitcherWheelDirection)) {
+                Text("反转切换面板滚轮方向")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            detail("切换面板内，硬件滚轮每拨动 1 格切换 1 个会话或窗口，不受系统滚轮加速度影响。")
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .tint(OSTheme.brandOrange)
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(OSTheme.inkPrimary)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func detail(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundStyle(OSTheme.inkSecondary)
+            .lineSpacing(2.5)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

@@ -84,7 +84,8 @@ public final class AppCoordinator: ObservableObject {
     private let switcherLock = NSLock()
     private var _isSwitcherActiveFlag: Bool = false
     private var _isHIDTelemetryConnectedFlag: Bool = false
-    private var _reverseWheelDirectionFlag: Bool = false
+    private var _reverseSwitcherWheelDirectionFlag = false
+    private var _reverseNormalWheelDirectionFlag = false
     private var _isHardwareDictationChordActiveFlag: Bool = false
     private var _isSkillPreselectActiveFlag: Bool = false
     private var scrollQuantizer = SwitcherScrollQuantizer()
@@ -192,7 +193,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func applyConfiguration() {
         let cfg = configStore.config
-        setReverseWheelDirectionFlag(cfg.reverseSwitcherWheelDirection)
+        setWheelDirectionFlags(cfg)
         deviceManager.preferredKeyword = cfg.preferredMicrophoneKeyword
         deviceManager.manuallySelectedUID = cfg.selectedMicrophoneUID
 
@@ -512,10 +513,8 @@ public final class AppCoordinator: ObservableObject {
             .store(in: &cancellables)
 
         configStore.$config
-            .map(\.reverseSwitcherWheelDirection)
-            .removeDuplicates()
-            .sink { [weak self] reversed in
-                self?.setReverseWheelDirectionFlag(reversed)
+            .sink { [weak self] config in
+                self?.setWheelDirectionFlags(config)
             }
             .store(in: &cancellables)
 
@@ -581,6 +580,11 @@ public final class AppCoordinator: ObservableObject {
             self?.getSwitcherActiveFlag() ?? false
         }
 
+        hotkeyInterceptor.isReverseNormalWheelEnabled = { [weak self] in
+            guard let self else { return false }
+            return self.switcherLock.withLock { self._reverseNormalWheelDirectionFlag }
+        }
+
         hotkeyInterceptor.onSwitcherScrollEvent = { [weak self] delta, isContinuous, scrollPhase, momentumPhase in
             self?.handleSwitcherScrollEvent(
                 delta: delta,
@@ -628,10 +632,11 @@ public final class AppCoordinator: ObservableObject {
         return v
     }
 
-    private func setReverseWheelDirectionFlag(_ reversed: Bool) {
-        switcherLock.lock()
-        _reverseWheelDirectionFlag = reversed
-        switcherLock.unlock()
+    private func setWheelDirectionFlags(_ config: AppConfig) {
+        switcherLock.withLock {
+            _reverseSwitcherWheelDirectionFlag = config.reverseSwitcherWheelDirection
+            _reverseNormalWheelDirectionFlag = config.shouldReverseNormalWheel
+        }
     }
 
     private func refreshHardwareDictationChordFlag() {
@@ -714,7 +719,7 @@ public final class AppCoordinator: ObservableObject {
         let now = CFAbsoluteTimeGetCurrent()
 
         switcherLock.lock()
-        let reversed = _reverseWheelDirectionFlag
+        let reversed = _reverseSwitcherWheelDirectionFlag
         let effectiveStep = scrollQuantizer.handleHIDWheelStep(
             rawStep,
             now: now,
@@ -738,7 +743,7 @@ public final class AppCoordinator: ObservableObject {
         let now = CFAbsoluteTimeGetCurrent()
 
         switcherLock.lock()
-        let reversed = _reverseWheelDirectionFlag
+        let reversed = _reverseSwitcherWheelDirectionFlag
         let stepDelta = scrollQuantizer.handleCGScrollEvent(
             delta: delta,
             isContinuous: isContinuous,

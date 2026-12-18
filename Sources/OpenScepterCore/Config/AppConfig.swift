@@ -349,8 +349,14 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var aiSessionSwitcherShortcut: CustomKeyShortcut?
     public var windowSwitcherShortcut: CustomKeyShortcut?
 
-    // v1.2.0 Switcher wheel direction preference
+    // Ordinary discrete scrolling and the switcher have independent direction preferences.
     public var reverseSwitcherWheelDirection: Bool
+    public var reverseNormalWheelDirection: Bool
+    public var didMigrateV144NormalWheelNaturalDirection: Bool
+
+    public var shouldReverseNormalWheel: Bool {
+        isEnabled && !standaloneKeyboardMode && reverseNormalWheelDirection
+    }
 
     // v1.3.0 One-time migration upgrading buttonC.longPress (.none -> .skillQuickPicker)
     public var didMigrateButtonCLongPressSkillPicker: Bool
@@ -399,6 +405,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
         windowSwitcherShortcut: CustomKeyShortcut? = nil,
         reverseSwitcherWheelDirection: Bool = false,
+        reverseNormalWheelDirection: Bool = true,
+        didMigrateV144NormalWheelNaturalDirection: Bool = true,
         didMigrateButtonCLongPressSkillPicker: Bool = true,
         globalSkillEnabled: Bool = true,
         globalSkillSystemPrompt: String = VoiceSkill.defaultGlobalSkillSystemPrompt,
@@ -447,6 +455,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.aiSessionSwitcherShortcut = aiSessionSwitcherShortcut
         self.windowSwitcherShortcut = windowSwitcherShortcut
         self.reverseSwitcherWheelDirection = reverseSwitcherWheelDirection
+        self.reverseNormalWheelDirection = reverseNormalWheelDirection
+        self.didMigrateV144NormalWheelNaturalDirection = didMigrateV144NormalWheelNaturalDirection
         self.didMigrateButtonCLongPressSkillPicker = didMigrateButtonCLongPressSkillPicker
         self.globalSkillEnabled = globalSkillEnabled
         self.globalSkillSystemPrompt = globalSkillSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -532,6 +542,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.aiSessionSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .aiSessionSwitcherShortcut)
         self.windowSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .windowSwitcherShortcut)
         self.reverseSwitcherWheelDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseSwitcherWheelDirection) ?? false
+        let migratedWheel = try c.decodeIfPresent(Bool.self, forKey: .didMigrateV144NormalWheelNaturalDirection) ?? false
+        // A saved preference wins even when it predates the migration marker.
+        self.reverseNormalWheelDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseNormalWheelDirection)
+            ?? (migratedWheel ? d.reverseNormalWheelDirection : true)
+        self.didMigrateV144NormalWheelNaturalDirection = true
         self.globalSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSkillEnabled) ?? true
         let decodedGlobalPrompt = try c.decodeIfPresent(String.self, forKey: .globalSkillSystemPrompt) ?? ""
         self.globalSkillSystemPrompt = decodedGlobalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -695,7 +710,8 @@ public final class ConfigStore: ObservableObject {
             if let rawJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                ((rawJSON["didMigrateButtonCLongPressSkillPicker"] as? Bool) != true
                    || (rawJSON["didMigrateV140GlobalAndGentleSkill"] as? Bool) != true
-                   || (rawJSON["didMigrateV142DeepSeekFlashModel"] as? Bool) != true) {
+                   || (rawJSON["didMigrateV142DeepSeekFlashModel"] as? Bool) != true
+                   || (rawJSON["didMigrateV144NormalWheelNaturalDirection"] as? Bool) != true) {
                 didMigrate = true
             }
             // Smooth migration from v0.1/v0.2 legacy keyword to match real hardware "WhisPrompt Mic Stream".

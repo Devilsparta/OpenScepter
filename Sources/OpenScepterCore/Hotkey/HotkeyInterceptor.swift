@@ -2,8 +2,7 @@ import ApplicationServices
 import Cocoa
 import Foundation
 
-/// Tag stamped onto synthetic CGEvent instances produced by OpenScepter (e.g., ⌘A / ⌘C / ⌘V)
-/// so the global event tap never confuses our own synthetic shortcuts with hardware input.
+/// Marks synthesized shortcuts and already-reversed scroll events to prevent reprocessing.
 public enum OpenScepterEventTag {
     public static let userDataValue: Int64 = 0x4F53_4350 // "OSCP"
 }
@@ -16,7 +15,7 @@ public enum AccessibilityStatus: Equatable, Sendable {
 /// Global macOS HID CGEventTap wrapper driving `HotkeyStateMachine`, single-modifier triggers
 /// (e.g. Right Option 61 / Right Command 54) with combo-key anti-conflict guard, global Switcher
 /// keyboard shortcuts, shortcut recording, keyboard-channel fallback for F17–F20, and
-/// zero-overhead scroll-wheel interception while the Switcher overlay is visible.
+/// independent scroll-wheel handling for ordinary apps and the switcher.
 public final class HotkeyInterceptor: ObservableObject {
     @Published public private(set) var accessibilityStatus: AccessibilityStatus = .denied
     @Published public private(set) var isTapRunning: Bool = false
@@ -61,6 +60,8 @@ public final class HotkeyInterceptor: ObservableObject {
 
     /// Switcher overlay hooks: checked with zero allocations on every `.scrollWheel` event.
     public var isSwitcherActive: (() -> Bool)?
+    /// Reads the cached preference only when the switcher is closed.
+    public var isReverseNormalWheelEnabled: (() -> Bool)?
     /// Receives vertical scroll wheel delta when the Switcher overlay is visible (legacy 2-arg hook).
     public var onSwitcherScrollDelta: ((Double, Bool) -> Void)?
     /// Receives full scroll event metadata `(delta, isContinuous, scrollPhase, momentumPhase)` while Switcher is visible.
@@ -245,12 +246,12 @@ public final class HotkeyInterceptor: ObservableObject {
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: mask,
-            callback: { proxy, type, event, userInfo in
+            callback: { _, type, event, userInfo in
                 guard let userInfo else {
                     return Unmanaged.passUnretained(event)
                 }
                 let interceptor = Unmanaged<HotkeyInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
-                return interceptor.handleCGEvent(proxy: proxy, type: type, event: event)
+                return interceptor.handleCGEvent(type: type, event: event)
             },
             userInfo: refcon
         ) else {
@@ -617,10 +618,45 @@ public final class HotkeyInterceptor: ObservableObject {
         }
     }
 
+    // MARK: - Ordinary discrete scrolling
+
+    private static let acceleratedAxis1 = CGEventField(rawValue: 176)
+    private static let rawAxis1 = CGEventField(rawValue: 178)
+
+    /// Mutate the original event in place. Do not repost, quantize, or touch horizontal scrolling.
+    @discardableResult
+    public static func invertDiscreteScrollWheelEventIfNeeded(_ event: CGEvent) -> Bool {
+        guard event.getIntegerValueField(.eventSourceUserData) != OpenScepterEventTag.userDataValue,
+              event.type == .scrollWheel,
+              event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0,
+              event.getIntegerValueField(.scrollWheelEventScrollPhase) == 0,
+              event.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0 else { return false }
+
+        // CoreGraphics recalculates finer deltas when setting the line delta.
+        // Snapshot every precision first, then restore them in coarse-to-fine order.
+        let lines = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+        let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        let points = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+        let accelerated = acceleratedAxis1.map { event.getDoubleValueField($0) } ?? 0
+        let raw = rawAxis1.map { event.getDoubleValueField($0) } ?? 0
+        guard lines != 0 || fixed != 0 || points != 0 || accelerated != 0 || raw != 0 else { return false }
+
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: -lines)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -fixed)
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: -points)
+        if let acceleratedAxis1, accelerated != 0 {
+            event.setDoubleValueField(acceleratedAxis1, value: -accelerated)
+        }
+        if let rawAxis1, raw != 0 {
+            event.setDoubleValueField(rawAxis1, value: -raw)
+        }
+        event.setIntegerValueField(.eventSourceUserData, value: OpenScepterEventTag.userDataValue)
+        return true
+    }
+
     // MARK: - CGEventTap Callback
 
-    private func handleCGEvent(
-        proxy: CGEventTapProxy,
+    func handleCGEvent(
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
@@ -632,9 +668,12 @@ public final class HotkeyInterceptor: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // Fast zero-overhead pass-through for scrollWheel when SwitcherPanel is hidden.
+        // The switcher must receive the original deltas and apply its own direction exactly once.
         if type == .scrollWheel {
             guard isSwitcherActive?() == true else {
+                if isEnabled && isReverseNormalWheelEnabled?() == true {
+                    Self.invertDiscreteScrollWheelEventIfNeeded(event)
+                }
                 return Unmanaged.passUnretained(event)
             }
             let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
