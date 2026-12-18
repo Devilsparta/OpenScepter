@@ -361,6 +361,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var globalSkillBypassShortUtterances: Bool
     public var globalSkillMinCharacterCount: Int
     public var didMigrateV140GlobalAndGentleSkill: Bool
+    public var didMigrateV142DeepSeekFlashModel: Bool
 
     public init(
         isEnabled: Bool = true,
@@ -382,7 +383,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         appleSpeechLocale: String = "zh-CN",
         customVocabulary: [String] = AppConfig.defaultBuiltInVocabulary,
         llmBaseURL: String = "https://api.deepseek.com",
-        llmModel: String = "deepseek-chat",
+        llmModel: String = "deepseek-flash",
         llmDisableThinking: Bool = true,
         llmPrewarmEnabled: Bool = true,
         llmTemperature: Double = 0.2,
@@ -403,7 +404,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         globalSkillSystemPrompt: String = VoiceSkill.defaultGlobalSkillSystemPrompt,
         globalSkillBypassShortUtterances: Bool = true,
         globalSkillMinCharacterCount: Int = 5,
-        didMigrateV140GlobalAndGentleSkill: Bool = true
+        didMigrateV140GlobalAndGentleSkill: Bool = true,
+        didMigrateV142DeepSeekFlashModel: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.triggerKeyCode = triggerKeyCode
@@ -453,6 +455,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.globalSkillBypassShortUtterances = globalSkillBypassShortUtterances
         self.globalSkillMinCharacterCount = min(30, max(2, globalSkillMinCharacterCount))
         self.didMigrateV140GlobalAndGentleSkill = didMigrateV140GlobalAndGentleSkill
+        self.didMigrateV142DeepSeekFlashModel = didMigrateV142DeepSeekFlashModel
     }
 
     public init(from decoder: Decoder) throws {
@@ -500,6 +503,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.customVocabulary = decodedVocab.isEmpty ? Self.defaultBuiltInVocabulary : decodedVocab
         self.llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? d.llmBaseURL
         self.llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? d.llmModel
+        let migratedFlash = try c.decodeIfPresent(Bool.self, forKey: .didMigrateV142DeepSeekFlashModel) ?? false
+        if !migratedFlash, llmBaseURL.lowercased().contains("api.deepseek.com"), llmModel == "deepseek-chat" {
+            self.llmModel = "deepseek-flash"
+        }
+        self.didMigrateV142DeepSeekFlashModel = true
         self.llmDisableThinking = try c.decodeIfPresent(Bool.self, forKey: .llmDisableThinking) ?? d.llmDisableThinking
         self.llmPrewarmEnabled = try c.decodeIfPresent(Bool.self, forKey: .llmPrewarmEnabled) ?? true
         self.llmTemperature = try c.decodeIfPresent(Double.self, forKey: .llmTemperature) ?? d.llmTemperature
@@ -686,18 +694,13 @@ public final class ConfigStore: ObservableObject {
            var decoded = try? decoder.decode(AppConfig.self, from: data) {
             if let rawJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                ((rawJSON["didMigrateButtonCLongPressSkillPicker"] as? Bool) != true
-                   || (rawJSON["didMigrateV140GlobalAndGentleSkill"] as? Bool) != true) {
+                   || (rawJSON["didMigrateV140GlobalAndGentleSkill"] as? Bool) != true
+                   || (rawJSON["didMigrateV142DeepSeekFlashModel"] as? Bool) != true) {
                 didMigrate = true
             }
             // Smooth migration from v0.1/v0.2 legacy keyword to match real hardware "WhisPrompt Mic Stream".
             if decoded.preferredMicrophoneKeyword == "WhisPrompt Microphone" {
                 decoded.preferredMicrophoneKeyword = "WhisPrompt"
-                didMigrate = true
-            }
-            // Smooth migration from v0.5 legacy deepseek-flash to DeepSeek-Chat (349ms non-thinking fast mode).
-            if decoded.llmBaseURL.localizedCaseInsensitiveContains("deepseek.com")
-                && decoded.llmModel.trimmingCharacters(in: .whitespacesAndNewlines) == "deepseek-flash" {
-                decoded.llmModel = "deepseek-chat"
                 didMigrate = true
             }
             // Smooth migration from v0.7.0 wheel default (single=aiSessionSwitcher, double=windowSwitcher, longPress=none)

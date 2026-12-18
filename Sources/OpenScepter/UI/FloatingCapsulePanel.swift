@@ -368,8 +368,8 @@ struct CapsuleHUDView: View {
                                 : "智能嘴替正在生成内容…"),
                         bodyText: streamingOutput,
                         footerHint: skillName != nil
-                            ? "DeepSeek-Chat 场景技能流式直出中…"
-                            : "DeepSeek-Chat 非思考流式直出中…",
+                            ? "DeepSeek-Flash 场景技能流式直出中…"
+                            : "DeepSeek-Flash 非思考流式直出中…",
                         isStreaming: true,
                         showCopyButton: false
                     )

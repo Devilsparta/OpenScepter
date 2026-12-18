@@ -30,6 +30,7 @@ public enum ProtocolV2GestureCommand: Equatable, Sendable {
     case startHoldMouthpiece(includePreRoll: Bool)
     case startTapMouthpiece(includePreRoll: Bool)
     case finishMouthpiece
+    case cancelMouthpiece
     case postDoubleTapSelectAll
     case postCompanionKey(keyCode: UInt16, command: Bool, option: Bool)
     /// v0.7.0 arbitrary keyboard shortcut with full modifier flags (`⌘ / ⌥ / ⌃ / ⇧`).
@@ -67,6 +68,18 @@ public final class ProtocolV2GestureRouter {
         preRollButton = nil
     }
 
+    /// Consume C before shortcut dispatch, including sessions started from the keyboard.
+    public func consumeMouthpieceCancel(
+        _ event: ScepterKeyGestureEvent,
+        menuBarState: MenuBarVisualState = .idle
+    ) -> ProtocolV2GestureCommand? {
+        guard event.button == .buttonC, event.gesture == .single,
+              activeOrigin == .tapMouthpiece || activeOrigin == .holdMouthpiece || menuBarState == .mouthpiece
+        else { return nil }
+        reset()
+        return .cancelMouthpiece
+    }
+
     /// Immediately promotes an armed dictation pre-roll into active `.holdDictation`
     /// when the user presses a chord companion button (C or B) before the 240-300ms hold threshold expires.
     /// Subsequent trailing `.longStart` from the same `activeButton` remains an idempotent no-op.
@@ -95,6 +108,7 @@ public final class ProtocolV2GestureRouter {
         event: ScepterKeyGestureEvent,
         bindings: [ScepterHardwareButton: ButtonGestureBindings]
     ) -> [ProtocolV2GestureCommand] {
+        if let cancel = consumeMouthpieceCancel(event) { return [cancel] }
         let buttonBindings = bindings[event.button] ?? ButtonGestureBindings()
 
         switch event.gesture {
@@ -304,6 +318,7 @@ public final class ProtocolV2GestureRouter {
         doubleTapAvoidanceEnabled: Bool,
         enableCompanionButtons: Bool
     ) -> [ProtocolV2GestureCommand] {
+        if let cancel = consumeMouthpieceCancel(event) { return [cancel] }
         // 1. Primary voice/mouthpiece button routing
         if event.button == primaryButton {
             switch event.gesture {

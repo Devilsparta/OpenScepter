@@ -17,11 +17,11 @@ public struct ForegroundAppInfo: Equatable, Sendable {
 public enum FocusCaptureScope: Equatable, Sendable {
     /// No existing text was extracted (empty input field -> Generate mode).
     case none
-    /// User explicitly highlighted a text selection (`kAXSelectedTextAttribute`).
+    /// User explicitly highlighted a text selection.
     case selection
     /// Entire draft was read directly via `kAXValueAttribute` with zero `⌘A` flash or clipboard mutation.
     case wholeField
-    /// Fallback `⌘A -> 50ms -> ⌘C` extraction when `AXValue` was unavailable.
+    /// Live draft copied with ⌘A + ⌘C. Re-select via keyboard before pasting.
     case selectAllCopy
 
     public var shouldReplaceWholeFieldOnWriteBack: Bool {
@@ -106,6 +106,29 @@ public final class FocusTextBridge {
     private static let axManualAccessibilityAttr = "AXManualAccessibility" as CFString
     private var appActivationObserver: NSObjectProtocol?
 
+    // MainActor methods can interleave at await points. A previous paste's delayed
+    // snapshot restore must never look like the next session's ⌘C response.
+    @MainActor private var clipboardBusy = false
+    @MainActor private var clipboardWaiters: [CheckedContinuation<Void, Never>] = []
+
+    @MainActor
+    private func acquireClipboard() async {
+        if clipboardBusy {
+            await withCheckedContinuation { clipboardWaiters.append($0) }
+        } else {
+            clipboardBusy = true
+        }
+    }
+
+    @MainActor
+    private func releaseClipboard() {
+        if clipboardWaiters.isEmpty {
+            clipboardBusy = false
+        } else {
+            clipboardWaiters.removeFirst().resume()
+        }
+    }
+
     public init() {}
 
     deinit {
@@ -173,110 +196,108 @@ public final class FocusTextBridge {
         return markers.contains { lower.contains($0) }
     }
 
-    /// Captures the foreground app metadata and source text for Intelligent Mouthpiece with 3-tier priority:
-    /// 1. Direct `kAXSelectedTextAttribute` (`.selection`) — zero side effects.
-    /// 2. Direct `kAXValueAttribute` on editable fields (`.wholeField`, excluding placeholder text) — zero `⌘A` flash, zero clipboard mutation.
-    /// 3. Fallback `⌘A -> 50ms -> ⌘C` (`.selectAllCopy`) ONLY when `AXValue` is unavailable AND app matches `autoSelectAllBundleIDs`.
+    /// Chromium can report the draft from before the previous paste until a keyboard event
+    /// refreshes its AX tree. An empty live copy must never resurrect that stale AXValue.
     @MainActor
     public func captureContextForMouthpiece(
         autoSelectAllEnabled: Bool,
         autoSelectAllBundleIDs: [String]
     ) async -> CapturedFocusContext {
         let app = currentForegroundApp()
-
-        // Prewarm target app's AX tree (crucial for Antigravity / VS Code / Cursor / Chromium).
         if prewarmAccessibility(for: app.processIdentifier) {
-            // Give Chromium a tiny 12ms beat to materialize focused AXTextArea if newly enabled.
-            try? await Task.sleep(nanoseconds: 12_000_000)
+            try? await Task.sleep(for: .milliseconds(12))
+        }
+        let empty = CapturedFocusContext(app: app, sourceText: nil, usedAutoSelectAll: false)
+        guard !Task.isCancelled, currentForegroundApp().processIdentifier == app.processIdentifier else {
+            return empty
         }
 
-        // Priority 1: Explicit user text selection via AXSelectedTextAttribute.
-        if let axSelected = readAXSelectedText(), !axSelected.isEmpty {
-            return CapturedFocusContext(
-                app: app,
-                sourceText: axSelected,
-                usedAutoSelectAll: false,
-                captureScope: .selection
-            )
-        }
+        let normalizedTargets = Set(autoSelectAllBundleIDs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty })
+        let isChromiumLike = Self.isElectronOrChromiumApp(bundleIdentifier: app.bundleIdentifier)
+            || normalizedTargets.contains(app.bundleIdentifier.lowercased())
 
-        // Priority 2: Zero-flash direct draft read via AXValueAttribute (excluding placeholder).
-        if let focusedElement = copyFocusedAXElement() {
-            let editable = isEditableAXElement(focusedElement)
-            if editable || autoSelectAllEnabled,
-               let draft = readNonPlaceholderAXValue(from: focusedElement),
-               !draft.isEmpty {
-                return CapturedFocusContext(
-                    app: app,
-                    sourceText: draft,
-                    usedAutoSelectAll: false,
-                    captureScope: .wholeField
+        if isChromiumLike && AXIsProcessTrusted() {
+            await acquireClipboard()
+            defer { releaseClipboard() }
+            guard !Task.isCancelled, currentForegroundApp().processIdentifier == app.processIdentifier else {
+                return empty
+            }
+            let hasSelection = currentSelectionLength() > 0
+            if hasSelection || autoSelectAllEnabled {
+                return await Self.captureLiveContext(
+                    app: app, hasSelection: hasSelection, pasteboard: .general,
+                    postKey: postKeyPress, readSelection: readAXSelectedText,
+                    isTargetActive: { self.currentForegroundApp().processIdentifier == app.processIdentifier }
                 )
             }
         }
 
-        // Priority 3: Fallback ⌘A -> 50ms -> ⌘C only when AXValue could not be read and app is whitelisted.
-        let normalizedTargets = Set(
-            autoSelectAllBundleIDs
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-        )
-        let shouldAutoSelectAll = autoSelectAllEnabled
-            && AXIsProcessTrusted()
-            && !app.bundleIdentifier.isEmpty
-            && normalizedTargets.contains(app.bundleIdentifier.lowercased())
-
-        guard shouldAutoSelectAll else {
+        // Native fields retain the zero-flash AX path. Allowlisted apps use live copy above.
+        if let selected = readAXSelectedText(), !selected.isEmpty {
+            return CapturedFocusContext(app: app, sourceText: selected, usedAutoSelectAll: false)
+        }
+        if let element = copyFocusedAXElement(),
+           isEditableAXElement(element) || autoSelectAllEnabled,
+           let draft = readNonPlaceholderAXValue(from: element) {
             return CapturedFocusContext(
-                app: app,
-                sourceText: nil,
-                usedAutoSelectAll: false,
-                captureScope: FocusCaptureScope.none
+                app: app, sourceText: draft, usedAutoSelectAll: false, captureScope: .wholeField
             )
         }
+        return empty
+    }
 
-        let pasteboard = NSPasteboard.general
-        let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
-        let initialChangeCount = pasteboard.changeCount
-
-        // Synthesize ⌘A -> wait 50ms -> synthesize ⌘C
-        postCommandKey(keyCode: KeyCodeNames.keyA)
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        postCommandKey(keyCode: KeyCodeNames.keyC)
-
-        // Poll pasteboard changeCount up to 140ms (14 * 10ms)
-        var capturedDraft: String?
-        for _ in 0..<14 {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-            if pasteboard.changeCount != initialChangeCount {
-                capturedDraft = pasteboard.string(forType: .string)
-                break
+    @MainActor
+    static func captureLiveContext(
+        app: ForegroundAppInfo,
+        hasSelection: Bool,
+        pasteboard: NSPasteboard,
+        postKey: (UInt16, CGEventFlags) -> Bool,
+        readSelection: () -> String?,
+        isTargetActive: () -> Bool
+    ) async -> CapturedFocusContext {
+        let empty = CapturedFocusContext(app: app, sourceText: nil, usedAutoSelectAll: false)
+        guard !Task.isCancelled, isTargetActive() else { return empty }
+        if !hasSelection {
+            guard postKey(KeyCodeNames.keyA, .maskCommand) else { return empty }
+            try? await Task.sleep(for: .milliseconds(75), tolerance: .zero)
+        }
+        guard isTargetActive() else { return empty }
+        defer {
+            if !hasSelection && Task.isCancelled && isTargetActive() {
+                _ = postKey(KeyCodeNames.rightArrow, [])
             }
         }
-
-        // Always restore original pasteboard contents losslessly.
-        snapshot.restore(to: pasteboard)
-
-        if let draft = capturedDraft, !draft.isEmpty {
-            return CapturedFocusContext(
-                app: app,
-                sourceText: draft,
-                usedAutoSelectAll: true,
-                captureScope: .selectAllCopy
-            )
+        guard !Task.isCancelled else { return empty }
+        let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
+        let before = pasteboard.changeCount
+        let sent = postKey(KeyCodeNames.keyC, .maskCommand)
+        if sent {
+            // Once ⌘C is posted, finish the clipboard transaction even if recording is cancelled.
+            let deadline = ContinuousClock.now + .milliseconds(hasSelection ? 280 : 320)
+            await Task { @MainActor in
+                while pasteboard.changeCount == before && ContinuousClock.now < deadline {
+                    let next = min(ContinuousClock.now + .milliseconds(10), deadline)
+                    try? await Task.sleep(until: next, tolerance: .zero, clock: .continuous)
+                }
+            }.value
         }
-        return CapturedFocusContext(
-            app: app,
-            sourceText: nil,
-            usedAutoSelectAll: false,
-            captureScope: FocusCaptureScope.none
-        )
+        let changed = pasteboard.changeCount != before
+        let copied = changed ? pasteboard.string(forType: .string) : nil
+        if changed { snapshot.restore(to: pasteboard) }
+        guard !Task.isCancelled, isTargetActive() else { return empty }
+
+        let text = hasSelection && !changed ? readSelection() : copied
+        guard let text, !text.isEmpty else { return empty }
+        if !hasSelection {
+            _ = postKey(KeyCodeNames.rightArrow, [])
+        }
+        return CapturedFocusContext(app: app, sourceText: text, usedAutoSelectAll: !hasSelection)
     }
 
     /// Writes `text` back into the currently focused input field:
-    /// - When `replaceWholeField == true` and current selection length is 0, selects the full field first
-    ///   (preferring `AXSelectedTextRange`, falling back to `⌘A` + 40ms) so the rewritten draft replaces
-    ///   the original text rather than appending at the caret.
+    /// - Live copies always need a fresh ⌘A. Only native drafts can rely on AX text lengths.
     /// - Posts `⌘V`, then runs `post_paste_verify` polling `AXValue` up to 900ms while respecting a
     ///   `guard_hold` minimum floor (420ms for Electron/Antigravity, 180ms for native apps) before
     ///   restoring `PasteboardSnapshot`.
@@ -284,8 +305,14 @@ public final class FocusTextBridge {
     public func writeBack(
         text: String,
         expectedTargetPID: pid_t? = nil,
-        replaceWholeField: Bool = false
+        replaceWholeField: Bool = false,
+        reselectViaKeyboard: Bool = false
     ) async -> WriteBackOutcome {
+        await acquireClipboard()
+        defer { releaseClipboard() }
+        guard !Task.isCancelled else {
+            return .requiresManualCopy(text: text, reason: "已取消自动输入")
+        }
         guard AXIsProcessTrusted() else {
             let pb = NSPasteboard.general
             pb.clearContents()
@@ -311,8 +338,7 @@ public final class FocusTextBridge {
         }
         if let expectedTargetPID,
            expectedTargetPID != 0,
-           currentApp.processIdentifier != expectedTargetPID,
-           currentApp.processIdentifier == 0 {
+           currentApp.processIdentifier != expectedTargetPID {
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
@@ -324,13 +350,13 @@ public final class FocusTextBridge {
 
         _ = prewarmAccessibility(for: currentApp.processIdentifier)
 
-        // When replacing a whole-field mouthpiece draft and nothing is currently selected,
-        // select all text in the focused field before pasting.
-        if replaceWholeField && currentSelectionLength() == 0 {
-            let selectedViaAX = selectWholeFieldViaAX()
-            if !selectedViaAX {
-                _ = postCommandKey(keyCode: KeyCodeNames.keyA)
-                try? await Task.sleep(nanoseconds: 40_000_000)
+        if replaceWholeField && (reselectViaKeyboard || (currentSelectionLength() == 0 && !selectWholeFieldViaAX())) {
+            guard postCommandKey(keyCode: KeyCodeNames.keyA) else {
+                return .requiresManualCopy(text: text, reason: "无法全选草稿，请手动复制结果。")
+            }
+            try? await Task.sleep(for: .milliseconds(reselectViaKeyboard ? 75 : 40))
+            guard !Task.isCancelled, currentForegroundApp().processIdentifier == currentApp.processIdentifier else {
+                return .requiresManualCopy(text: text, reason: "输入目标已变化，请手动复制结果。")
             }
         }
 
@@ -356,9 +382,10 @@ public final class FocusTextBridge {
                 reason: "合成粘贴事件失败，请点击下方按钮复制结果。"
             )
         }
+        let pasteChangeCount = pasteboard.changeCount
 
         // post_paste_verify + guard_hold clipboard protection
-        let isElectron = Self.isElectronOrChromiumApp(bundleIdentifier: currentApp.bundleIdentifier)
+        let isElectron = reselectViaKeyboard || Self.isElectronOrChromiumApp(bundleIdentifier: currentApp.bundleIdentifier)
         let minGuardHoldNs: UInt64 = isElectron ? 420_000_000 : 180_000_000
         let maxVerifyWaitNs: UInt64 = 900_000_000
         let pollStepNs: UInt64 = 25_000_000
@@ -369,6 +396,13 @@ public final class FocusTextBridge {
         while true {
             try? await Task.sleep(nanoseconds: pollStepNs)
             let elapsed = DispatchTime.now().uptimeNanoseconds - startNs
+            if Task.isCancelled {
+                // Give the target time to consume the already-posted paste without busy polling.
+                if elapsed < minGuardHoldNs {
+                    await Task { try? await Task.sleep(nanoseconds: minGuardHoldNs - elapsed) }.value
+                }
+                break
+            }
 
             if !pasteObserved, let currentValue = readFocusedAXValue() {
                 if let before = prePasteAXValue {
@@ -394,7 +428,9 @@ public final class FocusTextBridge {
             }
         }
 
-        snapshot.restore(to: pasteboard)
+        if pasteboard.changeCount == pasteChangeCount {
+            snapshot.restore(to: pasteboard)
+        }
         return .pastedAutomatically
     }
 
@@ -507,18 +543,18 @@ public final class FocusTextBridge {
 
     private func copyFocusedAXElement() -> AXUIElement? {
         guard AXIsProcessTrusted() else { return nil }
-        let systemWide = AXUIElementCreateSystemWide()
-        var focusedRef: CFTypeRef?
-        let focusErr = AXUIElementCopyAttributeValue(
-            systemWide,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedRef
-        )
-        guard focusErr == .success, let focusedElement = focusedRef else {
-            return nil
+        func focusedElement(in root: AXUIElement) -> AXUIElement? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return (value as! AXUIElement)
         }
-        // swiftlint:disable:next force_cast
-        return (focusedElement as! AXUIElement)
+
+        if let element = focusedElement(in: AXUIElementCreateSystemWide()) { return element }
+        // System-wide lookup can return kAXErrorCannotComplete (-25204) on macOS 26.5.
+        let pid = currentForegroundApp().processIdentifier
+        guard pid > 0 else { return nil }
+        return focusedElement(in: AXUIElementCreateApplication(pid))
     }
 
     private func readAXSelectedText() -> String? {

@@ -45,7 +45,7 @@ public struct MouthpieceConfiguration: Equatable, Sendable {
     public init(
         baseURL: String = "https://api.deepseek.com",
         apiKey: String,
-        model: String = "deepseek-chat",
+        model: String = "deepseek-flash",
         disableThinking: Bool = true,
         temperature: Double = 0.2,
         prompts: MouthpiecePrompts = MouthpiecePrompts()

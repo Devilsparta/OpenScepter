@@ -287,11 +287,11 @@ struct V060ArchitectureTests {
         }
     }
 
-    // MARK: - 5. DeepSeek-Chat Migration & FocusCaptureScope Helpers
+    // MARK: - 5. DeepSeek-Flash Migration & FocusCaptureScope Helpers
 
-    @Test("AppConfig defaults to deepseek-chat and ConfigStore migrates legacy deepseek-flash smoothly")
-    func configStoreMigratesDeepSeekFlashToChat() throws {
-        #expect(AppConfig().llmModel == "deepseek-chat")
+    @Test("AppConfig defaults to deepseek-flash and ConfigStore preserves existing Flash settings")
+    func configStorePreservesDeepSeekFlash() throws {
+        #expect(AppConfig().llmModel == "deepseek-flash")
 
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("OpenScepterLLMCheck-\(UUID().uuidString)", isDirectory: true)
@@ -308,11 +308,11 @@ struct V060ArchitectureTests {
         try legacyJSON.data(using: .utf8)!.write(to: tempDir.appendingPathComponent("config.json"))
 
         let store = ConfigStore(baseDirectory: tempDir)
-        #expect(store.config.llmModel == "deepseek-chat")
+        #expect(store.config.llmModel == "deepseek-flash")
         #expect(store.config.llmDisableThinking == true)
 
         let reloaded = ConfigStore(baseDirectory: tempDir)
-        #expect(reloaded.config.llmModel == "deepseek-chat")
+        #expect(reloaded.config.llmModel == "deepseek-flash")
     }
 
     @Test("FocusTextBridge detects Electron/Antigravity apps and whole-field replacement scopes")

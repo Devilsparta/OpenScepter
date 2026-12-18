@@ -831,6 +831,7 @@ public final class AppCoordinator: ObservableObject {
                         ScepterKeyGestureEvent(button: button, gesture: .double, sequence: seq, isSynthetic: true)
                     )
                 } else if self.switcherViewModel.isVisible
+                    || (button == .buttonC && self.menuBarState == .mouthpiece)
                     || self.configStore.config.bindings(for: button).double == .none {
                     self.handleProtocolV2Gesture(
                         ScepterKeyGestureEvent(button: button, gesture: .single, sequence: seq, isSynthetic: true)
@@ -882,6 +883,11 @@ public final class AppCoordinator: ObservableObject {
 
         let cfg = configStore.config
         guard cfg.isEnabled else { return }
+
+        if let cancel = v2GestureRouter.consumeMouthpieceCancel(event, menuBarState: menuBarState) {
+            executeV2Command(cancel, sourceKeyCode: keyCode)
+            return
+        }
 
         // 2. Closed-loop hardware control while SwitcherPanel is active
         if switcherViewModel.isVisible {
@@ -1004,6 +1010,11 @@ public final class AppCoordinator: ObservableObject {
 
         case .finishMouthpiece:
             finishMouthpieceSession()
+
+        case .cancelMouthpiece:
+            hotkeyInterceptor.notifySessionEndedExternally()
+            cancelActiveSession()
+            hudViewModel.presentation = .toast(message: "已取消智能嘴替")
 
         case .postDoubleTapSelectAll:
             if isSkillPreselectActive { dismissSkillPreselect() }
@@ -1285,6 +1296,11 @@ public final class AppCoordinator: ObservableObject {
 
     private func handleKeyboardChordCompanionKey(button: ScepterHardwareButton, gesture: ScepterHardwareGesture) {
         guard configStore.config.isEnabled, !switcherViewModel.isVisible else { return }
+
+        if menuBarState == .mouthpiece && button == .buttonC && gesture == .single {
+            executeV2Command(.cancelMouthpiece, sourceKeyCode: button.virtualKeyCode)
+            return
+        }
 
         let isDictationActive = (menuBarState == .dictation)
             || (v2GestureRouter.activeOrigin == .holdDictation)
@@ -1751,6 +1767,7 @@ public final class AppCoordinator: ObservableObject {
         includePreRoll: Bool = true,
         sourceKeyCode: UInt16? = nil
     ) {
+        activeCapturedContext = nil
         prewarmLLMConnectionIfNeeded()
         if isSkillPreselectActive {
             clearSkillPreselectState()
@@ -1758,6 +1775,7 @@ public final class AppCoordinator: ObservableObject {
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
         audioSessionGeneration &+= 1
+        let generation = audioSessionGeneration
         let sessionID = UUID()
         activeRecordingSessionID = sessionID
         menuBarState = .mouthpiece
@@ -1800,10 +1818,11 @@ public final class AppCoordinator: ObservableObject {
         }
 
         activeSessionTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.audioSessionGeneration == generation else { return }
 
             if !audioStartedImmediately {
                 let micGranted = await AudioCaptureService.requestMicrophonePermission()
+                guard !Task.isCancelled, self.audioSessionGeneration == generation else { return }
                 self.isMicrophoneAuthorized = micGranted
                 guard micGranted else {
                     self.abortWithError(AudioCaptureError.microphonePermissionDenied.localizedDescription)
@@ -1834,24 +1853,26 @@ public final class AppCoordinator: ObservableObject {
                 autoSelectAllEnabled: cfg.autoSelectAllEnabled,
                 autoSelectAllBundleIDs: cfg.autoSelectAllBundleIDs
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.audioSessionGeneration == generation else { return }
             self.activeCapturedContext = captured
             self.activeTargetApp = captured.app
             // Capture & lock focused input field rect after AX prewarm
             self.hudViewModel.anchorRect = self.focusBridge.queryFocusedElementScreenRect()
             let capturedCount = captured.sourceText?.count
 
-            self.hudViewModel.presentation = .mouthpieceRecording(
-                appName: captured.app.name,
-                captureScope: captured.captureScope,
-                capturedCharCount: capturedCount,
-                partialInstruction: "",
-                keyName: keyName,
-                isHoldMode: holdMode,
-                micLabel: badge.micLabel,
-                isHandsetMic: badge.isHandsetMic,
-                engineLabel: badge.engineLabel
-            )
+            if self.activeRecordingSessionID == sessionID {
+                self.hudViewModel.presentation = .mouthpieceRecording(
+                    appName: captured.app.name,
+                    captureScope: captured.captureScope,
+                    capturedCharCount: capturedCount,
+                    partialInstruction: "",
+                    keyName: keyName,
+                    isHoldMode: holdMode,
+                    micLabel: badge.micLabel,
+                    isHandsetMic: badge.isHandsetMic,
+                    engineLabel: badge.engineLabel
+                )
+            }
 
             do {
                 try await asr.startSession(
@@ -1887,7 +1908,7 @@ public final class AppCoordinator: ObservableObject {
                         }
                     }
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.audioSessionGeneration == generation else { return }
                 self.attachAudioSenderPipeline(stream: audioStream, to: asr)
             } catch {
                 if !Task.isCancelled && self.activeRecordingSessionID == sessionID {
@@ -1908,19 +1929,10 @@ public final class AppCoordinator: ObservableObject {
 
         let asr = activeASR
         activeASR = nil
-        let captured = activeCapturedContext ?? CapturedFocusContext(
-            app: focusBridge.currentForegroundApp(),
-            sourceText: nil,
-            usedAutoSelectAll: false,
-            captureScope: FocusCaptureScope.none
-        )
-        let targetPID = captured.app.processIdentifier
-        let capturedCount = captured.sourceText?.count
-        let shouldReplaceWholeField = captured.captureScope.shouldReplaceWholeFieldOnWriteBack
         let vocab = configStore.config.customVocabulary
 
         hudViewModel.presentation = .mouthpieceThinking(
-            capturedCharCount: capturedCount,
+            capturedCharCount: nil,
             streamingOutput: ""
         )
 
@@ -1931,6 +1943,7 @@ public final class AppCoordinator: ObservableObject {
                 try? await Task.sleep(nanoseconds: 110_000_000)
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else {
                     capturedContinuation?.finish()
+                    startupTask?.cancel()
                     return
                 }
                 self.audioCapture.stop(flushRemaining: true)
@@ -1938,13 +1951,32 @@ public final class AppCoordinator: ObservableObject {
                 self.audioFrameContinuation = nil
                 self.telemetryMonitor.setVoiceSleepInhibit(active: false)
 
-                await startupTask?.value
+                await withTaskCancellationHandler {
+                    await startupTask?.value
+                } onCancel: {
+                    startupTask?.cancel()
+                }
+                // A quick release can beat ⌘A + ⌘C. Only this generation may consume its draft.
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
+                let captured = self.activeCapturedContext
+                self.activeCapturedContext = nil
+                guard let captured else {
+                    self.abortWithError("未能获取本次输入上下文，请重试。")
+                    return
+                }
+                let capturedCount = captured.sourceText?.count
+                self.hudViewModel.presentation = .mouthpieceThinking(
+                    capturedCharCount: capturedCount,
+                    streamingOutput: ""
+                )
                 let pendingSender = self.audioSenderTask
                 self.audioSenderTask = nil
                 await pendingSender?.value
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
 
                 let rawInstruction = (try await asr?.finishSession() ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                 let instruction = VocabularyCorrector.apply(to: rawInstruction, vocabulary: vocab)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !instruction.isEmpty else {
@@ -1974,13 +2006,16 @@ public final class AppCoordinator: ObservableObject {
                 let service = MouthpieceService(configuration: llmConfig)
                 let rewritten = try await service.streamRewrite(context: context) { [weak self] partial in
                     Task { @MainActor [weak self] in
-                        self?.hudViewModel.presentation = .mouthpieceThinking(
+                        guard let self, self.audioSessionGeneration == drainGeneration,
+                              self.menuBarState == .processing else { return }
+                        self.hudViewModel.presentation = .mouthpieceThinking(
                             capturedCharCount: capturedCount,
                             streamingOutput: partial
                         )
                     }
                 }
 
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                 let newRecord = HistoryRecord(
                     kind: .mouthpiece,
                     appName: captured.app.name,
@@ -1996,13 +2031,16 @@ public final class AppCoordinator: ObservableObject {
 
                 await self.deliverTextToFocus(
                     rewritten,
-                    targetPID: targetPID,
-                    replaceWholeField: shouldReplaceWholeField
+                    targetPID: captured.app.processIdentifier,
+                    replaceWholeField: captured.captureScope.shouldReplaceWholeFieldOnWriteBack,
+                    reselectViaKeyboard: captured.captureScope == .selectAllCopy
                 )
             } catch is CancellationError {
+                guard self.audioSessionGeneration == drainGeneration else { return }
                 self.hudViewModel.presentation = .hidden
                 self.refreshIdleMenuBarState(forceExitActiveSession: true)
             } catch {
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                 self.abortWithError(error.localizedDescription)
             }
         }
@@ -2023,6 +2061,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func cancelActiveSession() {
         cancelPreRollTimeoutTimer()
+        activeCapturedContext = nil
         audioSessionGeneration &+= 1
         activeRecordingSessionID = nil
         dictationSkillSelector = nil
@@ -2052,13 +2091,16 @@ public final class AppCoordinator: ObservableObject {
         _ text: String,
         targetPID: pid_t?,
         replaceWholeField: Bool,
+        reselectViaKeyboard: Bool = false,
         successToastMessage: String? = nil
     ) async {
         let outcome = await focusBridge.writeBack(
             text: text,
             expectedTargetPID: targetPID,
-            replaceWholeField: replaceWholeField
+            replaceWholeField: replaceWholeField,
+            reselectViaKeyboard: reselectViaKeyboard
         )
+        guard !Task.isCancelled else { return }
         hudViewModel.resetWaveform()
         refreshIdleMenuBarState(forceExitActiveSession: true)
 
@@ -2073,6 +2115,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func abortWithError(_ message: String) {
         cancelPreRollTimeoutTimer()
+        activeCapturedContext = nil
         audioSessionGeneration &+= 1
         activeRecordingSessionID = nil
         dictationSkillSelector = nil

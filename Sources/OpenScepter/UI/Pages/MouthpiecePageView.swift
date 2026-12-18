@@ -25,7 +25,7 @@ struct MouthpiecePageView: View {
             VStack(alignment: .leading, spacing: 20) {
                 PageHeaderView(
                     title: "智能嘴替",
-                    subtitle: "配置 DeepSeek-Chat 极速非思考模型、AXManualAccessibility 无闪烁直读草稿与双模式 Prompt"
+                    subtitle: "配置 DeepSeek-Flash、实时草稿读取与双模式 Prompt"
                 )
 
                 llmConfigCard
@@ -51,10 +51,10 @@ struct MouthpiecePageView: View {
                         .frame(width: 30, height: 30)
                         .background(OSTheme.mouthpieceGradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("DeepSeek-Chat / OpenAI 兼容嘴替引擎")
+                        Text("DeepSeek-Flash / OpenAI 兼容嘴替引擎")
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(OSTheme.inkPrimary)
-                        Text("默认 deepseek-chat 非思考模式（~350ms 响应），自动忽略 reasoning_content，只输出可替换纯文本")
+                        Text("默认 deepseek-flash 非思考模式，自动忽略 reasoning_content，只输出可替换纯文本")
                             .font(.system(size: 11.5))
                             .foregroundStyle(OSTheme.inkSecondary)
                     }
@@ -71,10 +71,10 @@ struct MouthpiecePageView: View {
 
                 labeledRow("模型名称") {
                     HStack(spacing: 10) {
-                        PorcelainTextField("deepseek-chat", text: $configStore.config.llmModel, isMonospaced: true)
-                        Button("DeepSeek-Chat") {
+                        PorcelainTextField("deepseek-flash", text: $configStore.config.llmModel, isMonospaced: true)
+                        Button("DeepSeek-Flash") {
                             configStore.config.llmBaseURL = "https://api.deepseek.com"
-                            configStore.config.llmModel = "deepseek-chat"
+                            configStore.config.llmModel = "deepseek-flash"
                             coordinator.saveConfiguration()
                         }
                         .buttonStyle(CoralPillButtonStyle())
@@ -192,10 +192,10 @@ struct MouthpiecePageView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("无选区自动全选应用白名单")
+                        Text("无选区时自动读取全文")
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(OSTheme.inkPrimary)
-                        Text("在 Antigravity 等 Chromium 编辑器中未手动划词时，自动无损备份剪贴板并 ⌘A → ⌘C 捕获整框草稿")
+                        Text("适用于 Electron、Chromium 和下方添加的应用。复制草稿后收起全选高亮并恢复剪贴板。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(OSTheme.inkSecondary)
                     }

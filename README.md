@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-18181B.svg)](LICENSE)
 
 > **双模开源原生 macOS 语音效率与 AI 编程伴侣**（纯 Swift 5.10+ / SwiftPM，支持 macOS 14+ Apple Silicon）  
-> 既支持 **零外设纯键盘 + 任意麦克风（MacBook 内置麦 / AirPods）** 开箱即用，亦原生兼容驱动 **WhisPrompt USB 无线语音硬件**；接入 **火山引擎 · 豆包流式语音大模型 2.0（V3 SAUC）**、**DeepSeek-Chat 极速非思考智能嘴替**、**每日改词自进化词库**、**按应用挂载场景技能** 与 **跨 AI 工具弧形会话切换器**。
+> 既支持 **零外设纯键盘 + 任意麦克风（MacBook 内置麦 / AirPods）** 开箱即用，亦原生兼容驱动 **WhisPrompt USB 无线语音硬件**；接入 **火山引擎 · 豆包流式语音大模型 2.0（V3 SAUC）**、**DeepSeek-Flash 极速非思考智能嘴替**、**每日改词自进化词库**、**按应用挂载场景技能** 与 **跨 AI 工具弧形会话切换器**。
 
 ---
 
@@ -18,6 +18,11 @@
 ---
 
 ## 核心特性
+
+- **v1.4.2 智能嘴替读取最新草稿，按 C 安全取消**
+  - 在 Antigravity、VS Code、Cursor 等 Electron / Chromium 编辑器里连续改词或追加听写段落时，智能嘴替从编辑器实时复制文本，避免用上一次粘贴前的旧草稿覆盖新内容。快速结束录音也会等本次读取完成。
+  - 智能嘴替录音时单击 C 会取消录音并提示「已取消智能嘴替」，不会向输入框发送退格键。空闲时 C 仍按原有绑定执行。
+  - 默认模型改为 [DeepSeek-V4.1-Flash](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)（`deepseek-flash`）。首次升级时仅迁移 DeepSeek 官方接口的旧模型名 `deepseek-chat`，保留自定义模型及其他服务商的配置。后续手动修改模型名会被保留。
 
 - **v1.4.1 按键预热大模型连接（0 Token）**
   - 按下 A 键或键盘语音快捷键开始预录时，OpenScepter 在后台向配置的模型接口发送无请求体的 `HEAD`。预热不携带 API Key、音频或提示词，不调用模型推理。未填写 API Key 时跳过预热。
@@ -65,9 +70,11 @@
 - **DeepSeek-Flash 非思考智能嘴替**：
   - OpenAI Chat Completions 兼容流式客户端，默认 `deepseek-flash` 并顶层注入 `"thinking": {"type": "disabled"}`（同时忽略 `reasoning_content`），极速低延迟吐字；
   - 内置**有原文修改（Modify）**与**空框生成（Generate）**双模式保真 System Prompt（均可在设置页自定义与一键重置）。
-- **Antigravity 等 Chromium 输入框无选区增强 + 无损写回**：
-  - 读取 `AXSelectedTextAttribute`；当选区为空且前景应用命中列表（默认包含 `com.google.antigravity`）时，自动完整备份多 UTI 剪贴板 → 合成 `⌘A` → `40ms` → `⌘C` → 捕获整框草稿 → 还原剪贴板；
-  - 写回时备份原剪贴板 → 写入结果 → 合成 `⌘V` → `180ms` 后恢复原剪贴板；若权限不足或焦点丢失，顶部胶囊 HUD 保持悬停并提供「复制结果」按钮，绝不丢字。
+- **智能嘴替的选区与全文读取**
+  - Electron、Chromium 和「智能嘴替」页中额外添加的应用有选区时，只发送 `⌘C`。若 280 毫秒内剪贴板没有变化，尝试从辅助功能读取选区。
+  - 没有选区且开启「无选区时自动读取全文」时，发送 `⌘A`，等待 75 毫秒后发送 `⌘C`，最多等待 320 毫秒。复制到非空草稿后恢复剪贴板并用右方向键收起高亮，写回前重新全选。没有复制到文本时进入生成模式，不读取可能过期的 `AXValue`。
+  - 未加入列表的原生 macOS 应用仍优先通过辅助功能读取选区和草稿。关闭自动读取全文后，Chromium 无选区时也会使用原有的辅助功能读取方式。
+  - 复制前备份多种剪贴板格式。写回时先确认前台应用，再粘贴结果并等待宿主读取。若前台应用已切换，保留结果供手动粘贴。
 - **v0.9.0 嘴替改词每日自动总结入库 + 改良版「场景技能（Skills）」引擎**：
   - **嘴替改词记忆与每日自动总结（`VocabularyMemoryMiner` & `VocabularyMemoryStore`）**：0ms 本地确定性词级差异提取，内置双安全护栏（禁止单字替换自动扩展上下文短语如 `你有毒吗 => 你有读吗`、ASCII 词边界与相邻专有名词对齐如 `Melos CI => Melos CLI` 并联动加入豆包热词），结合 DeepSeek 每日自动总结（无 Key 自动降级本地统计）与待确认词条一键入库；
   - **改良版按应用挂载「场景技能（Skills）」引擎（`VoiceSkill` / `OfficialSkillsImporter` / `SkillRewriteService`）**：内置 7 大预设（职场即时消息、口述直译英文、AI 提示词、AI 编程指令、汇报周报、得体邮件、结构化笔记），支持只读无损迁移原版 WhisPrompt `skills.json`（保留自定义 `tone`、`global.rule` 与应用绑定）、**短句免打扰 0ms 直出保护**（默认 `< 10` 字日常短句直接上屏，翻译类默认关闭）、零丢字网络异常保底原话上屏，以及独立白瓷双栏「场景技能」配置页与内置实时技能试炼场。
@@ -84,7 +91,7 @@
 - **v0.6.0 系统性架构对齐与原厂级 WebGL2 3D 舞台重做**（详见 `docs/OFFICIAL_REVERSE_SPEC.md`）：
   - **Protocol v2 硬件手势状态机修复 + 无线麦克风防休眠 `voice_inhibit`**：`Report ID 0x04` 的 `.trigger (5)` 仅启动音频预录 `Pre-Roll`、发送 19 字节 `voice_inhibit (field=0x0A)` 唤醒无线 RF 麦并挂载 `2.0s` 孤儿超时保护，彻底解决长按不能输入与单击嘴替闪退；
   - **`AVCaptureSession` 音频采集引擎 + Stereo→Mono 混音 + `tanh` 软限幅数字增益 AGC**：通过 `AVCaptureDevice(uniqueID:)` 精确绑定 `WhisPrompt Mic Stream`，混合全部有效声道并对无线麦低电平（`~0.6% RMS`）施加 `4.8x` 平滑软限幅数字增益；
-  - **`AXManualAccessibility` 无闪烁直读草稿 + `post_paste_verify` / `guard_hold` 剪贴板守卫 + `deepseek-chat` 迁移**：切换应用自动预热 Antigravity / Electron 无障碍树，零 `⌘A` 闪烁直读 `AXValue` 草稿，写回前智能替换全文并守护剪贴板 `420ms~900ms`，HUD 嘴替胶囊提供直达「完成」与「取消」按钮；
+  - **辅助功能预热与剪贴板保护**。切换应用时预热 Antigravity / Electron 无障碍树。粘贴后等待编辑器处理输入，HUD 嘴替胶囊提供「完成」与「取消」按钮。
   - **100% 离线自包含 WebGL2 原厂级 3D 舞台 + 双模本地 CAD `.glb` 加载器**：运行期按需通过 macOS `Compression`（Brotli）内存直读本机官方 10 部件 CAD `.glb`（未安装时无缝回退程序化 10 部件倒角网格，Git 仓库零官方模型字节），完整复刻 3/4 阶 Toon 工业着色、黑屏/AG 玻璃冷高光 Shader、2048×2048 PCF 软阴影、ACESFilmic 色调映射、4 套原厂配色斜向流光换肤、9 自由度指数弹簧与 60fps 实时 3D 锚点投影。
 - **v0.5 工业美学巅峰升级（1:1 赛博切角棱面 3D 机身 + 无边框全画布折线舞台 + 右侧滑出抽屉）**：
   - 全局通透 `#F4F5F7` 开放式画布 + 左侧 `184pt` 独立悬浮纯白大圆角胶囊侧边栏（`/OpenScepter_` 橙黑等宽字标、纯炭黑 `#1A1A1D` 选中态胶囊、底部像素机器人实时状态 Popover 与极简工具钮）；
@@ -159,8 +166,8 @@ swift test
    - 打开菜单栏图标 → **偏好设置… → 语音识别**；
    - 选择 **火山引擎 · 豆包流式语音 2.0**，填入你在火山引擎控制台申请的 `AppID`（`X-Api-App-Key`）、`Access Token`（`X-Api-Access-Key`）以及对应 `Resource ID`（默认 `volc.seedasr.sauc.duration`），点击 **测试 ASR 连接** 验证；
    - 或者切换为 **macOS 原生语音识别（免 Key 兜底）** 直接体验。
-3. **配置智能嘴替（DeepSeek-Chat）**：
-   - 切换至 **智能嘴替** 标签页，填入你的 API Key（默认 `https://api.deepseek.com`，模型 `deepseek-chat`，默认关闭深度思考 `thinking: disabled`，旧版 `deepseek-flash` 配置自动平滑迁移）；
+3. **配置智能嘴替（DeepSeek-Flash）**：
+   - 切换至 **智能嘴替** 标签页，填入你的 API Key（默认 `https://api.deepseek.com`，模型 `deepseek-flash`，默认关闭深度思考 `thinking: disabled`）；
    - **按键时零成本预热连接**（`llmPrewarmEnabled`）默认开启，旧版配置升级后也会开启。即使最后只使用原声听写，按键时也可能发出预热请求。如需避免提前联网，可关闭此开关。
    - 点击 **测试嘴替模型连接** 查看响应延迟（ms）。手动测试会发送真实推理请求，可能产生 Token 费用。
 
@@ -193,7 +200,7 @@ OpenScepter/
 │   │   │   └── AppleNativeASR.swift     # SFSpeechRecognizer 免 Key 兜底
 │   │   ├── LLM/
 │   │   │   ├── LLMConnectionPrewarmer.swift # 共享连接池与按键预热
-│   │   │   └── MouthpieceService.swift  # DeepSeek-Chat 非思考流式嘴替引擎
+│   │   │   └── MouthpieceService.swift  # DeepSeek-Flash 非思考流式嘴替引擎
 │   │   └── Bridge/FocusTextBridge.swift # AX 选区读取、Antigravity 自动全选与无损写回
 │   └── OpenScepter/                     # 菜单栏主程序
 │       ├── main.swift
