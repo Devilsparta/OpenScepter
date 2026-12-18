@@ -1319,7 +1319,8 @@ public final class AppCoordinator: ObservableObject {
 
         let effectiveEngineLabel: String
         if !isManual, let autoSkill = selector?.confirmedOption.skill {
-            effectiveEngineLabel = "\(meta.baseEngineLabel) · ⚡\(autoSkill.name)"
+            let badgePrefix = autoSkill.isGlobalSkill ? "🌐" : "⚡"
+            effectiveEngineLabel = "\(meta.baseEngineLabel) · \(badgePrefix)\(autoSkill.name)"
         } else {
             effectiveEngineLabel = meta.baseEngineLabel
         }
@@ -1654,10 +1655,11 @@ public final class AppCoordinator: ObservableObject {
                     return
                 }
 
+                let skillThinkingLabel = skill.isGlobalSkill ? "🌐 \(skill.name)" : skill.name
                 self.hudViewModel.presentation = .mouthpieceThinking(
                     capturedCharCount: finalText.count,
                     streamingOutput: "",
-                    skillName: skill.name
+                    skillName: skillThinkingLabel
                 )
 
                 let llmConfig = MouthpieceConfiguration(
@@ -1683,7 +1685,7 @@ public final class AppCoordinator: ObservableObject {
                             self?.hudViewModel.presentation = .mouthpieceThinking(
                                 capturedCharCount: finalText.count,
                                 streamingOutput: partial,
-                                skillName: skill.name
+                                skillName: skillThinkingLabel
                             )
                         }
                     }
@@ -1698,11 +1700,12 @@ public final class AppCoordinator: ObservableObject {
                         )
                     )
 
+                    let toastIcon = skill.isGlobalSkill ? "🌐" : "⚡"
                     await self.deliverTextToFocus(
                         rewritten,
                         targetPID: targetApp.processIdentifier,
                         replaceWholeField: false,
-                        successToastMessage: "⚡ \(skill.name) 已上屏（\(rewritten.count) 字）"
+                        successToastMessage: "\(toastIcon) \(skill.name) 已上屏（\(rewritten.count) 字）"
                     )
                 } catch is CancellationError {
                     self.hudViewModel.presentation = .hidden

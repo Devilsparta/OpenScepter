@@ -31,12 +31,15 @@ struct SkillsPageView: View {
         self.configStore = coordinator.configStore
     }
 
+    private var isGlobalSkillSelected: Bool {
+        selectedSkillID == nil || selectedSkillID == VoiceSkill.globalSkillID
+    }
+
     private var selectedSkillIndex: Int? {
-        guard let id = selectedSkillID else {
-            return configStore.config.voiceSkills.isEmpty ? nil : 0
+        guard let id = selectedSkillID, id != VoiceSkill.globalSkillID else {
+            return nil
         }
         return configStore.config.voiceSkills.firstIndex { $0.id == id }
-            ?? (configStore.config.voiceSkills.isEmpty ? nil : 0)
     }
 
     var body: some View {
@@ -118,18 +121,97 @@ struct SkillsPageView: View {
         }
     }
 
-    // MARK: - Left Column: Skills List (250pt)
+    // MARK: - Left Column: Pinned Global Skill + Regular Skills List (250pt)
 
     private var leftSkillListColumn: some View {
         PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 10) {
             ScrollView {
-                VStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("默认全局兜底")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkMuted)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 2)
+
+                    globalSkillRowCard
+
+                    Divider()
+                        .overlay(OSTheme.cardBorder)
+                        .padding(.vertical, 4)
+
+                    Text("普通场景技能（App 绑定 / 长按 C 切换）")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkMuted)
+                        .padding(.horizontal, 8)
+
                     ForEach(configStore.config.voiceSkills.indices, id: \.self) { idx in
                         skillRowCard(index: idx)
                     }
                 }
                 .padding(2)
             }
+        }
+    }
+
+    private var globalSkillRowCard: some View {
+        let isSelected = isGlobalSkillSelected
+        let isEnabled = configStore.config.globalSkillEnabled
+
+        return HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? OSTheme.brandOrange : (isEnabled ? OSTheme.brandOrangeSoftBg : OSTheme.cardSubtleBg))
+                    .frame(width: 32, height: 32)
+                Image(systemName: "globe")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isSelected ? .white : (isEnabled ? OSTheme.brandOrange : OSTheme.inkSecondary))
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text("全局技能")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+                        .lineLimit(1)
+
+                    Text("默认兜底")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(isEnabled ? OSTheme.statusGreenText : OSTheme.inkMuted)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background((isEnabled ? OSTheme.statusGreenBg : OSTheme.cardSubtleBg), in: Capsule())
+                }
+
+                Text(isEnabled ? "所有应用默认生效" : "已关闭默认兜底")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isEnabled ? OSTheme.inkSecondary : OSTheme.inkMuted)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Toggle("", isOn: $configStore.config.globalSkillEnabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(OSTheme.brandOrange)
+                .onChange(of: configStore.config.globalSkillEnabled) { _, _ in
+                    coordinator.saveConfiguration()
+                }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(isSelected ? OSTheme.brandOrangeSoftBg.opacity(0.90) : OSTheme.cardSubtleBg.opacity(0.45))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(isSelected ? OSTheme.coralButtonBorder : OSTheme.cardBorder.opacity(0.6), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .onTapGesture {
+            selectedSkillID = VoiceSkill.globalSkillID
         }
     }
 
@@ -221,18 +303,29 @@ struct SkillsPageView: View {
         }
     }
 
-    // MARK: - Right Column: Selected Skill Editor + Live Playground
+    // MARK: - Right Column: Global Skill / Selected Skill Editor + Live Playground
 
     @ViewBuilder
     private var rightSkillDetailColumn: some View {
-        if let idx = selectedSkillIndex, configStore.config.voiceSkills.indices.contains(idx) {
+        if isGlobalSkillSelected {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    globalSkillIdentityCard
+                    globalExtraRuleCard
+                    globalShortUtteranceCard
+                    globalPromptEditorCard
+                    liveSkillPlaygroundCard(skill: VoiceSkill.makeGlobalSkill(from: configStore.config))
+                }
+                .padding(.bottom, 8)
+            }
+        } else if let idx = selectedSkillIndex, configStore.config.voiceSkills.indices.contains(idx) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     skillIdentityCard(index: idx)
                     boundAppsCard(index: idx)
                     shortUtteranceProtectionCard(index: idx)
                     promptEditorCard(index: idx)
-                    liveSkillPlaygroundCard(index: idx)
+                    liveSkillPlaygroundCard(skill: configStore.config.voiceSkills[idx])
                 }
                 .padding(.bottom, 8)
             }
@@ -247,6 +340,254 @@ struct SkillsPageView: View {
                         .foregroundStyle(OSTheme.inkSecondary)
                 }
                 .frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    // MARK: - Global Skill Dedicated 4 Cards
+
+    private var globalSkillIdentityCard: some View {
+        PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(OSTheme.brandOrangeSoftBg)
+                            .frame(width: 38, height: 38)
+                        Image(systemName: "globe")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(OSTheme.brandOrange)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("🌐 全局技能（所有应用默认生效）")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(OSTheme.inkPrimary)
+                        }
+                        Text("未绑定专属应用技能且未长按 C 临时切技能时，自动对口述内容去口癖改口、同音纠错并执行句内口头指令")
+                            .font(.system(size: 12))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 10) {
+                        Toggle(configStore.config.globalSkillEnabled ? "已开启" : "已关闭", isOn: $configStore.config.globalSkillEnabled)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                            .tint(OSTheme.brandOrange)
+                            .onChange(of: configStore.config.globalSkillEnabled) { _, _ in
+                                coordinator.saveConfiguration()
+                            }
+
+                        Button("恢复默认模板") {
+                            configStore.config.globalSkillSystemPrompt = VoiceSkill.defaultGlobalSkillSystemPrompt
+                            configStore.config.globalSkillBypassShortUtterances = true
+                            configStore.config.globalSkillMinCharacterCount = 5
+                            coordinator.saveConfiguration()
+                        }
+                        .buttonStyle(CoralPillButtonStyle())
+                    }
+                }
+
+                // 4-tier priority strip
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.right.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(OSTheme.brandOrange)
+                    Text("生效优先级：")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkSecondary)
+                    Text("长按 C 临时预选  ›  当前应用专属技能  ›  🌐 全局技能  ›  原话直出")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(OSTheme.brandOrangeDeep)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(OSTheme.warmHintBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(OSTheme.coralButtonBorder.opacity(0.8), lineWidth: 0.9)
+                )
+            }
+        }
+    }
+
+    private static let quickGlobalRulePresets: [(label: String, rule: String)] = [
+        ("+ 中英文间加空格", "中文与英文单词或数字之间保留一个半角空格。"),
+        ("+ 数字统一用阿拉伯数字", "时间、金额、数量等统一优先使用阿拉伯数字表示。"),
+        ("+ 去除多余语气词", "精简句中多余的语气助词，使表达更简洁利落。")
+    ]
+
+    private var globalExtraRuleCard: some View {
+        PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: "slider.horizontal.3")
+                        .foregroundStyle(OSTheme.brandOrange)
+                    Text("我的全局常驻处理规则")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+                    Spacer()
+                    Text("同时作用于全局技能与全部普通场景技能")
+                        .font(.system(size: 11))
+                        .foregroundStyle(OSTheme.inkMuted)
+                }
+
+                TextEditor(text: $configStore.config.globalSkillExtraRule)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                    .scrollContentBackground(.hidden)
+                    .padding(10)
+                    .frame(minHeight: 68, maxHeight: 104)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(OSTheme.cardSubtleBg)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
+                    )
+                    .onChange(of: configStore.config.globalSkillExtraRule) { _, _ in
+                        coordinator.saveConfiguration()
+                    }
+
+                HStack(spacing: 8) {
+                    Text("快捷追加：")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(OSTheme.inkSecondary)
+
+                    ForEach(Self.quickGlobalRulePresets, id: \.label) { preset in
+                        Button(preset.label) {
+                            let existing = configStore.config.globalSkillExtraRule.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if existing.contains(preset.rule) { return }
+                            configStore.config.globalSkillExtraRule = existing.isEmpty
+                                ? preset.rule
+                                : existing + "\n" + preset.rule
+                            coordinator.saveConfiguration()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(OSTheme.brandOrangeDeep)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(OSTheme.brandOrangeSoftBg, in: Capsule())
+                        .overlay(Capsule().strokeBorder(OSTheme.coralButtonBorder, lineWidth: 0.8))
+                    }
+                }
+            }
+        }
+    }
+
+    private var globalShortUtteranceCard: some View {
+        let bypassEnabled = configStore.config.globalSkillBypassShortUtterances
+        return PorcelainCard(
+            background: bypassEnabled ? OSTheme.warmHintBg : .white,
+            borderColor: bypassEnabled ? OSTheme.coralButtonBorder.opacity(0.85) : OSTheme.cardBorder,
+            padding: 18
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.shield.fill")
+                                .foregroundStyle(OSTheme.brandOrange)
+                            Text("极短句智能免打扰阈值（0ms）")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(OSTheme.inkPrimary)
+                        }
+                        Text("极短干净短语（如“好的/收到”）0ms 直出跳过；含口癖/改口词（如“嗯好的”“三点不对四点”）仍会触发整理。关闭此开关则每句话不论长短均走全局技能。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(OSTheme.inkSecondary)
+                    }
+
+                    Spacer()
+
+                    Toggle("", isOn: $configStore.config.globalSkillBypassShortUtterances)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(OSTheme.brandOrange)
+                        .onChange(of: configStore.config.globalSkillBypassShortUtterances) { _, _ in
+                            coordinator.saveConfiguration()
+                        }
+                }
+
+                if bypassEnabled {
+                    HStack(spacing: 12) {
+                        Text("极短直出阈值")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(OSTheme.inkSecondary)
+
+                        Slider(
+                            value: Binding(
+                                get: { Double(min(20, max(2, configStore.config.globalSkillMinCharacterCount))) },
+                                set: {
+                                    configStore.config.globalSkillMinCharacterCount = Int($0.rounded())
+                                    coordinator.saveConfiguration()
+                                }
+                            ),
+                            in: 2...20,
+                            step: 1
+                        )
+                        .tint(OSTheme.brandOrange)
+
+                        Stepper(
+                            value: Binding(
+                                get: { configStore.config.globalSkillMinCharacterCount },
+                                set: {
+                                    configStore.config.globalSkillMinCharacterCount = min(20, max(2, $0))
+                                    coordinator.saveConfiguration()
+                                }
+                            ),
+                            in: 2...20
+                        ) {
+                            Text("\(configStore.config.globalSkillMinCharacterCount) 字")
+                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(OSTheme.brandOrangeDeep)
+                                .frame(width: 44, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var globalPromptEditorCard: some View {
+        PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: "text.alignleft")
+                        .foregroundStyle(OSTheme.brandOrange)
+                    Text("全局技能核心 Prompt")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+                    Spacer()
+                    Text("自动保存 · 运行时自动附加防问答护栏、个人热词与常驻规则")
+                        .font(.system(size: 11))
+                        .foregroundStyle(OSTheme.inkMuted)
+                }
+
+                TextEditor(text: $configStore.config.globalSkillSystemPrompt)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                    .scrollContentBackground(.hidden)
+                    .padding(10)
+                    .frame(minHeight: 150, maxHeight: 200)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(OSTheme.cardSubtleBg)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
+                    )
+                    .onChange(of: configStore.config.globalSkillSystemPrompt) { _, _ in
+                        coordinator.saveConfiguration()
+                    }
             }
         }
     }
@@ -646,9 +987,8 @@ struct SkillsPageView: View {
         }
     }
 
-    // 5. Live Skill Playground Card
-    private func liveSkillPlaygroundCard(index: Int) -> some View {
-        let skill = configStore.config.voiceSkills[index]
+    // 5. Live Skill Playground Card (shared by Global Skill & regular VoiceSkills)
+    private func liveSkillPlaygroundCard(skill: VoiceSkill) -> some View {
         let trimmedInput = playgroundInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let wouldBypassInRealDictation = !trimmedInput.isEmpty
             && !SkillMatcher.shouldTriggerRewrite(skill: skill, transcript: trimmedInput)
@@ -733,7 +1073,7 @@ struct SkillsPageView: View {
                         .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("⚡ \(skill.name) 输出（\(playgroundOutput.count) 字）")
+                            Text("\(skill.isGlobalSkill ? "🌐" : "⚡") \(skill.name) 输出（\(playgroundOutput.count) 字）")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(OSTheme.brandOrangeDeep)
                             Text(playgroundOutput)
@@ -757,15 +1097,21 @@ struct SkillsPageView: View {
     // MARK: - Actions
 
     private func ensureInitialSelection() {
-        if selectedSkillID == nil, let first = configStore.config.voiceSkills.first {
-            selectedSkillID = first.id
+        if selectedSkillID == nil {
+            selectedSkillID = VoiceSkill.globalSkillID
         }
         resetPlaygroundForSelectedSkill()
     }
 
     private func resetPlaygroundForSelectedSkill() {
-        guard let idx = selectedSkillIndex, configStore.config.voiceSkills.indices.contains(idx) else { return }
-        let skill = configStore.config.voiceSkills[idx]
+        let skill: VoiceSkill
+        if isGlobalSkillSelected {
+            skill = VoiceSkill.makeGlobalSkill(from: configStore.config)
+        } else if let idx = selectedSkillIndex, configStore.config.voiceSkills.indices.contains(idx) {
+            skill = configStore.config.voiceSkills[idx]
+        } else {
+            return
+        }
         playgroundInput = VoiceSkill.sampleTestUtterance(for: skill)
         playgroundOutput = ""
         playgroundLatencyMs = nil
@@ -808,7 +1154,7 @@ struct SkillsPageView: View {
         guard configStore.config.voiceSkills.indices.contains(index) else { return }
         configStore.config.voiceSkills.remove(at: index)
         coordinator.saveConfiguration()
-        selectedSkillID = configStore.config.voiceSkills.first?.id
+        selectedSkillID = configStore.config.voiceSkills.first?.id ?? VoiceSkill.globalSkillID
     }
 
     private func addBoundApp(bundleID: String, name: String, toSkillAt index: Int) {

@@ -60,6 +60,41 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
         self.includeInQuickSwitch = includeInQuickSwitch
     }
 
+    public static let globalSkillID = "__global_skill__"
+    public static let globalSkillPresetID = "__global__"
+
+    public var isGlobalSkill: Bool {
+        id == Self.globalSkillID || presetID == Self.globalSkillPresetID
+    }
+
+    public static let defaultGlobalSkillSystemPrompt = """
+    你是全局日常口述整理器。将用户的语音转写整理为可直接发送或插入的干净文本，并严格遵守以下边界：
+    1. 清除口癖、口吃与自我改口：删去“嗯、啊、呃、那个、就是说、um, uh, like, you know”等无意义填充词、卡顿重复及说了一半推翻重来的半截话；遇到明确的口头自我纠正（如“下午三点不对四点开会”“发给老王哦不发给老李”），只保留修正后的最终说法。
+    2. 上下文同音与误听纠错：结合上下文语境与 <custom_vocabulary> 个人词库，修正明显的同音错别字、断句错误与语音识别误听专有名词。
+    3. 顺滑标点与语序，严守说话人原貌：补齐自然标点、理顺明显颠倒的口语语序；除此之外严格保持原话原貌——保持原语言与中英混排，保留说话人原有的用词风格、语气与句末语气助词（如“呢、吧、嘛、呀”，绝不误删），绝不擅自添加“请、您好”等客套话，绝不替未说完的话脑补下文，绝不遗漏或合并任何事项。
+    4. 句内口头文本指令直出：若同一句话的开头或结尾包含对本句自身的明确处理指令（例如“周末愉快，把这句话翻译成英文”“把下面这段话改得更正式一点：……”“……精简成一句话”），直接执行该指令并只输出处理后的最终文本，绝不残留指令字眼或前缀。
+    """
+
+    public static func makeGlobalSkill(from config: AppConfig) -> VoiceSkill {
+        let prompt = config.globalSkillSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultGlobalSkillSystemPrompt
+            : config.globalSkillSystemPrompt
+        return VoiceSkill(
+            id: globalSkillID,
+            presetID: globalSkillPresetID,
+            name: "全局技能",
+            subtitle: "所有应用默认生效 · 去口癖改口、同音纠错与句内口头指令",
+            iconName: "globe",
+            systemPrompt: prompt,
+            isEnabled: config.globalSkillEnabled,
+            boundApps: [],
+            bypassShortUtterances: config.globalSkillBypassShortUtterances,
+            minCharacterCountForRewrite: config.globalSkillMinCharacterCount,
+            importedFromOfficial: false,
+            includeInQuickSwitch: false
+        )
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
@@ -70,14 +105,14 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
         self.systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? ""
         self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
         self.boundApps = try c.decodeIfPresent([SkillBoundApp].self, forKey: .boundApps) ?? []
-        let defaultBypass = (self.presetID != "translate")
+        let defaultBypass = (self.presetID != "translate" && self.presetID != "gentle_partner")
         self.bypassShortUtterances = try c.decodeIfPresent(Bool.self, forKey: .bypassShortUtterances) ?? defaultBypass
         self.minCharacterCountForRewrite = max(2, try c.decodeIfPresent(Int.self, forKey: .minCharacterCountForRewrite) ?? 10)
         self.importedFromOfficial = try c.decodeIfPresent(Bool.self, forKey: .importedFromOfficial) ?? false
         self.includeInQuickSwitch = try c.decodeIfPresent(Bool.self, forKey: .includeInQuickSwitch) ?? true
     }
 
-    // MARK: - Built-in 7 High-Quality Presets
+    // MARK: - Built-in 8 High-Quality Presets
 
     public static let defaultPresets: [VoiceSkill] = [
         VoiceSkill(
@@ -98,6 +133,25 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
             boundApps: [],
             bypassShortUtterances: true,
             minCharacterCountForRewrite: 10
+        ),
+        VoiceSkill(
+            id: "gentle_partner",
+            presetID: "gentle_partner",
+            name: "温柔伴侣",
+            subtitle: "女友专属：去生硬不耐烦与反问说教，化为温和耐心、有回应感的自然语气",
+            iconName: "heart.text.square.fill",
+            systemPrompt: """
+            你是亲密关系高情商温柔表达润色器，专门帮用户把发给女朋友的口述原话改写得更加温和、耐心、体贴且自然真诚：
+            1. 消除生硬、敷衍、烦躁、讲大道理、推卸责任或反问质问的语气（例如把“我不是说了吗”“怎么又买”“随便你”“我在忙别烦我”转化为温和、耐心、站在她感受这边的正向表达）。
+            2. 先接住情绪再说事实：若原话是在解释忙碌、推迟或拒绝（如在开会、写代码、晚点回），先给一句自然的安抚或惦记，再温和说明具体情况或忙完找她的时间。
+            3. 保持真实男朋友日常微信聊天的自然松弛感：适度使用柔和自然的语气助词（如“呀、哈、啦、呢、好嘞”），严禁无中生有强加“宝贝、小仙女、公主”等原话未提及的油腻肉麻称呼，严禁写成生分的客服道歉信或书面公文。
+            4. 严守原话中的核心事实、时间、地点与真实意图，不编造未提及的承诺；哪怕原话只有短短几个字，也要润色为温暖柔和的一句话。只输出最终可直接发送的消息正文。
+            """,
+            isEnabled: false,
+            boundApps: [],
+            bypassShortUtterances: false,
+            minCharacterCountForRewrite: 4,
+            includeInQuickSwitch: true
         ),
         VoiceSkill(
             id: "translate",
@@ -208,9 +262,14 @@ public struct VoiceSkill: Identifiable, Codable, Equatable, Sendable {
     }
 
     public static func sampleTestUtterance(for skill: VoiceSkill) -> String {
+        if skill.isGlobalSkill {
+            return "嗯那个跟他说下午三点不对四点半开评审会，还有那个接口文档顺便发我一下"
+        }
         switch skill.presetID {
         case "workmsg":
             return "嗯那个你跟他说一下，就是今天下午三点半的评审会我可能会晚到十分钟，还有那个接口文档他写得太乱了让他顺便整理一下再发我"
+        case "gentle_partner":
+            return "我现在在改代码呢没空看手机，你刚才发的那个餐厅随便你定吧，别问我了等我忙完再说"
         case "translate":
             return "麻烦今天下班前把最新的版本部署到测试环境，顺便把回归测试结果同步在群里。"
         case "aiprompt":

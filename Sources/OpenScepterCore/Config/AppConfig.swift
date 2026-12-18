@@ -354,6 +354,13 @@ public struct AppConfig: Codable, Equatable, Sendable {
     // v1.3.0 One-time migration upgrading buttonC.longPress (.none -> .skillQuickPicker)
     public var didMigrateButtonCLongPressSkillPicker: Bool
 
+    // v1.4.0 Global fallback skill & Gentle Partner preset migration
+    public var globalSkillEnabled: Bool
+    public var globalSkillSystemPrompt: String
+    public var globalSkillBypassShortUtterances: Bool
+    public var globalSkillMinCharacterCount: Int
+    public var didMigrateV140GlobalAndGentleSkill: Bool
+
     public init(
         isEnabled: Bool = true,
         triggerKeyCode: UInt16 = 64, // F17
@@ -389,7 +396,12 @@ public struct AppConfig: Codable, Equatable, Sendable {
         aiSessionSwitcherShortcut: CustomKeyShortcut? = nil,
         windowSwitcherShortcut: CustomKeyShortcut? = nil,
         reverseSwitcherWheelDirection: Bool = false,
-        didMigrateButtonCLongPressSkillPicker: Bool = true
+        didMigrateButtonCLongPressSkillPicker: Bool = true,
+        globalSkillEnabled: Bool = true,
+        globalSkillSystemPrompt: String = VoiceSkill.defaultGlobalSkillSystemPrompt,
+        globalSkillBypassShortUtterances: Bool = true,
+        globalSkillMinCharacterCount: Int = 5,
+        didMigrateV140GlobalAndGentleSkill: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.triggerKeyCode = triggerKeyCode
@@ -431,6 +443,13 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.windowSwitcherShortcut = windowSwitcherShortcut
         self.reverseSwitcherWheelDirection = reverseSwitcherWheelDirection
         self.didMigrateButtonCLongPressSkillPicker = didMigrateButtonCLongPressSkillPicker
+        self.globalSkillEnabled = globalSkillEnabled
+        self.globalSkillSystemPrompt = globalSkillSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? VoiceSkill.defaultGlobalSkillSystemPrompt
+            : globalSkillSystemPrompt
+        self.globalSkillBypassShortUtterances = globalSkillBypassShortUtterances
+        self.globalSkillMinCharacterCount = min(30, max(2, globalSkillMinCharacterCount))
+        self.didMigrateV140GlobalAndGentleSkill = didMigrateV140GlobalAndGentleSkill
     }
 
     public init(from decoder: Decoder) throws {
@@ -486,13 +505,29 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.autoDailyVocabSummaryEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoDailyVocabSummaryEnabled) ?? d.autoDailyVocabSummaryEnabled
         self.skillsGlobalEnabled = try c.decodeIfPresent(Bool.self, forKey: .skillsGlobalEnabled) ?? d.skillsGlobalEnabled
         self.globalSkillExtraRule = try c.decodeIfPresent(String.self, forKey: .globalSkillExtraRule) ?? d.globalSkillExtraRule
-        let decodedSkills = try c.decodeIfPresent([VoiceSkill].self, forKey: .voiceSkills) ?? []
-        self.voiceSkills = decodedSkills.isEmpty ? VoiceSkill.defaultPresets : decodedSkills
+        let decodedMigratedV140 = try c.decodeIfPresent(Bool.self, forKey: .didMigrateV140GlobalAndGentleSkill) ?? false
+        var decodedSkills = try c.decodeIfPresent([VoiceSkill].self, forKey: .voiceSkills) ?? []
+        if decodedSkills.isEmpty {
+            decodedSkills = VoiceSkill.defaultPresets
+        } else if !decodedMigratedV140,
+                  !decodedSkills.contains(where: { $0.presetID == "gentle_partner" || $0.id == "gentle_partner" }),
+                  let gentlePreset = VoiceSkill.defaultPreset(for: "gentle_partner") {
+            decodedSkills.insert(gentlePreset, at: min(1, decodedSkills.count))
+        }
+        self.voiceSkills = decodedSkills
         self.didImportOfficialSkills = try c.decodeIfPresent(Bool.self, forKey: .didImportOfficialSkills) ?? false
         self.standaloneKeyboardMode = try c.decodeIfPresent(Bool.self, forKey: .standaloneKeyboardMode) ?? false
         self.aiSessionSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .aiSessionSwitcherShortcut)
         self.windowSwitcherShortcut = try c.decodeIfPresent(CustomKeyShortcut.self, forKey: .windowSwitcherShortcut)
         self.reverseSwitcherWheelDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseSwitcherWheelDirection) ?? false
+        self.globalSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSkillEnabled) ?? true
+        let decodedGlobalPrompt = try c.decodeIfPresent(String.self, forKey: .globalSkillSystemPrompt) ?? ""
+        self.globalSkillSystemPrompt = decodedGlobalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? VoiceSkill.defaultGlobalSkillSystemPrompt
+            : decodedGlobalPrompt
+        self.globalSkillBypassShortUtterances = try c.decodeIfPresent(Bool.self, forKey: .globalSkillBypassShortUtterances) ?? true
+        self.globalSkillMinCharacterCount = min(30, max(2, try c.decodeIfPresent(Int.self, forKey: .globalSkillMinCharacterCount) ?? 5))
+        self.didMigrateV140GlobalAndGentleSkill = true
     }
 
     public static func defaultBindings(for button: ScepterHardwareButton) -> ButtonGestureBindings {
@@ -646,7 +681,8 @@ public final class ConfigStore: ObservableObject {
         if let data = try? Data(contentsOf: configFileURL),
            var decoded = try? decoder.decode(AppConfig.self, from: data) {
             if let rawJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               (rawJSON["didMigrateButtonCLongPressSkillPicker"] as? Bool) != true {
+               ((rawJSON["didMigrateButtonCLongPressSkillPicker"] as? Bool) != true
+                   || (rawJSON["didMigrateV140GlobalAndGentleSkill"] as? Bool) != true) {
                 didMigrate = true
             }
             // Smooth migration from v0.1/v0.2 legacy keyword to match real hardware "WhisPrompt Mic Stream".

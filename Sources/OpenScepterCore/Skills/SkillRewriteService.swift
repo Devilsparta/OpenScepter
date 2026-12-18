@@ -1,32 +1,50 @@
 import Foundation
 
-/// App-bound skill matcher with short-utterance 0ms bypass protection.
+/// 4-tier skill matcher (`C-preselect > App-bound regular skill > Global Skill fallback > raw dictation`)
+/// with smart short-utterance 0ms bypass protection.
 public enum SkillMatcher {
-    /// Returns the first enabled `VoiceSkill` bound (with `app.isEnabled == true`) to `bundleIdentifier`,
-    /// or `nil` if global skills are disabled or no matching enabled skill exists.
+    /// Short-utterance markers that indicate filler words, oral self-corrections, or inline commands
+    /// so Global Skill still cleans them up even below `globalSkillMinCharacterCount`.
+    public static let globalSkillShortTriggerMarkers: [String] = [
+        "嗯", "啊", "呃", "那个", "不对", "不是", "哦不", "翻译", "改成"
+    ]
+
+    /// Resolves the active automatic skill for `bundleIdentifier`:
+    /// 1. Returns `nil` when master switch `config.skillsGlobalEnabled == false`.
+    /// 2. Prioritizes the first enabled app-bound regular skill matching `bundleIdentifier`.
+    /// 3. Falls back to Global Skill (`🌐 全局技能`) when `config.globalSkillEnabled == true`.
+    /// 4. Otherwise returns `nil` (raw dictation).
     public static func matchedSkill(
         for bundleIdentifier: String?,
         in config: AppConfig
     ) -> VoiceSkill? {
-        guard config.skillsGlobalEnabled,
-              let bundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !bundleID.isEmpty else {
+        guard config.skillsGlobalEnabled else {
             return nil
         }
 
-        return config.voiceSkills.first { skill in
-            guard skill.isEnabled else { return false }
-            return skill.boundApps.contains { boundApp in
-                boundApp.isEnabled
-                    && boundApp.bundleIdentifier.caseInsensitiveCompare(bundleID) == .orderedSame
-            }
+        if let bundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundleID.isEmpty,
+           let appBound = config.voiceSkills.first(where: { skill in
+               guard skill.isEnabled else { return false }
+               return skill.boundApps.contains { boundApp in
+                   boundApp.isEnabled
+                       && boundApp.bundleIdentifier.caseInsensitiveCompare(bundleID) == .orderedSame
+               }
+           }) {
+            return appBound
         }
+
+        if config.globalSkillEnabled {
+            return VoiceSkill.makeGlobalSkill(from: config)
+        }
+        return nil
     }
 
     /// Evaluates short-utterance bypass protection:
     /// when `skill.bypassShortUtterances == true` and the trimmed transcript character count
-    /// is strictly less than `max(2, skill.minCharacterCountForRewrite)`, returns `false`
-    /// so casual short replies (e.g. "好的收到") bypass LLM at 0ms.
+    /// is strictly less than `max(2, skill.minCharacterCountForRewrite)`:
+    /// - For Global Skill, still triggers if the short utterance contains filler/self-correction/command markers;
+    /// - Otherwise returns `false` so clean casual short replies (e.g. "好的", "收到") bypass LLM at 0ms.
     public static func shouldTriggerRewrite(
         skill: VoiceSkill,
         transcript: String
@@ -36,6 +54,9 @@ public enum SkillMatcher {
         if skill.bypassShortUtterances {
             let threshold = max(2, skill.minCharacterCountForRewrite)
             if trimmed.count < threshold {
+                if skill.isGlobalSkill {
+                    return globalSkillShortTriggerMarkers.contains { trimmed.contains($0) }
+                }
                 return false
             }
         }

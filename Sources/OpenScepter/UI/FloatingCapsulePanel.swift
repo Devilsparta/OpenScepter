@@ -357,9 +357,12 @@ struct CapsuleHUDView: View {
                         mouthpieceThinkingCompactContent(capturedCharCount: capturedCharCount, skillName: skillName)
                     }
                 } else {
+                    let formattedSkillTitle: String? = skillName.map { name in
+                        (name.hasPrefix("🌐") || name.hasPrefix("⚡")) ? name : "⚡ \(name)"
+                    }
                     expandedPorcelainCard(
-                        statusPill: skillName != nil
-                            ? "⚡ \(skillName!) 正在整理…"
+                        statusPill: formattedSkillTitle != nil
+                            ? "\(formattedSkillTitle!) 正在整理…"
                             : (capturedCharCount != nil
                                 ? "智能嘴替正在改写（原文 \(capturedCharCount!) 字）"
                                 : "智能嘴替正在生成内容…"),
@@ -582,7 +585,7 @@ struct CapsuleHUDView: View {
                                 .font(.system(size: 9.5, weight: .bold))
                         }
                         if !pill.isRawDictation {
-                            Text("⚡")
+                            Text(pill.isGlobalSkill ? "🌐" : "⚡")
                                 .font(.system(size: 9.5))
                         }
                         Text(pill.title)
@@ -722,9 +725,12 @@ struct CapsuleHUDView: View {
             }
             .frame(width: 36, height: 36)
 
+            let formattedSkillTitle: String? = skillName.map { name in
+                (name.hasPrefix("🌐") || name.hasPrefix("⚡")) ? name : "⚡ \(name)"
+            }
             Text(
-                skillName != nil
-                    ? "⚡ \(skillName!) 正在整理…"
+                formattedSkillTitle != nil
+                    ? "\(formattedSkillTitle!) 正在整理…"
                     : (capturedCharCount != nil
                         ? "智能嘴替正在精准改写原文（\(capturedCharCount!) 字）…"
                         : "智能嘴替正在整理生成内容…")

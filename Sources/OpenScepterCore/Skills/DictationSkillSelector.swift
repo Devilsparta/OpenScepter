@@ -45,7 +45,7 @@ public enum QuickSkillOption: Equatable, Sendable {
         case .rawDictation:
             return "原话直出"
         case .skill(let skill):
-            return "⚡ \(skill.name)"
+            return skill.isGlobalSkill ? "🌐 \(skill.name)" : "⚡ \(skill.name)"
         }
     }
 }
@@ -55,6 +55,7 @@ public struct HUDQuickSkillPill: Identifiable, Equatable, Sendable {
     public let title: String
     public let iconName: String
     public let isRawDictation: Bool
+    public let isGlobalSkill: Bool
     public let isPreviewHighlighted: Bool
     public let isCurrentlyConfirmed: Bool
 
@@ -63,6 +64,7 @@ public struct HUDQuickSkillPill: Identifiable, Equatable, Sendable {
         title: String,
         iconName: String,
         isRawDictation: Bool,
+        isGlobalSkill: Bool = false,
         isPreviewHighlighted: Bool,
         isCurrentlyConfirmed: Bool
     ) {
@@ -70,6 +72,7 @@ public struct HUDQuickSkillPill: Identifiable, Equatable, Sendable {
         self.title = title
         self.iconName = iconName
         self.isRawDictation = isRawDictation
+        self.isGlobalSkill = isGlobalSkill
         self.isPreviewHighlighted = isPreviewHighlighted
         self.isCurrentlyConfirmed = isCurrentlyConfirmed
     }
@@ -176,7 +179,7 @@ public struct DictationSkillSelector: Equatable, Sendable {
             return confirmedOption.compactBadgeLabel
         }
         if let skill = confirmedOption.skill {
-            return "⚡ \(skill.name)"
+            return skill.isGlobalSkill ? "🌐 \(skill.name)" : "⚡ \(skill.name)"
         }
         return nil
     }
@@ -208,6 +211,7 @@ public struct DictationSkillSelector: Equatable, Sendable {
                 title: opt.displayName,
                 iconName: opt.iconName,
                 isRawDictation: (opt == .rawDictation),
+                isGlobalSkill: (opt.skill?.isGlobalSkill == true),
                 isPreviewHighlighted: (idx == pIdx),
                 isCurrentlyConfirmed: (opt == confirmedOption)
             )

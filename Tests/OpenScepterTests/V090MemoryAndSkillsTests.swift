@@ -275,9 +275,11 @@ struct V090MemoryAndSkillsTests {
     @Test("SkillMatcher matches by Bundle ID, skips disabled skills, and honors short-utterance bypass rules")
     func skillMatcherAndShortUtteranceBypass() throws {
         var config = AppConfig()
+        // Explicitly disable Global Skill fallback here to test pure per-app binding behavior.
+        config.globalSkillEnabled = false
 
-        // Default presets are all disabled, so nothing triggers out-of-the-box
-        #expect(config.voiceSkills.count == 7)
+        // Default presets (8 built-in regular skills) are all disabled, so nothing triggers out-of-the-box
+        #expect(config.voiceSkills.count == 8)
         #expect(config.voiceSkills.allSatisfy { !$0.isEnabled })
         #expect(SkillMatcher.matchedSkill(for: "com.dichat.desktop", in: config) == nil)
 
@@ -335,7 +337,7 @@ struct V090MemoryAndSkillsTests {
         #expect(decodedCfg.autoDailyVocabSummaryEnabled == true)
         #expect(decodedCfg.skillsGlobalEnabled == true)
         #expect(decodedCfg.globalSkillExtraRule == "")
-        #expect(decodedCfg.voiceSkills.count == 7)
+        #expect(decodedCfg.voiceSkills.count == 8)
         #expect(decodedCfg.didImportOfficialSkills == false)
 
         let legacyHistoryJSON = """
