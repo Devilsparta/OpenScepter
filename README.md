@@ -4,32 +4,132 @@
 [![Latest Release](https://img.shields.io/github/v/release/Devilsparta/OpenScepter?display_name=tag&color=F36D1C)](https://github.com/Devilsparta/OpenScepter/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-18181B.svg)](LICENSE)
 
-> **双模开源原生 macOS 语音效率与 AI 编程伴侣**（纯 Swift 5.10+ / SwiftPM，支持 macOS 14+ Apple Silicon）  
-> 既支持 **零外设纯键盘 + 任意麦克风（MacBook 内置麦 / AirPods）** 开箱即用，亦原生兼容驱动 **WhisPrompt USB 无线语音硬件**；接入 **火山引擎 · 豆包流式语音大模型 2.0（V3 SAUC）**、**DeepSeek-Flash 极速非思考智能嘴替**、**每日改词自进化词库**、**按应用挂载场景技能** 与 **跨 AI 工具弧形会话切换器**。
+**简体中文** ｜ [English](README.en.md)
+
+OpenScepter 是一款开源的 macOS 菜单栏工具，让你用语音输入、改稿，也能快速切换 AI 会话和应用窗口。
+
+> [!TIP]
+> **没有买手持硬件能用吗？完全能！**
+>
+> 没有接收器，直接用 **Mac 键盘 + 内置麦克风、AirPods 或外接麦克风**。插上 WhisPrompt 接收器，手持设备自动接管。出门拔掉接收器，又能用回键盘，不用手动切模式。
+
+## ✨ 一分钟看懂它能帮你省多少事
+
+- **按住说话，松手出字。** 配好 DeepSeek 等语言模型后，还能去掉多余的“嗯、啊、那个”，把边想边说的倒装句理顺。
+- **点一下，用嘴改稿。** 用「智能嘴替」对着空框说要求就能起草，选中一句说“改得客气点”就能改写。
+- **换个场合，换种说法。** 给同事发「职场即时消息」，给伴侣回消息用「温柔伴侣」，要发英文就选「口述直译英文」。
+- **回到刚才的 AI 对话。** 用一个快捷键或手持滚轮，就能在 Antigravity、Codex、Claude Code 的会话和 Cursor 窗口之间切换。
 
 ## 📖 快速入口与新手使用说明
 
-- **[📖 保姆级使用说明（5 分钟零基础上手指南）](docs/USER_GUIDE.md)** — 下载安装、开启权限、有无硬件的按键速查、常见问题排查，一篇看懂。
-- **[📦 下载 macOS 安装包（GitHub Releases）](https://github.com/Devilsparta/OpenScepter/releases/latest)** · Apple M 系列芯片，macOS 14 及以上。
-- **[🎙️ 火山引擎豆包语音开通图文教程](https://docs.volcengine.com/docs/doubao-voice/quick-start-old-console?lang=zh)** ｜ **[语音控制台直达](https://console.volcengine.com/speech/app)** ｜ [查看 AppID 和 Access Token](https://console.volcengine.com/speech/service/10038)
-- **[✨ DeepSeek API Key 获取直达](https://platform.deepseek.com/api_keys)** ｜ [官方中文入门指南](https://api-docs.deepseek.com/zh-cn/)
+- **[📖 保姆级使用说明（5 分钟零基础上手指南）](docs/USER_GUIDE.md)** ｜ [English User Guide](docs/USER_GUIDE.en.md)
+- **[📦 下载 macOS 安装包（GitHub Releases）](https://github.com/Devilsparta/OpenScepter/releases/latest)** · Apple M 系列芯片，macOS 14 及以上
+- [🎙️ 火山引擎豆包语音开通图文教程](https://docs.volcengine.com/docs/doubao-voice/quick-start-old-console?lang=zh) ｜ [语音控制台直达](https://console.volcengine.com/speech/app) ｜ [查看 AppID 和 Access Token](https://console.volcengine.com/speech/service/10038)
+- [✨ 获取 DeepSeek API Key](https://platform.deepseek.com/api_keys) ｜ [DeepSeek 中文入门指南](https://api-docs.deepseek.com/zh-cn/)
 
-> [!TIP]
-> **没有手持硬件或密钥也能试。** [授权后](docs/USER_GUIDE.md#permissions)，在「语音引擎」选「macOS 原生离线语音」，点进「首页」底部的演练框，按住右 `Option ⌥` 说话，松手看文字。[查看键盘速查表](docs/USER_GUIDE.md#keyboard) · [查看 WhisPrompt 速查表](docs/USER_GUIDE.md#hardware)
+**第一次用，免注册、免密钥试说**　[下载安装](docs/USER_GUIDE.md#install) → [打开权限](docs/USER_GUIDE.md#permissions) → [选免费的 Mac 语音](docs/USER_GUIDE.md#mac) → [试说第一句](docs/USER_GUIDE.md#practice)
 
----
+## 下载预编译安装包
 
-## 免责声明与商标说明（Disclaimer）
+1. 打开 [GitHub Releases 最新版](https://github.com/Devilsparta/OpenScepter/releases/latest)，在 **Assets** 下下载 `OpenScepter-v*-macos-arm64.dmg`。
+2. 双击打开 `.dmg`，将 `OpenScepter.app` 拖进「应用程序」，再从那里打开。遇到验证或损坏提示，先看[安装与弹窗处理](docs/USER_GUIDE.md#install)。
 
-1. **非官方独立开源项目**：`OpenScepter` 为社区独立开发的第三方开源软件（基于 MIT License），与 WhisPrompt 官方团队及其关联公司无任何隶属、合作、授权或背书关系。
-2. **商标归属与硬件互操作性**：文档与界面中提及的 `WhisPrompt`、`Antigravity`、`Claude Code`、`Codex`、`Cursor`、`火山引擎 / 豆包`、`DeepSeek` 等产品或品牌名称仅用于客观说明兼容性与接口互操作，相关商标与权益均归各自权利人所有。USB 通信仅对用户自有设备执行只读状态查询与按键监听，绝不涉及任何固件刷写或破坏性操作。
-3. **零专有资产与本地隐私安全**：本仓库不包含任何第三方闭源二进制或专有 3D 模型资产；所有 API 密钥（`0600` 权限）、语音历史与个人词库均 100% 存储在用户本地（`~/Library/Application Support/OpenScepter/`），无任何自有中转服务器或数据上报。
+## 首次使用配置指南
 
----
+1. **授权。** 点菜单栏 OpenScepter 图标 →「打开主控制台…」→「首页」，允许「麦克风」和「辅助功能」。连接 WhisPrompt 时再开「输入监控」。[查看权限步骤](docs/USER_GUIDE.md#permissions)
+2. **先试说。** 在「语音引擎」选「macOS 原生离线语音」。点进「首页」底部的演练沙盒，按住 [右 Option ⌥](docs/USER_GUIDE.md#keyboard) 或 [手持按键 A](docs/USER_GUIDE.md#hardware) 说话，松手看文字。首次使用按提示允许「语音识别」。
+3. **想去口癖、顺语序或改稿？** 在「智能嘴替」填入 DeepSeek 的 `API Key`，保留 `https://api.deepseek.com` 和 `deepseek-flash`，也可换用其他兼容 OpenAI 的接口。点「测试嘴替响应」，看到「连接正常」后点「保存配置」。测试会发出真实请求，可能计费。[查看模型设置](docs/USER_GUIDE.md#deepseek)
+4. **想用豆包识别？** 在「语音引擎」选「火山引擎 · 豆包流式大模型 2.0」，填入 `AppID` 和 `Access Token`，`Resource ID` 选「2.0 小时版」（`volc.seedasr.sauc.duration`）。点「测试语音连接」，成功后点「保存配置」。[查看开通步骤](docs/USER_GUIDE.md#doubao)
 
-## 核心特性
+密钥存放在本机 `~/Library/Application Support/OpenScepter/credentials.json`（权限 `0600`），普通配置在同目录的 `config.json`。填入模型密钥后，默认开启的「按键时零成本预热连接」可能在听写时提前联网，可在「智能嘴替」关闭。[了解语音与文字发往哪里](docs/USER_GUIDE.md#privacy)
 
-以下按版本倒序记录，旧版本的操作可能已变更。当前操作见 [v1.5.0 使用说明](docs/USER_GUIDE.md)。
+## 环境要求 & 从源码构建
+
+安装包适用于 **macOS 14.0 Sonoma 及以上、Apple 芯片**，无需 Xcode。源码使用 SwiftPM（Swift 5.10+），运行测试需要含 Swift Testing 的工具链，建议使用 Xcode 16 或更高版本。
+
+```bash
+git clone https://github.com/Devilsparta/OpenScepter.git
+cd OpenScepter
+swift test
+
+# 编译 Release、生成图标并签名，输出 dist/OpenScepter.app
+./scripts/bundle-app.sh
+
+# 可选，一键构建并安装到 /Applications/OpenScepter.app
+./scripts/install-local.sh
+```
+
+若 `xcode-select` 指向 Command Line Tools，可用 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test` 临时指定 Xcode。
+
+## 工程结构
+
+以下列出主要文件和目录。
+
+```text
+OpenScepter/
+├── Package.swift
+├── README.md                           # 中文项目首页
+├── README.en.md                        # 英文项目首页
+├── docs/
+│   ├── USER_GUIDE.md                   # 中文操作指南
+│   └── USER_GUIDE.en.md                # 英文操作指南
+├── scripts/
+│   ├── bundle-app.sh                    # 构建、生成 Info.plist 并签名
+│   ├── install-local.sh                 # 本机安装
+│   └── package-release.sh               # 打包 DMG、ZIP 与校验文件
+├── Sources/
+│   ├── OpenScepterCore/                 # 核心库（可独立单测）
+│   │   ├── Config/AppConfig.swift       # 配置模型与 0600 凭证持久化
+│   │   ├── Hotkey/
+│   │   │   ├── KeyCodeNames.swift
+│   │   │   ├── HotkeyStateMachine.swift # 长按/单击/双击 ⌘A 避让状态机
+│   │   │   └── HotkeyInterceptor.swift  # CGEventTap 全局拦截与优雅降级
+│   │   ├── Audio/
+│   │   │   ├── AudioDeviceManager.swift # CoreAudio 设备枚举与热插拔监听
+│   │   │   └── AudioCaptureService.swift # 16kHz Int16 Mono PCM + 预缓冲 + RMS
+│   │   ├── ASR/
+│   │   │   ├── GzipCodec.swift          # libz RFC 1952 Gzip 编解码
+│   │   │   ├── ASRProvider.swift        # ASR 抽象协议
+│   │   │   ├── VolcengineProtocol.swift # 火山 V3 二进制帧编解码
+│   │   │   ├── VolcengineBigModelASR.swift
+│   │   │   └── AppleNativeASR.swift     # SFSpeechRecognizer 免 Key 兜底
+│   │   ├── Hardware/                    # 接收器、手持按键与设备状态
+│   │   ├── Skills/                      # 场景技能与语音改写
+│   │   ├── Switcher/                    # 会话发现、跳转与轮盘选择
+│   │   ├── LLM/
+│   │   │   ├── LLMConnectionPrewarmer.swift # 共享连接池与按键预热
+│   │   │   └── MouthpieceService.swift  # DeepSeek-Flash 非思考流式嘴替引擎
+│   │   └── Bridge/FocusTextBridge.swift # AX 选区读取、Antigravity 自动全选与无损写回
+│   └── OpenScepter/                     # 菜单栏主程序
+│       ├── main.swift
+│       ├── AppCoordinator.swift
+│       ├── MicrophoneLevelPreviewer.swift # 实时试音
+│       └── UI/
+│           ├── FloatingCapsulePanel.swift # 无焦点悬浮胶囊 HUD
+│           ├── StatusBarController.swift  # 菜单栏图标与快捷菜单
+│           ├── MainConsoleWindow.swift    # 主控制台与侧栏导航
+│           ├── SwitcherPanel.swift        # 会话与窗口切换轮盘
+│           └── Pages/
+│               ├── HomePageView.swift           # 首页、权限向导与演练沙盒
+│               ├── KeyBindingPageView.swift     # 按键绑定与硬件舞台
+│               ├── KeyboardWorkbench.swift      # 首页与按键绑定共用的键盘工作台
+│               ├── VoiceEnginePageView.swift    # 语音引擎
+│               ├── MouthpiecePageView.swift     # 智能嘴替
+│               ├── SkillsPageView.swift         # 场景技能
+│               └── HistoryAndVocabPageView.swift # 历史与词库
+└── Tests/OpenScepterTests/
+    ├── HotkeyStateMachineTests.swift
+    ├── VolcengineProtocolTests.swift
+    ├── MouthpieceServiceTests.swift
+    └── ConfigStoreTests.swift
+```
+
+## 版本演进与底层架构细节
+
+<details>
+<summary><strong>📜 点击展开完整版本演进与底层技术实现（v0.3 – v1.5.0）</strong></summary>
+
+以下记录保留各版本当时的操作方式。当前操作见 [v1.5.0 使用说明](docs/USER_GUIDE.md)。
 
 - **v1.5.0（build 29）接收器热插拔自动切换**
   - 连接 WhisPrompt 后，首页显示硬件遥测与固件状态，「按键绑定」直接打开 60 fps 手持硬件 3D 舞台。默认由按键 A（`F17`）和 Protocol v2 接管。点舞台顶部「键盘备用」可暂时改用键盘，重新插入接收器后自动恢复硬件模式。
@@ -152,122 +252,13 @@
   - `NSPanel`（`.borderless`, `.nonactivatingPanel`, `.statusBar`），跨桌面与全屏应用悬浮显示，全程绝不抢夺当前输入框焦点；
   - 语音直输采用墨黑麦克风脉冲 + 7 根 `#FF791B` 真实 RMS 动态声波柱；智能嘴替切换为迷你橙黑像素小机器人 + `#3975FF → #C893F1 → #FF9B4F` 三色流光环，流式吐字或手动复制兜底时平滑向下展开为 `460pt` 白瓷结果卡。
 
----
+</details>
 
-## 环境要求
+## 免责声明与商标说明（Disclaimer）
 
-- **直接安装**需要 macOS 14.0 (Sonoma) 或更高版本和 Apple M 系列芯片，无需安装 Xcode。
-- **从源码构建**还需要 Xcode Command Line Tools / Swift 5.10+。
-
----
-
-## 下载预编译安装包（GitHub Releases）
-
-1. 在 [GitHub Releases 最新版](https://github.com/Devilsparta/OpenScepter/releases/latest) 的 **Assets** 下下载 `OpenScepter-v*-macos-arm64.dmg`。
-2. 双击打开 `.dmg`，将 `OpenScepter.app` 拖入 `Applications`（应用程序）文件夹，再从那里打开。首次打开遇到验证或损坏提示，请看[安装与弹窗处理](docs/USER_GUIDE.md#install)。
-3. 按[首次使用配置指南](#首次使用配置指南)授权并选择语音引擎，再跟着[新手指南试说第一句](docs/USER_GUIDE.md#practice)。
-
----
-
-## 快速构建与打包
-
-```bash
-git clone https://github.com/Devilsparta/OpenScepter.git
-cd OpenScepter
-
-# 1. 运行单元测试（按键状态机、火山 V3 协议、DeepSeek 请求构造、安全存储）
-# 注：若系统 xcode-select 指向 CommandLineTools，可显式指定 Xcode 路径：
-# DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
-swift test
-
-# 2. 编译 Release、生成 AppIcon.icns 并使用持久本地证书签名打包 dist/OpenScepter.app
-./scripts/bundle-app.sh
-
-# 3. 或一键构建并安装到 /Applications/OpenScepter.app（自动清理旧 cdhash TCC 缓存）
-./scripts/install-local.sh
-```
-
----
-
-## 首次使用配置指南
-
-> [!TIP]
-> **第一次用？跟着 [📖 保姆级使用说明（`docs/USER_GUIDE.md`）](docs/USER_GUIDE.md) 操作。** 想先免费试说，完成下面前两步即可。
->
-> **豆包语音**　[官方图文开通教程](https://docs.volcengine.com/docs/doubao-voice/quick-start-old-console?lang=zh) → [应用管理](https://console.volcengine.com/speech/app) → [查看小时版凭证](https://console.volcengine.com/speech/service/10038)
->
-> **DeepSeek**　[创建 API Key](https://platform.deepseek.com/api_keys) ｜ [官方中文入门指南](https://api-docs.deepseek.com/zh-cn/)
-
-1. **打开主控制台并授权。** 点菜单栏 OpenScepter 图标 → **「打开主控制台…」** → **「首页」**。按向导允许「麦克风」和「辅助功能」。用 WhisPrompt 时另开「输入监控」，用于读取实体按键和实时电量。
-2. **免密钥试说。** 点 **「语音引擎」** → **「macOS 原生离线语音」**。点进「首页」底部的「快速上手 · 内置演练沙盒」，按住右 `Option ⌥` 或手持按键 A 说话，松手出字。首次使用按系统提示允许「语音识别」。[了解原生识别和联网范围](docs/USER_GUIDE.md#privacy)
-3. **换用豆包（可选）。** 在 **「语音引擎」** 选 **「火山引擎 · 豆包流式大模型 2.0」**，填入 `AppID` 和 `Access Token`。`Resource ID` 保持「2.0 小时版」（`volc.seedasr.sauc.duration`）。点 **「测试语音连接」**，看到绿色「连接正常」后点 **「保存配置」**。[只找到一个 API Key？切回旧版控制台](docs/USER_GUIDE.md#doubao)
-4. **开启口语整理和改稿（可选）。** 点 **「智能嘴替」**，填入 DeepSeek 的 `API Key`，保留默认 `Base URL`（`https://api.deepseek.com`）和「模型名称」（`deepseek-flash`）。点 **「测试嘴替响应」**，看到绿色「连接正常」和耗时后点 **「保存配置」**。测试会发送真实请求，可能计费。
-   - **「按键时零成本预热连接」** 默认开启，即使只听写也可能提前联网。预热不消耗模型额度，可在「智能嘴替」关闭。
-
-> **安全与本地凭证说明**：为避免 ad-hoc 本地签名重编译后频繁弹出 macOS 钥匙串授权窗口，OpenScepter 将敏感 API Key/Token 以严格的 `0600`（仅当前用户可读写）权限保存在 `~/Library/Application Support/OpenScepter/credentials.json`，非敏感配置保存在同目录 `config.json`。代码仓库中不包含任何真实密钥。
-
----
-
-## 工程结构
-
-以下列出主要文件和目录。
-
-```text
-OpenScepter/
-├── Package.swift
-├── docs/USER_GUIDE.md                    # 安装、开通服务、按键速查与排障
-├── scripts/
-│   ├── bundle-app.sh                    # 构建、生成 Info.plist 并签名
-│   ├── install-local.sh                 # 本机安装
-│   └── package-release.sh               # 打包 DMG、ZIP 与校验文件
-├── Sources/
-│   ├── OpenScepterCore/                 # 核心库（可独立单测）
-│   │   ├── Config/AppConfig.swift       # 配置模型与 0600 凭证持久化
-│   │   ├── Hotkey/
-│   │   │   ├── KeyCodeNames.swift
-│   │   │   ├── HotkeyStateMachine.swift # 长按/单击/双击 ⌘A 避让状态机
-│   │   │   └── HotkeyInterceptor.swift  # CGEventTap 全局拦截与优雅降级
-│   │   ├── Audio/
-│   │   │   ├── AudioDeviceManager.swift # CoreAudio 设备枚举与热插拔监听
-│   │   │   └── AudioCaptureService.swift # 16kHz Int16 Mono PCM + 预缓冲 + RMS
-│   │   ├── ASR/
-│   │   │   ├── GzipCodec.swift          # libz RFC 1952 Gzip 编解码
-│   │   │   ├── ASRProvider.swift        # ASR 抽象协议
-│   │   │   ├── VolcengineProtocol.swift # 火山 V3 二进制帧编解码
-│   │   │   ├── VolcengineBigModelASR.swift
-│   │   │   └── AppleNativeASR.swift     # SFSpeechRecognizer 免 Key 兜底
-│   │   ├── Hardware/                    # 接收器、手持按键与设备状态
-│   │   ├── Skills/                      # 场景技能与语音改写
-│   │   ├── Switcher/                    # 会话发现、跳转与轮盘选择
-│   │   ├── LLM/
-│   │   │   ├── LLMConnectionPrewarmer.swift # 共享连接池与按键预热
-│   │   │   └── MouthpieceService.swift  # DeepSeek-Flash 非思考流式嘴替引擎
-│   │   └── Bridge/FocusTextBridge.swift # AX 选区读取、Antigravity 自动全选与无损写回
-│   └── OpenScepter/                     # 菜单栏主程序
-│       ├── main.swift
-│       ├── AppCoordinator.swift
-│       ├── MicrophoneLevelPreviewer.swift # 实时试音
-│       └── UI/
-│           ├── FloatingCapsulePanel.swift # 无焦点悬浮胶囊 HUD
-│           ├── StatusBarController.swift  # 菜单栏图标与快捷菜单
-│           ├── MainConsoleWindow.swift    # 主控制台与侧栏导航
-│           ├── SwitcherPanel.swift        # 会话与窗口切换轮盘
-│           └── Pages/
-│               ├── HomePageView.swift           # 首页、权限向导与演练沙盒
-│               ├── KeyBindingPageView.swift     # 按键绑定与硬件舞台
-│               ├── KeyboardWorkbench.swift      # 首页与按键绑定共用的键盘工作台
-│               ├── VoiceEnginePageView.swift    # 语音引擎
-│               ├── MouthpiecePageView.swift     # 智能嘴替
-│               ├── SkillsPageView.swift         # 场景技能
-│               └── HistoryAndVocabPageView.swift # 历史与词库
-└── Tests/OpenScepterTests/
-    ├── HotkeyStateMachineTests.swift
-    ├── VolcengineProtocolTests.swift
-    ├── MouthpieceServiceTests.swift
-    └── ConfigStoreTests.swift
-```
-
----
+1. **独立开源项目。** OpenScepter 由社区独立开发，与 WhisPrompt 官方团队及其关联公司没有隶属、合作、授权或背书关系。
+2. **商标与设备互操作。** WhisPrompt、Antigravity、Claude Code、Codex、Cursor、火山引擎、豆包、DeepSeek 等名称仅用于说明兼容性，商标归各自权利人所有。与用户自有设备的通信包括按键监听、状态查询和连接保活，不刷写固件。
+3. **资产与数据。** 本仓库不包含第三方闭源二进制、专有 3D 模型或真实密钥。凭证、历史与个人词库保存在本机。语音和文字按所选服务直接发送，OpenScepter 没有自建中转服务器。
 
 ## 开源协议
 
