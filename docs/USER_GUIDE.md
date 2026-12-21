@@ -7,7 +7,7 @@
 
 **第一次用，先试着说一句话。** [下载安装](#install) → [打开权限](#permissions) → [选免费的 Mac 语音](#mac) → [试说第一句](#practice)。这条路线不用注册，也不用填密钥。
 
-**目录**　[能做什么](#overview) · [安装](#install) · [权限](#permissions) · [语音与嘴替](#setup) · [按键速查](#practice) · [四个技巧](#tips) · [常见问题](#faq)
+**目录**　[能做什么](#overview) · [安装](#install) · [权限](#permissions) · [语音与嘴替](#setup) · [按键速查](#practice) · [四个技巧](#tips) · [常见问题](#faq) · [⬅️ 返回项目首页](../README.md)
 
 <a id="overview"></a>
 
@@ -32,15 +32,20 @@
 
 **首次打开提示“无法验证开发者”或“已损坏”怎么办？**
 
-这个免费开源项目暂未使用 Apple 付费开发者计划的签名和公证服务，Mac 可能无法验证开发者。如果提示“已损坏”，文件也可能真的有问题，请先从上面的发布页重新下载。若仍提示损坏、提示含恶意软件或来源不明，请停止安装。
+OpenScepter 社区免费开源版暂未使用 Apple 付费开发者计划提供的签名和公证服务。通过浏览器下载后，macOS 会给文件加上下载隔离标记。首次打开时，你可能会看到 **“无法验证开发者”** 或 **“OpenScepter 已损坏，无法打开”**。看到“已损坏”不一定意味着文件真的损坏了。
 
-仅在确认安装包来自本项目、没有被改动，且只是开发者验证受阻时，按 [Apple 的说明](https://support.apple.com/zh-cn/102445) 打开「系统设置」→「隐私与安全性」→「仍要打开」。也可以按 `⌘ + 空格`，搜索“终端”（Terminal），按回车打开，粘贴下面这一行再按回车。
+请先确认安装包来自本项目官方 [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest) 且未经改动。把 OpenScepter 拖进「应用程序」后，按以下步骤操作。
 
-```bash
-xattr -cr /Applications/OpenScepter.app
-```
+1. 按 `⌘ + 空格`，搜索“终端”（Terminal），按回车打开。
+2. 粘贴下面这行命令，按回车清除 OpenScepter 的下载隔离标记等附加信息。
 
-这行命令会清除这个应用的下载隔离标记等附加信息。运行后，回到「应用程序」再打开一次 OpenScepter。
+   ```bash
+   xattr -cr /Applications/OpenScepter.app
+   ```
+
+3. 回到「应用程序」，双击打开 OpenScepter。
+
+如果提示“无法验证开发者”，也可以按 [Apple 官方中文说明](https://support.apple.com/zh-cn/102445) 操作。打开「系统设置」→「隐私与安全性」，滚动到底部，点 **「仍要打开」**，再点「打开」确认。
 
 <a id="permissions"></a>
 
@@ -198,10 +203,12 @@ DeepSeek 按处理的文字量等因素[收费](https://api-docs.deepseek.com/zh
 **不会。OpenScepter 没有自建中转服务器。** 你选择的服务会直接收到处理所需的内容。
 
 - **用豆包**时，录音和识别用的热词直接发给火山引擎，用你的账号识别。
-- **选择「macOS 原生离线语音」时**，由 Apple 的系统语音服务识别。虽然卡片名里有“离线”，v1.5.0 没有强制只在本机处理，[系统可能联网识别](https://developer.apple.com/documentation/speech/sfspeechrecognitionrequest/requiresondevicerecognition)。
+- **选择「macOS 原生离线语音」时**，调用的是苹果 macOS 自带的系统听写识别服务（系统会根据语种与本地语音包情况在电脑本机处理或借助苹果服务器完成识别，详见 [Apple 官方中文说明：在 Mac 上听写信息和文稿](https://support.apple.com/zh-cn/guide/mac-help/mh40584/mac)）。
 - **按本指南配好 DeepSeek 后**，整理语句、嘴替改稿和总结改词记录时，会把所需文字直接发给 DeepSeek，可能包括选中的文字、整段草稿或相关热词。
-- **密钥**用于向对应服务验证你的账号。OpenScepter 把密钥保存在本机的 `~/Library/Application Support/OpenScepter/credentials.json`，文件权限为 `0600`，即默认只有当前 Mac 用户可以读写。请勿分享这个文件。
+- **密钥**用于向对应服务验证你的账号。OpenScepter 把密钥保存在本机的 `~/Library/Application Support/OpenScepter/credentials.json`，并设为仅当前登录的 Mac 账号可读写（权限 0600）。请勿分享这个文件。
 
 ### 插着接收器，怎样提前配好出门用的快捷键？
 
 点「按键绑定」→ 3D 机身上方白色胶囊栏里的 **「键盘备用」**。这会临时切到键盘模式，可以查看、修改快捷键和麦克风。配好后点 **「切回 USB 硬件模式」**，或重新插入接收器，就能继续用手持设备。
+
+[⬅️ 返回项目首页](../README.md)

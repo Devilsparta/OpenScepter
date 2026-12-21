@@ -202,7 +202,7 @@ swift test
 2. **免密钥试说。** 点 **「语音引擎」** → **「macOS 原生离线语音」**。点进「首页」底部的「快速上手 · 内置演练沙盒」，按住右 `Option ⌥` 或手持按键 A 说话，松手出字。首次使用按系统提示允许「语音识别」。[了解原生识别和联网范围](docs/USER_GUIDE.md#privacy)
 3. **换用豆包（可选）。** 在 **「语音引擎」** 选 **「火山引擎 · 豆包流式大模型 2.0」**，填入 `AppID` 和 `Access Token`。`Resource ID` 保持「2.0 小时版」（`volc.seedasr.sauc.duration`）。点 **「测试语音连接」**，看到绿色「连接正常」后点 **「保存配置」**。[只找到一个 API Key？切回旧版控制台](docs/USER_GUIDE.md#doubao)
 4. **开启口语整理和改稿（可选）。** 点 **「智能嘴替」**，填入 DeepSeek 的 `API Key`，保留默认 `Base URL`（`https://api.deepseek.com`）和「模型名称」（`deepseek-flash`）。点 **「测试嘴替响应」**，看到绿色「连接正常」和耗时后点 **「保存配置」**。测试会发送真实请求，可能计费。
-   - 默认开启按键预热（`llmPrewarmEnabled`），即使只听写也可能提前联网。预热不消耗模型额度，可在「智能嘴替」关闭。
+   - **「按键时零成本预热连接」** 默认开启，即使只听写也可能提前联网。预热不消耗模型额度，可在「智能嘴替」关闭。
 
 > **安全与本地凭证说明**：为避免 ad-hoc 本地签名重编译后频繁弹出 macOS 钥匙串授权窗口，OpenScepter 将敏感 API Key/Token 以严格的 `0600`（仅当前用户可读写）权限保存在 `~/Library/Application Support/OpenScepter/credentials.json`，非敏感配置保存在同目录 `config.json`。代码仓库中不包含任何真实密钥。
 
