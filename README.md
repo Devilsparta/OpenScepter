@@ -31,6 +31,14 @@ OpenScepter 是一款开源的 macOS 菜单栏工具，让你用语音输入、�
 
 ## 下载预编译安装包
 
+**Homebrew 安装**　打开「终端」，运行下面一行命令即可从官方 Tap 安装。
+
+```bash
+brew install --cask devilsparta/tap/open-scepter
+```
+
+**手动安装（DMG）**
+
 1. 打开 [GitHub Releases 最新版](https://github.com/Devilsparta/OpenScepter/releases/latest)，在 **Assets** 下下载 `OpenScepter-v*-macos-arm64.dmg`。
 2. 双击打开 `.dmg`，将 `OpenScepter.app` 拖进「应用程序」，再从那里打开。遇到验证或损坏提示，先看[安装与弹窗处理](docs/USER_GUIDE.md#install)。
 

@@ -33,6 +33,14 @@ OpenScepter is an open-source macOS menu bar app for dictating and editing text 
 
 ## Download & Quick Start
 
+**Homebrew** · Install from the official OpenScepter tap in Terminal.
+
+```bash
+brew install --cask devilsparta/tap/open-scepter
+```
+
+**Manual installation (DMG)**
+
 1. Open the [latest GitHub release](https://github.com/Devilsparta/OpenScepter/releases/latest) and download `OpenScepter-v*-macos-arm64.dmg` under **Assets**.
 2. Open the disk image, drag `OpenScepter.app` into Applications, and open it from there. If macOS displays a warning, see [installation and Gatekeeper help](docs/USER_GUIDE.en.md#install).
 

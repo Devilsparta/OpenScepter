@@ -14,6 +14,16 @@
 
 先点屏幕左上角的苹果菜单 →「关于本机」。下面的安装包适用于 **Apple M 系列芯片、macOS 14 或更高版本**的 Mac。
 
+**Homebrew 安装**　打开「终端」，运行下面一行命令即可从官方 Tap 安装。
+
+```bash
+brew install --cask devilsparta/tap/open-scepter
+```
+
+安装完成后，从「应用程序」打开 OpenScepter，接着[设置权限](#permissions)。
+
+**手动安装（DMG）**
+
 1. 打开 [GitHub Releases 最新版页面](https://github.com/Devilsparta/OpenScepter/releases/latest)，在页面下方展开 **Assets**，下载 `OpenScepter-v*-macos-arm64.dmg`。星号代表版本号，例如 `OpenScepter-v1.5.0-macos-arm64.dmg`。
 2. 双击下载好的 `.dmg`，把 `OpenScepter.app` 拖进 `Applications`（应用程序）文件夹。再从「应用程序」里双击打开它。
 3. 如果「首页」已经打开，就直接[设置权限](#permissions)。以后点屏幕右上角菜单栏的波形麦克风图标，选 **「打开主控制台…」**。权限没开齐时，图标可能是橙色三角形。

@@ -14,6 +14,16 @@
 
 Choose Apple menu → About This Mac. The installer requires **Apple silicon (M series) and macOS 14 Sonoma or later**.
 
+**Homebrew** · Install from the official OpenScepter tap in Terminal.
+
+```bash
+brew install --cask devilsparta/tap/open-scepter
+```
+
+Open OpenScepter from Applications, then [grant permissions](#permissions).
+
+**Manual installation (DMG)**
+
 1. Open the [latest GitHub release](https://github.com/Devilsparta/OpenScepter/releases/latest). Expand **Assets** and download `OpenScepter-v*-macos-arm64.dmg`. The asterisk stands for the version number, as in `OpenScepter-v1.5.0-macos-arm64.dmg`.
 2. Double-click the disk image, drag `OpenScepter.app` into **Applications**, then open it from there.
 3. If Home ("首页") appears, [set up permissions](#permissions). To reopen the window later, click the microphone icon in the menu bar and choose **Open Main Console ("打开主控制台…")**. You may see an orange warning triangle until you grant permissions.
