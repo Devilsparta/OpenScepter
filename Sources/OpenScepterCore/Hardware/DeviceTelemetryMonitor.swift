@@ -137,6 +137,9 @@ public struct BatteryTelemetry: Equatable, Sendable {
 public enum V2TelemetryEvent: Equatable, Sendable {
     case battery(BatteryTelemetry)
     case linkState(isOnline: Bool)
+    case handsetGoingDown(reasonCode: UInt8)
+    case handsetBooted
+    case handsetActivity(isActive: Bool)
     case deviceString(field: UInt8, value: String)
 }
 
@@ -227,15 +230,10 @@ public struct HardwareTelemetrySnapshot: Equatable, Sendable {
     }
 }
 
-// MARK: - Read-Only Hardware Telemetry Monitor (CDC Serial + Vendor HID 0xFF00)
+// MARK: - Receiver telemetry and host power leases
 
-/// 100% read-only hardware telemetry monitor for WhisPrompt USB dongle (`VID=0x303A, PID=0x8001`).
-///
-/// - Channel A (USB CDC Serial `/dev/cu.usbmodem*`): short-lived open/query/close sending strictly
-///   3 read-only commands (`STATUS`, `PAIR INFO`, `CHANNEL STATUS`).
-/// - Channel B (Vendor HID `UsagePage=0xFF00, Usage=0x01`): non-exclusive `IOHIDManager` receiving
-///   Protocol v2 19-byte battery & link-state reports (Report ID `0x03`), with read-only polling.
-/// - Never issues any write, pairing-mutation, reboot, factory, or OTA commands.
+/// CDC only reads receiver diagnostics. Vendor HID delivers asynchronous handset events
+/// and controls the temporary voice and host leases. Idle checks never contact the device.
 public final class DeviceTelemetryMonitor: ObservableObject {
     public static let vendorID: Int = 0x303A
     public static let productID: Int = 0x8001
@@ -246,6 +244,9 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     public static let v2KeyGestureReportID: UInt8 = 0x04
     public static let v2ProtocolVersion: UInt8 = 0x02
     public static let officialClientBundleID = "ai.whisprompt.desktop"
+
+    public static let cdcReadOnlyCommands: [String] = ["STATUS\n", "PAIR INFO\n", "CHANNEL STATUS\n"]
+    public static let handheldAwakeWindowSeconds: TimeInterval = 5.0
 
     @Published public private(set) var telemetry = HardwareTelemetrySnapshot()
     @Published public private(set) var isOfficialClientRunning: Bool = false
@@ -282,7 +283,17 @@ public final class DeviceTelemetryMonitor: ObservableObject {
 
     private var pollTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     private var isStarted = false
+    private var lastHandsetActivityAt: Date?
+    private var lastBatteryTelemetryAt: Date?
+    private var cdcRequestID: UUID?
+
+    // Screen sleep, screen lock and system sleep can overlap and resume in any order.
+    enum Suspension { case system, display, lock }
+    public var onHostSessionSuspended: (() -> Void)?
+    private var suspensions: Set<Suspension> = []
+    public var isHostSessionSuspended: Bool { !suspensions.isEmpty }
 
     public init() {
         self.hidReportBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: hidReportBufferCapacity)
@@ -302,18 +313,21 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         refreshOfficialClientStatus()
         installWorkspaceObservers()
         startHIDManager()
-        refreshAll()
+        // A successful HID match owns the initial snapshot. CDC alone is still usable
+        // when Input Monitoring is unavailable.
+        if hidManager == nil { queryCDCSerialAsync() }
 
-        DispatchQueue.main.async { [weak self] in
-            self?.pollTimer?.invalidate()
-            self?.pollTimer = Timer.scheduledTimer(withTimeInterval: 25.0, repeats: true) { [weak self] _ in
-                self?.periodicPoll()
-            }
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+            self?.periodicPoll()
         }
     }
 
     public func stop() {
+        releaseHostPowerLeases()
         isStarted = false
+        suspensions.removeAll()
+        cdcRequestID = nil
+        if isRefreshing { isRefreshing = false }
         pollTimer?.invalidate()
         pollTimer = nil
 
@@ -321,6 +335,10 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
         workspaceObservers.removeAll()
+        for token in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(token)
+        }
+        distributedObservers.removeAll()
 
         stopHIDManager()
     }
@@ -328,6 +346,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     /// Triggers an immediate read-only refresh across official client status, CDC Serial, and HID.
     public func refreshAll() {
         refreshOfficialClientStatus()
+        guard isStarted, !isHostSessionSuspended else { return }
         queryCDCSerialAsync()
         queryHIDReadOnly()
     }
@@ -341,10 +360,9 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         }
 
         let reprobe = { [weak self] in
-            guard let self else { return }
+            guard let self, self.isStarted, !self.isHostSessionSuspended else { return }
             self.refreshOfficialClientStatus()
-            self.restartHIDManager()
-            self.queryCDCSerialAsync()
+            self.restartHIDIfNeeded()
             self.onOfficialClientQuitReprobe?()
         }
 
@@ -358,50 +376,54 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     }
 
     /// Requests macOS Input Monitoring access for compound keyboard+vendor HID `0xFF00` reading,
-    /// and schedules automatic HID manager restart & battery probing at +0.8s and +2.0s.
+    /// and schedules automatic HID manager recovery at +0.8s and +2.0s.
     public func requestInputMonitoringPermission() {
         let granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-        if granted {
-            DispatchQueue.main.async {
-                self.isHIDPermissionDenied = false
-                self.restartHIDManager()
-                self.queryHIDReadOnly()
-            }
-            return
-        }
-
         let retry = { [weak self] in
-            guard let self else { return }
-            self.restartHIDManager()
-            self.queryHIDReadOnly()
+            guard let self, self.isStarted, !self.isHostSessionSuspended else { return }
+            if granted { self.isHIDPermissionDenied = false }
+            self.restartHIDIfNeeded()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: retry)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: retry)
+        if granted {
+            DispatchQueue.main.async(execute: retry)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: retry)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: retry)
+        }
     }
 
-    /// Restarts HID manager if it wasn't opened yet or lost access (e.g., right after permission grant).
+    /// A new HID match performs its own one-time receiver checks.
     public func restartHIDIfNeeded() {
-        guard isStarted else { return }
         if hidManager == nil || !isHIDTelemetryConnected || isHIDPermissionDenied {
             restartHIDManager()
         }
-        sendHIDHostKeepalive()
-        queryHIDReadOnly()
     }
 
-    /// Explicitly recreates and re-opens the `IOHIDManager` handle (e.g., immediately after TCC grant).
     public func restartHIDManager() {
-        guard isStarted else { return }
+        guard isStarted, !isHostSessionSuspended else { return }
         startHIDManager()
     }
 
-    /// Called when hardware key activity or CDC link-online transition is observed to wake battery sync.
+    /// A physical key press is evidence of activity. A CDC snapshot is not.
     public func notifyHardwareActivity() {
-        guard isStarted else { return }
-        if hidManager == nil {
-            startHIDManager()
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.notifyHardwareActivity() }
+            return
         }
-        queryHIDReadOnly()
+        guard isStarted, !isHostSessionSuspended else { return }
+        lastHandsetActivityAt = Date()
+        if telemetry.battery == nil { queryHIDReadOnly() }
+    }
+
+    public static func shouldAllowHandsetBatteryRead(
+        isHandsetOnline: Bool?,
+        lastHandsetActivityAt: Date?,
+        now: Date = Date(),
+        awakeWindow: TimeInterval = handheldAwakeWindowSeconds
+    ) -> Bool {
+        guard isHandsetOnline != false, let last = lastHandsetActivityAt else { return false }
+        let age = now.timeIntervalSince(last)
+        return age >= 0 && age < awakeWindow
     }
 
     /// Matches either standalone Vendor HID (`PrimaryUsagePage=0xFF00, PrimaryUsage=0x01`)
@@ -481,20 +503,52 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             let nowRunning = self.refreshOfficialClientStatus()
             if wasRunning && !nowRunning {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                    self?.restartHIDManager()
-                    self?.queryCDCSerialAsync()
-                    self?.onOfficialClientQuitReprobe?()
+                    guard let self, self.isStarted, !self.isHostSessionSuspended else { return }
+                    self.restartHIDIfNeeded()
+                    self.onOfficialClientQuitReprobe?()
                 }
             }
         }
         workspaceObservers = [launchObserver, termObserver]
+        for (sleep, wake, reason) in [
+            (NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification, Suspension.system),
+            (NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification, .display)
+        ] {
+            workspaceObservers.append(nc.addObserver(forName: sleep, object: nil, queue: .main) { [weak self] _ in
+                self?.suspend(reason)
+            })
+            workspaceObservers.append(nc.addObserver(forName: wake, object: nil, queue: .main) { [weak self] _ in
+                self?.resume(reason)
+            })
+        }
+
+        let distributed = DistributedNotificationCenter.default()
+        distributedObservers = [
+            distributed.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                self?.suspend(.lock)
+            },
+            distributed.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                self?.resume(.lock)
+            }
+        ]
+    }
+
+    func suspend(_ reason: Suspension) {
+        let wasSuspended = isHostSessionSuspended
+        suspensions.insert(reason)
+        lastHandsetActivityAt = nil
+        releaseHostPowerLeases()
+        if !wasSuspended { onHostSessionSuspended?() }
+    }
+
+    func resume(_ reason: Suspension) {
+        suspensions.remove(reason)
+        refreshOfficialClientStatus()
     }
 
     private func periodicPoll() {
+        guard isStarted, !isHostSessionSuspended else { return }
         refreshOfficialClientStatus()
-        sendHIDHostKeepalive()
-        queryHIDReadOnly()
-        queryCDCSerialAsync()
     }
 
     // MARK: - Pure Testable Parsers (Protocol v2 HID & CDC Serial)
@@ -533,22 +587,26 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         )
     }
 
-    /// Builds a 19-byte Protocol v2 Host Keepalive frame (renews the 90-second host mode lease).
-    /// Layout: `[0x03, 0x02, 0x01, 0x02, 0x02, seqLo, seqHi, 0x00, 0x02, 0x01, 0x00, 0...0]`
-    public static func makeV2HostKeepaliveFrame(sequence: UInt16) -> [UInt8] {
+    /// Receiver keepalive payload starts after the reserved byte. Never request a wake.
+    public static func makeV2HostKeepaliveFrame(active: Bool = true, sequence: UInt16) -> [UInt8] {
         var frame = [UInt8](repeating: 0, count: 19)
         frame[0] = v2ReportID
         frame[1] = v2ProtocolVersion
-        frame[2] = 0x01 // target: host/system
+        frame[2] = 0x01 // target: receiver
         frame[3] = 0x02 // op: write
         frame[4] = 0x02 // field: keepalive
         frame[5] = UInt8(sequence & 0xFF)
         frame[6] = UInt8((sequence >> 8) & 0xFF)
         frame[7] = 0x00
         frame[8] = 0x02 // payloadLen = 2
-        frame[9] = 0x01
-        frame[10] = 0x00
+        frame[9] = 0x00 // reserved
+        frame[10] = active ? 0x01 : 0x00
+        frame[11] = 0x00 // wake_request
         return frame
+    }
+
+    public static func makeV2HostKeepaliveReleaseFrame(sequence: UInt16) -> [UInt8] {
+        makeV2HostKeepaliveFrame(active: false, sequence: sequence)
     }
 
     /// Builds a 19-byte Protocol v2 Voice Sleep Inhibit frame (`commands::device_io::voice_inhibit`).
@@ -598,6 +656,19 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         guard payloadLen >= 0 && payloadLen <= 9 else { return nil }
         let payloadEnd = 10 + payloadLen
         guard payloadEnd <= bytes.count else { return nil }
+
+        if op == 0x05 {
+            switch (target, field, payloadLen) {
+            case (0x01, 0x05, 1...9):
+                return .handsetGoingDown(reasonCode: bytes[10])
+            case (0x01, 0x06, 9):
+                return .handsetBooted
+            case (0x09, 0x02, 1) where bytes[10] == 0x01 || bytes[10] == 0x02:
+                return .handsetActivity(isActive: bytes[10] == 0x01)
+            default:
+                break
+            }
+        }
 
         // 1. Battery telemetry: target=0x08, field=0x01, payloadLen=9
         if target == 0x08 && field == 0x01 && payloadLen == 9 {
@@ -781,16 +852,20 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     // MARK: - Channel A: USB CDC Serial Short-Lived Read-Only Query
 
     private func queryCDCSerialAsync() {
-        DispatchQueue.main.async {
-            self.isRefreshing = true
-        }
+        guard isStarted, !isHostSessionSuspended, cdcRequestID == nil else { return }
+        let requestID = UUID()
+        cdcRequestID = requestID
+        isRefreshing = true
 
         cdcQueue.async { [weak self] in
             guard let self else { return }
             let result = self.performCDCSnapshotQuery()
 
             DispatchQueue.main.async {
+                guard self.cdcRequestID == requestID else { return }
+                self.cdcRequestID = nil
                 self.isRefreshing = false
+                guard self.isStarted, !self.isHostSessionSuspended else { return }
                 guard let result else {
                     if !self.isHIDTelemetryConnected {
                         self.telemetry.isReceiverConnected = false
@@ -812,7 +887,8 @@ public final class DeviceTelemetryMonitor: ObservableObject {
                     updated.receiverSerial = pair.serial ?? updated.receiverSerial
                     updated.isPaired = pair.paired ?? updated.isPaired
                     updated.peerMAC = pair.peerMAC ?? updated.peerMAC
-                    if let link = pair.linkOnline {
+                    // A delayed snapshot must not override a newer HID sleep notification.
+                    if let link = pair.linkOnline, !self.isHIDTelemetryConnected || updated.isHandsetOnline == nil {
                         updated.isHandsetOnline = link
                     }
                 }
@@ -822,14 +898,8 @@ public final class DeviceTelemetryMonitor: ObservableObject {
                         updated.isHandsetOnline = connected
                     }
                 }
-                let wasOnline = self.telemetry.isHandsetOnline == true
                 updated.lastUpdatedAt = Date()
                 self.telemetry = updated
-
-                // When CDC reports handset online and we don't have battery yet, nudge HID immediately.
-                if updated.isHandsetOnline == true && (!wasOnline || updated.battery == nil) {
-                    self.notifyHardwareActivity()
-                }
             }
         }
     }
@@ -945,7 +1015,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         tcflush(fd, TCIOFLUSH)
 
         // Strictly 3 read-only diagnostic commands (zero mutating/OTA/factory commands).
-        guard let statusRaw = sendReadOnlyCDCCommand("STATUS\n", expectedPrefix: "OK STATUS", fd: fd) else {
+        guard let statusRaw = sendReadOnlyCDCCommand(Self.cdcReadOnlyCommands[0], expectedPrefix: "OK STATUS", fd: fd) else {
             return nil
         }
 
@@ -956,14 +1026,11 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         guard isRecognized else { return nil }
 
         let status = Self.parseStatusResponse(statusRaw)
-        let pairRaw = sendReadOnlyCDCCommand("PAIR INFO\n", expectedPrefix: "OK PAIR INFO", fd: fd)
+        let pairRaw = sendReadOnlyCDCCommand(Self.cdcReadOnlyCommands[1], expectedPrefix: "OK PAIR INFO", fd: fd)
         let pairInfo = pairRaw.flatMap(Self.parsePairInfoResponse)
 
-        let channelRaw = sendReadOnlyCDCCommand("CHANNEL STATUS\n", expectedPrefix: "OK CHANNEL STATUS", fd: fd)
+        let channelRaw = sendReadOnlyCDCCommand(Self.cdcReadOnlyCommands[2], expectedPrefix: "OK CHANNEL STATUS", fd: fd)
         let channelStatus = channelRaw.flatMap(Self.parseChannelStatusResponse)
-
-        // Renew 90-second host-mode lease over CDC serial as a keepalive fallback.
-        _ = sendReadOnlyCDCCommand("KEEPALIVE\n", expectedPrefix: "OK KEEPALIVE", fd: fd)
 
         return CDCQueryBundle(
             portPath: path,
@@ -1057,6 +1124,8 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     }
 
     private func stopHIDManager() {
+        lastHandsetActivityAt = nil
+        lastBatteryTelemetryAt = nil
         if let dev = activeHIDDevice {
             IOHIDDeviceRegisterInputReportCallback(dev, hidReportBuffer, hidReportBufferCapacity, nil, nil)
             activeHIDDevice = nil
@@ -1066,10 +1135,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
             hidManager = nil
         }
-        // stop() also runs during deinit. Never resurrect the monitor in the queued update.
-        DispatchQueue.main.async { [weak self] in
-            self?.isHIDTelemetryConnected = false
-        }
+        if isHIDTelemetryConnected { isHIDTelemetryConnected = false }
     }
 
     private func handleHIDDeviceMatched(_ device: IOHIDDevice) {
@@ -1085,6 +1151,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             return
         }
 
+        guard isStarted, activeHIDDevice == nil else { return }
         activeHIDDevice = device
         let context = Unmanaged.passUnretained(self).toOpaque()
         IOHIDDeviceRegisterInputReportCallback(
@@ -1100,16 +1167,15 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             context
         )
 
-        DispatchQueue.main.async {
-            self.isHIDTelemetryConnected = true
-            self.isHIDPermissionDenied = false
-            self.hidOpenNeedsRestart = false
-            self.telemetry.isReceiverConnected = true
-        }
-
-        // Activate 90s host mode lease + proactively query real-time battery & link state.
-        sendHIDHostKeepalive()
-        queryHIDReadOnly()
+        // IOHID callbacks run on the main run loop. Clear a previous host's lease
+        // before asking the USB receiver for its own link state. No RF probe here.
+        releaseHIDHostKeepalive()
+        isHIDTelemetryConnected = true
+        isHIDPermissionDenied = false
+        hidOpenNeedsRestart = false
+        telemetry.isReceiverConnected = true
+        guard !isHostSessionSuspended else { return }
+        sendHIDReadFrame(device: device, target: 0x01, field: 0x01)
         queryCDCSerialAsync()
     }
 
@@ -1117,20 +1183,21 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         guard let active = activeHIDDevice, CFEqual(active, device) else { return }
         IOHIDDeviceRegisterInputReportCallback(active, hidReportBuffer, hidReportBufferCapacity, nil, nil)
         activeHIDDevice = nil
-
-        DispatchQueue.main.async {
-            self.isHIDTelemetryConnected = false
-            self.telemetry.battery = nil
-        }
-        queryCDCSerialAsync()
+        lastHandsetActivityAt = nil
+        lastBatteryTelemetryAt = nil
+        cdcRequestID = nil
+        isRefreshing = false
+        isHIDTelemetryConnected = false
+        telemetry = HardwareTelemetrySnapshot()
     }
 
     private func handleHIDInputReport(reportID: UInt32, bytes: [UInt8]) {
+        guard isStarted else { return }
         // 0. Report ID 0x02: Protocol v2 Mouse + Wheel composite report.
         // Checked first with zero idle overhead when switcher is hidden; never falls through to 0x03 telemetry.
         if reportID == UInt32(Self.v2MouseWheelReportID)
             || (reportID == 0 && bytes.first == Self.v2MouseWheelReportID) {
-            if isWheelCaptureActive?() == true,
+            if !isHostSessionSuspended, isWheelCaptureActive?() == true,
                let step = Self.parseV2WheelDetent(reportID: reportID, rawBytes: bytes) {
                 DispatchQueue.main.async {
                     self.onHardwareWheelStep?(step)
@@ -1144,22 +1211,19 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             let normalized: [UInt8] = (bytes.first == Self.v2KeyGestureReportID)
                 ? bytes
                 : ([Self.v2KeyGestureReportID] + bytes)
-            guard let gestureEvent = Self.parseV2KeyGestureFrame(normalized) else { return }
+            guard !isHostSessionSuspended, let gestureEvent = Self.parseV2KeyGestureFrame(normalized) else { return }
 
-            DispatchQueue.main.async {
-                var updated = self.telemetry
-                updated.isReceiverConnected = true
-                updated.isHandsetOnline = true
-                updated.lastUpdatedAt = Date()
-                self.telemetry = updated
-                self.lastGestureEvent = gestureEvent
-                self.lastGestureToken = UUID()
-                self.onHardwareGesture?(gestureEvent)
-
-                if self.telemetry.battery == nil {
-                    self.queryHIDReadOnly()
-                }
-            }
+            let now = Date()
+            lastHandsetActivityAt = now
+            var updated = telemetry
+            updated.isReceiverConnected = true
+            updated.isHandsetOnline = true
+            updated.lastUpdatedAt = now
+            telemetry = updated
+            lastGestureEvent = gestureEvent
+            lastGestureToken = UUID()
+            onHardwareGesture?(gestureEvent)
+            if updated.battery == nil { queryHIDReadOnly() }
             return
         }
 
@@ -1175,45 +1239,87 @@ public final class DeviceTelemetryMonitor: ObservableObject {
 
         guard let event = Self.parseV2Frame(normalized) else { return }
 
-        DispatchQueue.main.async {
-            var updated = self.telemetry
-            updated.isReceiverConnected = true
-            switch event {
-            case .battery(let batt):
-                updated.battery = batt
-                updated.isHandsetOnline = true
-            case .linkState(let isOnline):
-                updated.isHandsetOnline = isOnline
-            case .deviceString(_, let value):
-                updated.handsetIdentifier = value
-            }
-            updated.lastUpdatedAt = Date()
-            self.telemetry = updated
-        }
+        applyTelemetryEvent(event)
     }
 
-    /// Sends the 19-byte Host Keepalive frame to activate/renew the 90-second host mode lease.
+    func applyTelemetryEvent(_ event: V2TelemetryEvent, now: Date = Date()) {
+        // Accept sleep reports while locked, but never carry an awake window across wake.
+        if isHostSessionSuspended {
+            switch event {
+            case .handsetGoingDown, .linkState(isOnline: false): break
+            default: return
+            }
+        }
+        var updated = telemetry
+        updated.isReceiverConnected = true
+        switch event {
+        case .battery(let battery):
+            updated.battery = battery
+            updated.isHandsetOnline = true
+            lastHandsetActivityAt = now
+            lastBatteryTelemetryAt = now
+        case .linkState(let online):
+            updated.isHandsetOnline = online
+            lastHandsetActivityAt = online ? now : nil
+        case .handsetGoingDown:
+            updated.isHandsetOnline = false
+            lastHandsetActivityAt = nil
+        case .handsetBooted, .handsetActivity:
+            updated.isHandsetOnline = true
+            lastHandsetActivityAt = now
+        case .deviceString(_, let value):
+            updated.handsetIdentifier = value
+        }
+        updated.lastUpdatedAt = now
+        telemetry = updated
+        if event == .handsetBooted, updated.battery == nil { queryHIDReadOnly() }
+    }
+
+    /// Explicit opt-in only. Normal operation never renews a host lease.
     public func sendHIDHostKeepalive() {
+        guard let device = activeHIDDevice, !isHostSessionSuspended else { return }
+        querySequence &+= 1
+        sendHIDReportBytes(device: device, frame: Self.makeV2HostKeepaliveFrame(sequence: querySequence))
+    }
+
+    public func releaseHIDHostKeepalive() {
         guard let device = activeHIDDevice else { return }
         querySequence &+= 1
-        let frame = Self.makeV2HostKeepaliveFrame(sequence: querySequence)
-        sendHIDReportBytes(device: device, frame: frame)
+        sendHIDReportBytes(device: device, frame: Self.makeV2HostKeepaliveReleaseFrame(sequence: querySequence))
+    }
+
+    public func releaseHostPowerLeases() {
+        guard activeHIDDevice != nil else { return }
+        setVoiceSleepInhibit(active: false)
+        releaseHIDHostKeepalive()
     }
 
     /// Sends the 19-byte Voice Sleep Inhibit frame (`field = 0x0A`) to keep the wireless handset's
     /// RF microphone stream awake while recording (`active = true`) or allow normal power-saving (`false`).
     public func setVoiceSleepInhibit(active: Bool) {
-        guard let device = activeHIDDevice else { return }
+        guard let device = activeHIDDevice, !active || !isHostSessionSuspended else { return }
         querySequence &+= 1
         let frame = Self.makeV2VoiceInhibitFrame(active: active, sequence: querySequence)
         sendHIDReportBytes(device: device, frame: frame)
     }
 
-    /// Sends strictly read-only Output Reports (`op = 0x01`) for battery `(0x08, 0x01)` and link state `(0x01, 0x01)`.
+    /// Link state is local to the receiver. Reading the battery crosses the radio link.
     public func queryHIDReadOnly() {
-        guard let device = activeHIDDevice else { return }
-        sendHIDReadFrame(device: device, target: 0x08, field: 0x01)
+        guard let device = activeHIDDevice, !isHostSessionSuspended else { return }
         sendHIDReadFrame(device: device, target: 0x01, field: 0x01)
+        guard shouldQueryHandsetBattery(at: Date()) else { return }
+        sendHIDReadFrame(device: device, target: 0x08, field: 0x01)
+    }
+
+    func shouldQueryHandsetBattery(at now: Date) -> Bool {
+        guard !isHostSessionSuspended, Self.shouldAllowHandsetBatteryRead(
+            isHandsetOnline: telemetry.isHandsetOnline,
+            lastHandsetActivityAt: lastHandsetActivityAt,
+            now: now
+        ) else { return false }
+        if telemetry.battery != nil, let lastBatteryTelemetryAt,
+           now.timeIntervalSince(lastBatteryTelemetryAt) < 3.0 { return false }
+        return true
     }
 
     private func sendHIDReadFrame(device: IOHIDDevice, target: UInt8, field: UInt8) {

@@ -100,6 +100,7 @@ public final class AppCoordinator: ObservableObject {
     private var activeCapturedContext: CapturedFocusContext?
     private var permissionMonitorTimer: Timer?
     private var appActiveObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
     private var isMainConsoleVisible: Bool = false
     private var cancellables = Set<AnyCancellable>()
 
@@ -151,6 +152,17 @@ public final class AppCoordinator: ObservableObject {
         if let observer = appActiveObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+    }
+
+    @MainActor public func prepareForTermination() {
+        resetPendingInput()
+        hotkeyInterceptor.stop()
+        permissionMonitorTimer?.invalidate()
+        telemetryMonitor.releaseHostPowerLeases()
+        telemetryMonitor.stop()
     }
 
     public func start() {
@@ -159,6 +171,15 @@ public final class AppCoordinator: ObservableObject {
         focusBridge.startForegroundPrewarm()
 
         installAppActivationObserver()
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.resetPendingInput()
+                self.telemetryMonitor.releaseHostPowerLeases()
+            }
+        }
         refreshAllPermissionStates(autoRecover: true)
         updatePermissionPollingSchedule()
 
@@ -254,9 +275,14 @@ public final class AppCoordinator: ObservableObject {
         fallbackHoldTimers.removeAll()
         fallbackPendingSingleTap.removeAll()
         fallbackDidFireLongStart.removeAll()
-        // A missing key-up after removal must not leave the microphone running.
-        if activeRecordingSessionID != nil || v2GestureRouter.isPreRollArmed || hotkeyInterceptor.stateMachine.state != .idle {
+        // The session ID clears on key-up, before the 110 ms audio drain ends.
+        if activeRecordingSessionID != nil || audioFrameContinuation != nil {
             cancelActiveSession()
+        } else if v2GestureRouter.isPreRollArmed || isKeyboardF17PreRollActive || hotkeyInterceptor.stateMachine.state != .idle {
+            cancelPreRollTimeoutTimer()
+            v2GestureRouter.reset()
+            cancelPreRollSilently()
+            if isSkillPreselectActive { dismissSkillPreselect() }
         }
         hotkeyInterceptor.resetInputState()
     }
@@ -335,12 +361,12 @@ public final class AppCoordinator: ObservableObject {
             if axOK && (!hotkeyInterceptor.isTapRunning || !prevAX) {
                 _ = hotkeyInterceptor.start()
             }
-            if inputOK && (!prevInput || (isWhisPromptHardwareConnected && !telemetryMonitor.isHIDTelemetryConnected)) {
+            // Only permission transitions warrant a reprobe. This runs every 0.6 s
+            // while the console is visible, even if the receiver cannot open.
+            if inputOK && !prevInput {
                 telemetryMonitor.restartHIDManager()
-                telemetryMonitor.refreshAll()
             } else if axOK && !prevAX {
                 telemetryMonitor.restartHIDIfNeeded()
-                telemetryMonitor.refreshAll()
             }
         }
 
@@ -500,7 +526,10 @@ public final class AppCoordinator: ObservableObject {
             .map { $0.contains(where: \.isWhisPrompt) }
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] _ in self?.telemetryMonitor.refreshAll() }
+            .sink { [weak self] _ in
+                guard let monitor = self?.telemetryMonitor, !monitor.isHIDTelemetryConnected else { return }
+                monitor.refreshAll()
+            }
             .store(in: &cancellables)
 
         deviceManager.onActiveDeviceChanged = { [weak self] newDevice in
@@ -514,6 +543,11 @@ public final class AppCoordinator: ObservableObject {
                 self.deviceManager.refreshDevices()
                 self.refreshAllPermissionStates(autoRecover: true)
             }
+        }
+
+        // A lock or dark display can swallow the key-up even if the Mac stays awake.
+        telemetryMonitor.onHostSessionSuspended = { [weak self] in
+            self?.resetPendingInput()
         }
 
         telemetryMonitor.onHardwareGesture = { [weak self] event in
@@ -552,7 +586,7 @@ public final class AppCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, !self.isKeyboardFirstMode else { return }
                 self.lastHardwareKeyPulse = HardwareKeyPulse(keyCode: keyCode, isDown: isDown)
-                if isDown {
+                if isDown, ScepterHardwareButton.exactFrom(virtualKeyCode: keyCode) != nil {
                     self.telemetryMonitor.notifyHardwareActivity()
                 }
             }
@@ -954,6 +988,7 @@ public final class AppCoordinator: ObservableObject {
     // MARK: - Protocol v2 Hardware Gesture Closed-Loop (Report ID 0x04)
 
     private func handleProtocolV2Gesture(_ event: ScepterKeyGestureEvent) {
+        guard !telemetryMonitor.isHostSessionSuspended else { return }
         // 1. Always drive 3D stage physical press & rebound feedback immediately.
         let keyCode = event.button.virtualKeyCode
         switch event.gesture {
@@ -1155,6 +1190,10 @@ public final class AppCoordinator: ObservableObject {
     // MARK: - Hotkey Action Pipeline (CGEventTap Keyboard Channel)
 
     private func handleHotkeyAction(_ action: HotkeyAction) {
+        if telemetryMonitor.isHostSessionSuspended {
+            hotkeyInterceptor.resetInputState()
+            return
+        }
         let swapped = swapHoldAndTap
         switch action {
         case .startPreRoll:
@@ -1526,6 +1565,7 @@ public final class AppCoordinator: ObservableObject {
         activeSessionTask?.cancel()
         audioSessionGeneration &+= 1
         let sessionID = UUID()
+        let generation = audioSessionGeneration
         activeRecordingSessionID = sessionID
         activeCapturedContext = nil
         activeTargetApp = focusBridge.currentForegroundApp()
@@ -1603,9 +1643,10 @@ public final class AppCoordinator: ObservableObject {
         }
 
         activeSessionTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.audioSessionGeneration == generation else { return }
             if !audioStartedImmediately {
                 let micGranted = await AudioCaptureService.requestMicrophonePermission()
+                guard !Task.isCancelled, self.audioSessionGeneration == generation else { return }
                 self.isMicrophoneAuthorized = micGranted
                 guard micGranted else {
                     self.abortWithError(AudioCaptureError.microphonePermissionDenied.localizedDescription)
@@ -1657,7 +1698,7 @@ public final class AppCoordinator: ObservableObject {
                         }
                     }
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.audioSessionGeneration == generation else { return }
                 self.attachAudioSenderPipeline(stream: audioStream, to: asr)
             } catch {
                 if !Task.isCancelled && self.activeRecordingSessionID == sessionID {
@@ -1700,6 +1741,7 @@ public final class AppCoordinator: ObservableObject {
                 try? await Task.sleep(nanoseconds: 110_000_000)
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else {
                     capturedContinuation?.finish()
+                    startupTask?.cancel()
                     return
                 }
                 self.audioCapture.stop(flushRemaining: true)

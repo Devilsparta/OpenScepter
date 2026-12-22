@@ -131,9 +131,14 @@ OpenScepter/
 ## Release Highlights & Architecture Details
 
 <details>
-<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.5.0)</strong></summary>
+<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.5.1)</strong></summary>
 
-These notes describe controls as they worked in each release. For current instructions, see the [v1.5.0 user guide](docs/USER_GUIDE.en.md).
+These notes describe controls as they worked in each release. For current instructions, see the [v1.5.1 user guide](docs/USER_GUIDE.en.md).
+
+- **v1.5.1 (build 30) · Lower standby power use for the handheld**
+  - Connecting the receiver clears any lingering host lease. The 25-second lease renewal and device polling are gone. The only scheduled telemetry check looks for the official client on the Mac once a minute.
+  - Sleep, boot, and motion notifications update handset status. A wireless battery query requires activity within the past five seconds and no offline indication. Fresh battery readings suppress repeat queries for three seconds.
+  - Locking the Mac, turning off the display, putting the system to sleep, or quitting stops recording and pre-roll and releases both power leases. Unlocking or waking the Mac sends no handset query.
 
 - **v1.5.0 (build 29) · Automatic switching when the receiver connects or disconnects**
   - With WhisPrompt connected, Home shows telemetry and firmware status. Key Bindings opens the 60 fps 3D handheld view. Button A (`F17`) and Protocol v2 take over by default. Keyboard Backup temporarily switches to the keyboard until you reconnect the receiver.
