@@ -8,6 +8,8 @@
 
 OpenScepter 是一款开源的 macOS 菜单栏工具，让你用语音输入、改稿，也能快速切换 AI 会话和应用窗口。
 
+https://github.com/user-attachments/assets/7dcb8e2b-64ea-4b8c-8b9e-88bb6e227956
+
 > [!TIP]
 > **没有买手持硬件能用吗？完全能！**
 >

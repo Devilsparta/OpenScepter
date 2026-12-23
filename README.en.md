@@ -8,6 +8,8 @@
 
 OpenScepter is an open-source macOS menu bar app for dictating and editing text by voice and switching between AI sessions and app windows.
 
+https://github.com/user-attachments/assets/f5638fd7-8bd9-431c-b59f-dd9da7d19965
+
 > [!TIP]
 > **No handheld hardware? Works out of the box!**
 >
