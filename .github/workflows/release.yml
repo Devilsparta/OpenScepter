@@ -17,11 +17,11 @@ permissions:
 jobs:
   release:
     name: Build & Publish macOS Release (arm64)
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -63,7 +63,7 @@ jobs:
           ./scripts/package-release.sh "${APP_VERSION}"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag_name }}
           name: OpenScepter ${{ steps.meta.outputs.tag_name }}

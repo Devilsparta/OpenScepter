@@ -1,0 +1,109 @@
+name: CI infrastructure retry
+
+on:
+  workflow_run:
+    workflows: ["CI", "Release"]
+    types: [completed]
+
+jobs:
+  retry-runner-outage:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: write
+      contents: read
+    # A rerun can emit another completion event for the same run.
+    concurrency:
+      group: infra-retry-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+
+    steps:
+      # Never check out or execute the triggering branch in this privileged job.
+      - name: Retry runner outages without repeating real step failures
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 -u - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+
+          run = f"repos/{os.environ['REPO']}/actions/runs/{os.environ['RUN_ID']}"
+          attempt = int(os.environ["RUN_ATTEMPT"])
+          delays = (120, 300, 600)
+
+          def get(endpoint, *flags):
+              return json.loads(subprocess.check_output(["gh", "api", endpoint, *flags]))
+
+          def retry_endpoint():
+              pages = get(f"{run}/jobs?per_page=50", "--paginate", "--slurp")
+              jobs = [job for page in pages for job in page["jobs"]]
+              if any(job["run_attempt"] != attempt for job in jobs):
+                  print("The job list has moved to another attempt. Stopping.")
+                  return None
+
+              # A concrete step failure takes precedence over other jobs without runners.
+              for job in jobs:
+                  if not job.get("runner_name"):
+                      continue
+                  for step in job.get("steps") or []:
+                      if step.get("conclusion") in ("failure", "timed_out"):
+                          print(f"Job {job['id']}, step {step['number']} ended with "
+                                f"{step['conclusion']} on a runner. No retry.")
+                          return None
+
+              # Hosted capacity failures can leave only a cancelled, unassigned job.
+              # Retry the entire run in that case, since failed-only may skip that job.
+              unassigned = [
+                  job for job in jobs
+                  if job["conclusion"] in ("failure", "cancelled")
+                  and not job.get("runner_name") and not job.get("steps")
+              ]
+              if any(job["conclusion"] == "cancelled" for job in unassigned):
+                  print("A job was cancelled before runner assignment. Retrying the full run.")
+                  return "rerun"
+
+              failed = [job["id"] for job in jobs if job["conclusion"] == "failure"]
+              if not failed:
+                  print("No failed jobs eligible for an infrastructure retry.")
+                  return None
+              print(f"Jobs {failed} failed without a failed step on an assigned runner.")
+              return "rerun-failed-jobs"
+
+          # Use the original run's attempt number so duplicate events cannot reset the budget.
+          while attempt <= len(delays):
+              endpoint = retry_endpoint()
+              if not endpoint:
+                  sys.exit(0)
+              delay = delays[attempt - 1]
+              print(f"Run {run}, attempt {attempt} failed. Waiting {delay}s before retry.")
+              time.sleep(delay)
+
+              current = get(run)
+              if (current["run_attempt"] != attempt or current["status"] != "completed"
+                      or current["conclusion"] != "failure"):
+                  print("Run changed during backoff. Skipping the duplicate retry.")
+                  sys.exit(0)
+
+              subprocess.run(["gh", "api", "-X", "POST", f"{run}/{endpoint}"], check=True)
+              while True:
+                  time.sleep(30)
+                  current = get(run)
+                  # GitHub can briefly return the previous completed attempt after POST.
+                  if current["run_attempt"] > attempt and current["status"] == "completed":
+                      break
+
+              attempt = current["run_attempt"]
+              result = current["conclusion"]
+              print(f"Attempt {attempt} completed with {result}.")
+              if result != "failure":
+                  sys.exit(0)
+
+          print("Retry limit reached. The original run retains its failure status.")
+          PY
