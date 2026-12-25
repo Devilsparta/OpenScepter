@@ -29,7 +29,7 @@ public struct VolcengineASRConfiguration: Equatable, Sendable {
 }
 
 /// Live WebSocket streaming client for Volcengine Doubao Streaming Speech Large Model 2.0 (V3 SAUC).
-public final class VolcengineBigModelASR: ASRProvider {
+public final class VolcengineBigModelASR: ASREngine {
     private let configuration: VolcengineASRConfiguration
     private let session: URLSession
 

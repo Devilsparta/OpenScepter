@@ -54,6 +54,7 @@ The app's controls are in Chinese. Look for the labels in quotes.
 2. **Try dictation.** Go to Speech Engine ("语音引擎") → macOS Native Speech ("macOS 原生离线语音"). Under Recognition Language ("识别语言区域"), choose `en-US` for English. Click in the practice box at the bottom of Home, hold [Right Option ⌥](docs/USER_GUIDE.en.md#keyboard) or [button A](docs/USER_GUIDE.en.md#hardware), speak, and release. Allow Speech Recognition when prompted.
 3. **Enable cleanup and editing (optional).** In AI Mouthpiece ("智能嘴替"), enter your DeepSeek `API Key`. Keep `https://api.deepseek.com` and `deepseek-flash` or enter another provider's settings. Click Test Response ("测试嘴替响应"), wait for Connected ("连接正常"), then click Save Settings ("保存配置"). The test sends a real request and may incur charges. [Model setup](docs/USER_GUIDE.en.md#deepseek)
 4. **Use Doubao for transcription (optional).** In Speech Engine, choose Doubao Streaming 2.0 ("火山引擎 · 豆包流式大模型 2.0"). Enter your `AppID` and `Access Token`. Set `Resource ID` to the hourly plan ("2.0 小时版", `volc.seedasr.sauc.duration`). Click Test Connection ("测试语音连接"), then Save Settings ("保存配置") once connected. [Volcengine setup](docs/USER_GUIDE.en.md#doubao)
+5. **Compare Qwen engines.** Under Speech Engine, download [Qwen3-ASR for offline use on Apple silicon](docs/USER_GUIDE.en.md#qwen) or enter a regional API key for [Alibaba Cloud streaming](docs/USER_GUIDE.en.md#dashscope). The [local voice gate](docs/USER_GUIDE.en.md#vad) filters brief taps and skips transcription if it detects no speech.
 
 Credentials live in `~/Library/Application Support/OpenScepter/credentials.json` with permissions `0600`. Other settings live in `config.json` alongside it. Once you enter a model key, the app may connect to the endpoint as you start dictating. You can turn off connection prewarming ("按键时零成本预热连接") in AI Mouthpiece. [Where your audio and text go](docs/USER_GUIDE.en.md#privacy)
 
@@ -99,11 +100,16 @@ OpenScepter/
 │   │   │   ├── HotkeyStateMachine.swift # Hold, tap, and double-tap handling
 │   │   │   └── HotkeyInterceptor.swift  # CGEventTap and fallback handling
 │   │   ├── Audio/
+│   │   │   ├── VoiceActivityGate.swift
 │   │   │   ├── AudioDeviceManager.swift # Core Audio discovery and hot-plug events
 │   │   │   └── AudioCaptureService.swift # 16 kHz mono Int16 PCM, pre-roll, RMS
 │   │   ├── ASR/
 │   │   │   ├── GzipCodec.swift          # RFC 1952 gzip via libz
 │   │   │   ├── ASRProvider.swift        # Speech recognition interface
+│   │   │   ├── DashScopeRealtimeASR.swift
+│   │   │   ├── LocalQwenASR.swift
+│   │   │   ├── LocalQwenRuntimeManager.swift
+│   │   │   ├── QwenRuntime/
 │   │   │   ├── VolcengineProtocol.swift # Volcengine V3 binary frames
 │   │   │   ├── VolcengineBigModelASR.swift
 │   │   │   └── AppleNativeASR.swift     # Key-free SFSpeechRecognizer fallback
@@ -141,9 +147,14 @@ OpenScepter/
 ## Release Highlights & Architecture Details
 
 <details>
-<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.5.1)</strong></summary>
+<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.6.0)</strong></summary>
 
-These notes describe controls as they worked in each release. For current instructions, see the [v1.5.1 user guide](docs/USER_GUIDE.en.md).
+These notes describe controls as they worked in each release. For current instructions, see the [v1.6.0 user guide](docs/USER_GUIDE.en.md).
+
+- **v1.6.0 (build 31) · Local voice detection and four speech engines**
+  - The voice gate measures speech-band energy, zero crossings and background noise. It keeps about 350 ms of pre-roll and stays open for 1.8 seconds after speech. Doubao now allows 1.6 seconds for a pause.
+  - Local Qwen3-ASR runs the 0.6B or 1.7B model with Metal acceleration via MLX in an isolated Python environment. It supports live previews and an alternative WAV transcription endpoint. SwiftPM requires no third-party packages.
+  - Qwen3-ASR-Flash streams draft text from Beijing or Singapore and preserves completed sentences across pauses.
 
 - **v1.5.1 (build 30) · Lower standby power use for the handheld**
   - Connecting the receiver clears any lingering host lease. The 25-second lease renewal and device polling are gone. The only scheduled telemetry check looks for the official client on the Mac once a minute.

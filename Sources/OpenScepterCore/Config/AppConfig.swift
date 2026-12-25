@@ -2,13 +2,26 @@ import CoreGraphics
 import Foundation
 
 public enum ASRProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
+    case localQwenASR = "local_qwen_asr"
+    case dashscopeQwen = "dashscope_qwen"
     case volcengine = "volcengine"
     case appleNative = "apple_native"
 
     public var id: String { rawValue }
 
+    public var shortName: String {
+        switch self {
+        case .localQwenASR: return "本地 Qwen3"
+        case .dashscopeQwen: return "百炼 Qwen3"
+        case .volcengine: return "豆包2.0"
+        case .appleNative: return "原生识别"
+        }
+    }
+
     public var displayName: String {
         switch self {
+        case .localQwenASR: return "本地 Qwen3-ASR"
+        case .dashscopeQwen: return "阿里百炼 · Qwen3-ASR-Flash 实时流式"
         case .volcengine:
             return "火山引擎 · 豆包流式语音 2.0"
         case .appleNative:
@@ -331,12 +344,30 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var preferredMicrophoneKeyword: String
 
     // ASR settings
+    public var engineLabel: String {
+        if asrProvider == .localQwenASR {
+            return localQwenMode == .managed ? "本地 Qwen3 " + localQwenModel.label : "自定义 ASR"
+        }
+        return asrProvider.shortName
+    }
+
     public var asrProvider: ASRProviderType
     public var preferAppleNativeASR: Bool
     public var volcengineEndpoint: String
     public var volcengineResourceId: String
     public var volcengineEnableDDC: Bool
     public var appleSpeechLocale: String
+    public var vadGateEnabled: Bool
+    public var vadSensitivity: VADSensitivity
+    public var dashscopeEndpoint: String
+    public var dashscopeModel: String
+    public var dashscopeLanguage: String
+    public var localQwenModel: LocalQwenModel
+    public var localQwenSource: LocalQwenSource
+    public var localQwenMode: LocalQwenMode
+    public var localQwenEndpoint: String
+    public var localQwenEndpointModel: String
+    public var localQwenPreview: Bool
     public var customVocabulary: [String]
 
     public static let defaultBuiltInVocabulary: [String] = [
@@ -449,6 +480,17 @@ public struct AppConfig: Codable, Equatable, Sendable {
         volcengineResourceId: String = "volc.seedasr.sauc.duration",
         volcengineEnableDDC: Bool = false,
         appleSpeechLocale: String = "zh-CN",
+        vadGateEnabled: Bool = true,
+        vadSensitivity: VADSensitivity = .balanced,
+        dashscopeEndpoint: String = DashScopeConfiguration.beijing,
+        dashscopeModel: String = DashScopeConfiguration.defaultModel,
+        dashscopeLanguage: String = "",
+        localQwenModel: LocalQwenModel = .small,
+        localQwenSource: LocalQwenSource = .mirror,
+        localQwenMode: LocalQwenMode = .managed,
+        localQwenEndpoint: String = "http://127.0.0.1:8000/v1/audio/transcriptions",
+        localQwenEndpointModel: String = "whisper-1",
+        localQwenPreview: Bool = true,
         customVocabulary: [String] = AppConfig.defaultBuiltInVocabulary,
         llmBaseURL: String = "https://api.deepseek.com",
         llmModel: String = "deepseek-flash",
@@ -504,6 +546,17 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.volcengineResourceId = volcengineResourceId
         self.volcengineEnableDDC = volcengineEnableDDC
         self.appleSpeechLocale = appleSpeechLocale
+        self.vadGateEnabled = vadGateEnabled
+        self.vadSensitivity = vadSensitivity
+        self.dashscopeEndpoint = dashscopeEndpoint
+        self.dashscopeModel = dashscopeModel
+        self.dashscopeLanguage = dashscopeLanguage
+        self.localQwenModel = localQwenModel
+        self.localQwenSource = localQwenSource
+        self.localQwenMode = localQwenMode
+        self.localQwenEndpoint = localQwenEndpoint
+        self.localQwenEndpointModel = localQwenEndpointModel
+        self.localQwenPreview = localQwenPreview
         self.customVocabulary = customVocabulary
         self.llmBaseURL = llmBaseURL
         self.llmModel = llmModel
@@ -583,6 +636,17 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.volcengineResourceId = try c.decodeIfPresent(String.self, forKey: .volcengineResourceId) ?? d.volcengineResourceId
         self.volcengineEnableDDC = try c.decodeIfPresent(Bool.self, forKey: .volcengineEnableDDC) ?? false
         self.appleSpeechLocale = try c.decodeIfPresent(String.self, forKey: .appleSpeechLocale) ?? d.appleSpeechLocale
+        self.vadGateEnabled = try c.decodeIfPresent(Bool.self, forKey: .vadGateEnabled) ?? d.vadGateEnabled
+        self.vadSensitivity = try c.decodeIfPresent(VADSensitivity.self, forKey: .vadSensitivity) ?? d.vadSensitivity
+        self.dashscopeEndpoint = try c.decodeIfPresent(String.self, forKey: .dashscopeEndpoint) ?? d.dashscopeEndpoint
+        self.dashscopeModel = try c.decodeIfPresent(String.self, forKey: .dashscopeModel) ?? d.dashscopeModel
+        self.dashscopeLanguage = try c.decodeIfPresent(String.self, forKey: .dashscopeLanguage) ?? d.dashscopeLanguage
+        self.localQwenModel = try c.decodeIfPresent(LocalQwenModel.self, forKey: .localQwenModel) ?? d.localQwenModel
+        self.localQwenSource = try c.decodeIfPresent(LocalQwenSource.self, forKey: .localQwenSource) ?? d.localQwenSource
+        self.localQwenMode = try c.decodeIfPresent(LocalQwenMode.self, forKey: .localQwenMode) ?? d.localQwenMode
+        self.localQwenEndpoint = try c.decodeIfPresent(String.self, forKey: .localQwenEndpoint) ?? d.localQwenEndpoint
+        self.localQwenEndpointModel = try c.decodeIfPresent(String.self, forKey: .localQwenEndpointModel) ?? d.localQwenEndpointModel
+        self.localQwenPreview = try c.decodeIfPresent(Bool.self, forKey: .localQwenPreview) ?? d.localQwenPreview
         let decodedVocab = try c.decodeIfPresent([String].self, forKey: .customVocabulary) ?? []
         self.customVocabulary = decodedVocab.isEmpty ? Self.defaultBuiltInVocabulary : decodedVocab
         self.llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? d.llmBaseURL
@@ -752,15 +816,32 @@ public struct CredentialsConfig: Codable, Equatable, Sendable {
     public var volcengineAppKey: String
     public var volcengineAccessKey: String
     public var llmAPIKey: String
+    public var dashscopeAPIKey: String
+    public var localASRKey: String
 
     public init(
         volcengineAppKey: String = "",
         volcengineAccessKey: String = "",
-        llmAPIKey: String = ""
+        llmAPIKey: String = "",
+        dashscopeAPIKey: String = "",
+        localASRKey: String = ""
     ) {
         self.volcengineAppKey = volcengineAppKey
         self.volcengineAccessKey = volcengineAccessKey
         self.llmAPIKey = llmAPIKey
+        self.dashscopeAPIKey = dashscopeAPIKey
+        self.localASRKey = localASRKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            volcengineAppKey: try values.decodeIfPresent(String.self, forKey: .volcengineAppKey) ?? "",
+            volcengineAccessKey: try values.decodeIfPresent(String.self, forKey: .volcengineAccessKey) ?? "",
+            llmAPIKey: try values.decodeIfPresent(String.self, forKey: .llmAPIKey) ?? "",
+            dashscopeAPIKey: try values.decodeIfPresent(String.self, forKey: .dashscopeAPIKey) ?? "",
+            localASRKey: try values.decodeIfPresent(String.self, forKey: .localASRKey) ?? ""
+        )
     }
 }
 
@@ -925,7 +1006,7 @@ public final class ConfigStore: ObservableObject {
     public func reconcileASRProviderWithCredentials() -> Bool {
         let hasAppKey = !credentials.volcengineAppKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasAccessKey = !credentials.volcengineAccessKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if hasAppKey && hasAccessKey && !config.preferAppleNativeASR && config.asrProvider != .volcengine {
+        if hasAppKey && hasAccessKey && !config.preferAppleNativeASR && config.asrProvider == .appleNative {
             config.asrProvider = .volcengine
             return true
         }

@@ -20,11 +20,13 @@ let package = Package(
         .target(
             name: "OpenScepterCore",
             path: "Sources/OpenScepterCore",
+            resources: [.copy("ASR/QwenRuntime")],
             linkerSettings: [
                 .linkedLibrary("z"),
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("Accelerate"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreMedia"),

@@ -22,3 +22,7 @@ public protocol ASRProvider: AnyObject {
 
     func cancelSession() async
 }
+
+public protocol ASREngine: ASRProvider {
+    func testConnection() async throws -> ASRConnectionTestResult
+}

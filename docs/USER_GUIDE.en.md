@@ -66,7 +66,7 @@ If Home reports that the official WhisPrompt client is running, choose **Quit th
 
 ## 3. Set Up Speech Recognition & AI Mouthpiece
 
-Pick one speech engine to turn audio into text. [macOS Native Speech](#mac) works without an account. [Doubao](#doubao) is optional. You can pair either engine with [a language model](#deepseek) for cleanup, drafting, and editing.
+Pick one speech engine to turn audio into text. [macOS Native Speech](#mac) works without an account. Other options include [Doubao](#doubao), [local Qwen](#qwen), and [Alibaba Cloud streaming](#dashscope). You can pair any engine with [a language model](#deepseek) for cleanup, drafting, and editing.
 
 <a id="mac"></a>
 
@@ -106,7 +106,28 @@ Skip this section if you're using macOS Native Speech. If you have a Volcengine 
 3. Click **Create Application ("创建应用")**. Enter a name such as `openscepter` and a short description. Select the hourly plan ("豆包流式语音识别模型2.0（小时版）") and finish creating the app.
 4. Open the [Doubao Streaming ASR 2.0 hourly service page](https://console.volcengine.com/speech/service/10038). Select your app at the top. Scroll to **API Credentials ("服务接口认证信息")** and find `AppID`. Click the eye next to `Access Token` to reveal the full token. Keep the page open.
 
-In OpenScepter, go to **Speech Engine ("语音引擎") → Doubao Streaming 2.0 ("火山引擎 · 豆包流式大模型 2.0")**. Copy both values into the matching fields. Leave `Resource ID` on the 2.0 hourly plan ("2.0 小时版"). Click **Test Connection ("测试语音连接")**. When you see Connected ("连接正常") in green, click **Save Settings ("保存配置")**.
+In OpenScepter, go to **Speech Engine ("语音引擎") → Doubao Streaming 2.0 ("火山引擎 · 豆包流式大模型 2.0")**. Copy both values into the matching fields. Leave `Resource ID` on the 2.0 hourly plan ("2.0 小时版"). Click **Test Connection ("测试语音连接")**. When the connection test shows a green success message, click **Save Settings ("保存配置")**.
+
+<a id="qwen"></a>
+
+### 3.4 Run Qwen3-ASR offline on Apple silicon
+
+1. Open Speech Engine ("语音引擎") → Local Qwen3-ASR ("本地 Qwen3-ASR") → Managed MLX ("本机托管 · MLX"). Start with 0.6B for speed or compare it with 1.7B for accuracy. The 8-bit weights take about 1.01 GB and 2.46 GB respectively. Allow extra space for the runtime.
+2. Choose Hugging Face or the mirror. Click Install Runtime and Download Model ("一键安装运行时并下载模型"). Setup requires internet access and tries the other model source if a download fails. The isolated Python environment and weights live in `~/Library/Application Support/OpenScepter/local-qwen-asr/`.
+3. Click Preload ("预热加载"), then Test Local Engine ("测试本地引擎"). Try dictating on the Home page. Optional previews update roughly every 1.2 seconds for the first 30 seconds. Release the key for the full transcript. The app unloads the model when you click Free Memory ("释放内存"), switch engines or leave it idle for 30 minutes.
+4. To use your own server, select Custom Endpoint ("自定义兼容端点"). Enter a URL compatible with `POST /v1/audio/transcriptions`, the model name and an optional API key. Use a trusted server because it receives the complete WAV recording.
+
+<a id="dashscope"></a>
+
+### 3.5 Stream to Alibaba Cloud Model Studio
+
+In Speech Engine, select Qwen3-ASR-Flash ("阿里百炼"). Choose Beijing ("北京") or Singapore ("新加坡") and enter an API key for that region. Keep `qwen3-asr-flash-realtime` and use Auto ("自动识别") for mixed languages. Click Test Connection ("测试语音连接") and save. The test sends 200 ms of silence and may incur charges.
+
+<a id="vad"></a>
+
+### 3.6 Adjust the voice gate
+
+Under the microphone picker, start with Balanced ("均衡推荐"). Try Sensitive ("高灵敏") for soft speech or Strict ("严格降噪") in a noisy room. The gate keeps about 350 ms before speech and stays open for 1.8 seconds after it. If it detects no speech, the app skips recognition. Turn off "智能人声探测门控" to compare unfiltered input.
 
 <a id="practice"></a>
 
@@ -203,6 +224,8 @@ Click the OpenScepter menu bar icon and choose **Input Microphone ("输入麦克
 OpenScepter runs no relay server. The services you choose receive the data they need directly.
 
 - **Doubao** receives your audio and vocabulary hints through your Volcengine account.
+- **Managed Qwen** processes audio locally. Cloud skills can still send the transcript to your language model.
+- **Alibaba Cloud** receives streaming audio. A **custom endpoint** receives the entire WAV file.
 - **macOS Native Speech** uses Apple's speech recognition. Processing may happen on your Mac or on Apple's servers depending on the language and installed speech resources. See [Apple's Mac user guide](https://support.apple.com/guide/mac-help/use-dictation-mh40584/mac).
 - **The language model you configure** receives text for cleanup, editing, and correction summaries. This can include a selection, a full draft, or relevant vocabulary.
 - **Connection prewarming** is on by default. With a model key configured, pressing the talk key can send a `HEAD` request to the model endpoint even during dictation. It carries no API key, audio, or prompt. To disable it, turn off "按键时零成本预热连接" under AI Mouthpiece.

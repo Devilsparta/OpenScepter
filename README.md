@@ -50,6 +50,7 @@ brew install --cask devilsparta/tap/open-scepter
 2. **先试说。** 在「语音引擎」选「macOS 原生离线语音」。点进「首页」底部的演练沙盒，按住 [右 Option ⌥](docs/USER_GUIDE.md#keyboard) 或 [手持按键 A](docs/USER_GUIDE.md#hardware) 说话，松手看文字。首次使用按提示允许「语音识别」。
 3. **想去口癖、顺语序或改稿？** 在「智能嘴替」填入 DeepSeek 的 `API Key`，保留 `https://api.deepseek.com` 和 `deepseek-flash`，也可换用其他兼容 OpenAI 的接口。点「测试嘴替响应」，看到「连接正常」后点「保存配置」。测试会发出真实请求，可能计费。[查看模型设置](docs/USER_GUIDE.md#deepseek)
 4. **想用豆包识别？** 在「语音引擎」选「火山引擎 · 豆包流式大模型 2.0」，填入 `AppID` 和 `Access Token`，`Resource ID` 选「2.0 小时版」（`volc.seedasr.sauc.duration`）。点「测试语音连接」，成功后点「保存配置」。[查看开通步骤](docs/USER_GUIDE.md#doubao)
+5. **想比较两种 Qwen 识别效果？** 在「语音引擎」选[本地 Qwen3-ASR](docs/USER_GUIDE.md#qwen) 下载模型，用 Apple Silicon 离线识别，也可以选[阿里百炼实时流式](docs/USER_GUIDE.md#dashscope)，填入对应地域的密钥。默认开启的[智能人声探测](docs/USER_GUIDE.md#vad)会过滤短促敲击，没检测到说话就不提交识别。
 
 密钥存放在本机 `~/Library/Application Support/OpenScepter/credentials.json`（权限 `0600`），普通配置在同目录的 `config.json`。填入模型密钥后，默认开启的「按键时零成本预热连接」可能在听写时提前联网，可在「智能嘴替」关闭。[了解语音与文字发往哪里](docs/USER_GUIDE.md#privacy)
 
@@ -95,11 +96,16 @@ OpenScepter/
 │   │   │   ├── HotkeyStateMachine.swift # 长按/单击/双击 ⌘A 避让状态机
 │   │   │   └── HotkeyInterceptor.swift  # CGEventTap 全局拦截与优雅降级
 │   │   ├── Audio/
+│   │   │   ├── VoiceActivityGate.swift
 │   │   │   ├── AudioDeviceManager.swift # CoreAudio 设备枚举与热插拔监听
 │   │   │   └── AudioCaptureService.swift # 16kHz Int16 Mono PCM + 预缓冲 + RMS
 │   │   ├── ASR/
 │   │   │   ├── GzipCodec.swift          # libz RFC 1952 Gzip 编解码
 │   │   │   ├── ASRProvider.swift        # ASR 抽象协议
+│   │   │   ├── DashScopeRealtimeASR.swift
+│   │   │   ├── LocalQwenASR.swift
+│   │   │   ├── LocalQwenRuntimeManager.swift
+│   │   │   ├── QwenRuntime/
 │   │   │   ├── VolcengineProtocol.swift # 火山 V3 二进制帧编解码
 │   │   │   ├── VolcengineBigModelASR.swift
 │   │   │   └── AppleNativeASR.swift     # SFSpeechRecognizer 免 Key 兜底
@@ -137,9 +143,14 @@ OpenScepter/
 ## 版本演进与底层架构细节
 
 <details>
-<summary><strong>📜 点击展开完整版本演进与底层技术实现（v0.3 – v1.5.1）</strong></summary>
+<summary><strong>📜 点击展开完整版本演进与底层技术实现（v0.3 – v1.6.0）</strong></summary>
 
-以下记录保留各版本当时的操作方式。当前操作见 [v1.5.1 使用说明](docs/USER_GUIDE.md)。
+以下记录保留各版本当时的操作方式。当前操作见 [v1.6.0 使用说明](docs/USER_GUIDE.md)。
+
+- **v1.6.0（build 31）本地人声门控与四引擎切换**
+  - 本地门控结合频带能量、过零率和自适应底噪，保留约 350 ms 预录与 1.8 秒停顿。豆包的断句窗口调整为 1.6 秒。
+  - 本地 Qwen3-ASR 通过独立的 Python 环境和 MLX 使用 Metal 加速，支持 0.6B / 1.7B、实时预览和自定义 WAV 转写端点。SwiftPM 无需第三方包。
+  - 百炼 Qwen3-ASR-Flash 支持北京和新加坡地域，实时显示草稿并保留跨句识别结果。
 
 - **v1.5.1（build 30）手持设备待机省电**
   - 接收器连接时清除残留的主机租约，移除每 25 秒一次的续租和设备轮询。后台每分钟只检查本机官方客户端的运行状态。

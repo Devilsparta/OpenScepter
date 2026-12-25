@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="OpenScepter"
-APP_VERSION="${APP_VERSION:-1.5.1}"
-APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-30}"
+APP_VERSION="${APP_VERSION:-1.6.0}"
+APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-31}"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
@@ -68,6 +68,7 @@ build_via_swiftc_fallback() {
         -framework Cocoa \
         -framework SwiftUI \
         -framework WebKit \
+        -framework Accelerate \
         -framework AVFoundation \
         -framework CoreAudio \
         -framework AudioToolbox \
@@ -85,7 +86,9 @@ build_via_swiftc_fallback() {
 
 BIN_PATH=""
 echo "==> Building ${APP_NAME} (release)..."
-if swift build -c release; then
+if [[ "${OPENSCEPTER_FORCE_SWIFTC:-0}" == "1" ]]; then
+    build_via_swiftc_fallback
+elif swift build -c release; then
     BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
 else
     echo "Warning: 'swift build -c release' failed (likely CLT beta SDK incompatibility)."
@@ -101,6 +104,7 @@ echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
+cp -R Sources/OpenScepterCore/ASR/QwenRuntime "${RESOURCES_DIR}/"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 
@@ -142,6 +146,10 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>使用自定义局域网语音识别端点时，OpenScepter 需要连接你指定的转写服务。</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>OpenScepter 需要访问麦克风（优先锁定 WhisPrompt USB 声卡）以采集 16kHz PCM 实时语音用于转写与智能嘴替。</string>
     <key>NSSpeechRecognitionUsageDescription</key>

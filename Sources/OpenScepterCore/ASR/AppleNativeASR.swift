@@ -21,7 +21,7 @@ public enum AppleNativeASRError: LocalizedError {
 
 /// Keyless fallback ASR provider powered by macOS `SFSpeechRecognizer`.
 /// Accepts the same 16kHz Int16 Mono PCM frames produced by `AudioCaptureService`.
-public final class AppleNativeASR: ASRProvider {
+public final class AppleNativeASR: ASREngine {
     private let localeIdentifier: String
     private let contextualStrings: [String]
 
@@ -48,6 +48,17 @@ public final class AppleNativeASR: ASRProvider {
                 continuation.resume(returning: status)
             }
         }
+    }
+
+    public func testConnection() async throws -> ASRConnectionTestResult {
+        let start = Date()
+        guard await Self.requestSpeechAuthorization() == .authorized else {
+            throw AppleNativeASRError.permissionDenied
+        }
+        guard SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier))?.isAvailable == true else {
+            throw AppleNativeASRError.recognizerUnavailable(localeIdentifier)
+        }
+        return .init(successMessage: "系统识别可用", latencyMs: Int(-start.timeIntervalSinceNow * 1000))
     }
 
     public func startSession(

@@ -1,0 +1,84 @@
+{
+  "mlx-community/Qwen3-ASR-0.6B-8bit": {
+    "revision": "89e96d92ba34aca20b3e29fb10cc284097d1219f",
+    "files": {
+      "chat_template.json": [
+        1161,
+        "c44736493efd71ec96218cc626904698cdb13235"
+      ],
+      "config.json": [
+        7187,
+        "845f0d3848c5240a7eee9e1676cbe241c1b92585"
+      ],
+      "generation_config.json": [
+        142,
+        "7382a4d347c0a865b76bb1b8277f66a5ac312854"
+      ],
+      "merges.txt": [
+        1671853,
+        "31349551d90c7606f325fe0f11bbb8bd5fa0d7c7"
+      ],
+      "model.safetensors": [
+        1006229426,
+        "b5bfe4abc1b4c6e58b633096682ec2b6297298add1527119936107d211adf0e8"
+      ],
+      "model.safetensors.index.json": [
+        71815,
+        "19ddb6277777ec48662d9942f1191d8795308bfd"
+      ],
+      "preprocessor_config.json": [
+        330,
+        "8f7f07346466d5d494ec0d4969d1c3d0190eed72"
+      ],
+      "tokenizer_config.json": [
+        12487,
+        "b93109843922a40c6654c5449d3bf95372267c66"
+      ],
+      "vocab.json": [
+        2776833,
+        "4783fe10ac3adce15ac8f358ef5462739852c569"
+      ]
+    }
+  },
+  "mlx-community/Qwen3-ASR-1.7B-8bit": {
+    "revision": "a8379a2e2f9e313c9292cdf1af4055ab56d50d55",
+    "files": {
+      "chat_template.json": [
+        1161,
+        "c44736493efd71ec96218cc626904698cdb13235"
+      ],
+      "config.json": [
+        7188,
+        "888cc7fae19ea9ede543b1ae82e9c78aa06104ca"
+      ],
+      "generation_config.json": [
+        142,
+        "7382a4d347c0a865b76bb1b8277f66a5ac312854"
+      ],
+      "merges.txt": [
+        1671853,
+        "31349551d90c7606f325fe0f11bbb8bd5fa0d7c7"
+      ],
+      "model.safetensors": [
+        2463307541,
+        "bf304b009cc7eca79283056f787b44c952d24ac22cec787b39732bba3c23c13c"
+      ],
+      "model.safetensors.index.json": [
+        78968,
+        "f0191caac2794d5b6fba0ab3eeb70f8eff90319e"
+      ],
+      "preprocessor_config.json": [
+        330,
+        "8f7f07346466d5d494ec0d4969d1c3d0190eed72"
+      ],
+      "tokenizer_config.json": [
+        12487,
+        "b93109843922a40c6654c5449d3bf95372267c66"
+      ],
+      "vocab.json": [
+        2776833,
+        "4783fe10ac3adce15ac8f358ef5462739852c569"
+      ]
+    }
+  }
+}

@@ -6,6 +6,7 @@ struct VoiceEnginePageView: View {
     @ObservedObject var configStore: ConfigStore
     @ObservedObject var deviceManager: AudioDeviceManager
 
+    @ObservedObject private var runtime = LocalQwenRuntimeManager.shared
     @State private var selectedResourcePreset: VolcengineResourcePreset = .seedASR
     @State private var isTestingASR = false
     @State private var asrTestSuccess: Bool?
@@ -22,62 +23,57 @@ struct VoiceEnginePageView: View {
             VStack(alignment: .leading, spacing: 20) {
                 PageHeaderView(
                     title: "语音引擎",
-                    subtitle: "切换豆包流式大模型 2.0 或 macOS 原生离线识别，管理专属麦克风与鉴权配置"
+                    subtitle: "选择语音识别引擎，调整麦克风与人声探测灵敏度"
                 )
 
-                // Top dual large mode selection cards
-                HStack(spacing: 16) {
-                    asrModeCard(
-                        provider: .volcengine,
-                        title: "火山引擎 · 豆包流式大模型 2.0",
-                        subtitle: "双向流式 WebSocket · 松手即出字 · 高精度标点与热词",
-                        icon: "waveform.path.ecg",
-                        recommended: true
-                    )
-                    asrModeCard(
-                        provider: .appleNative,
-                        title: "macOS 原生离线语音",
-                        subtitle: "系统内置 SFSpeechRecognizer · 免 Key 零成本兜底",
-                        icon: "apple.logo",
-                        recommended: false
-                    )
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
+                    asrModeCard(provider: .localQwenASR, title: "本地 Qwen3-ASR（Apple Silicon 离线）",
+                                subtitle: "中英技术混说 · Metal 加速 · 托管模式音频留在本机",
+                                icon: "cpu", badge: "本地首选 · 免 Key")
+                    asrModeCard(provider: .dashscopeQwen, title: "阿里百炼 · Qwen3-ASR-Flash 实时流式",
+                                subtitle: "全双工实时跳字 · 中英混说与自然标点",
+                                icon: "waveform.and.mic", badge: "云端推荐")
+                    asrModeCard(provider: .volcengine, title: "火山引擎 · 豆包流式大模型 2.0",
+                                subtitle: "双向流式 WebSocket · 1.6 秒断句窗口",
+                                icon: "waveform.path.ecg")
+                    asrModeCard(provider: .appleNative, title: "macOS 原生离线语音",
+                                subtitle: "系统内置 · 无需 API Key · 适合快速试用",
+                                icon: "apple.logo")
                 }
-
-                // Microphone selector card
                 microphoneCard
-
-                // Provider-specific settings card
-                if configStore.config.asrProvider == .volcengine {
-                    volcengineConfigCard
-                } else {
-                    appleNativeConfigCard
+                gateCard
+                switch configStore.config.asrProvider {
+                case .localQwenASR: localCard
+                case .dashscopeQwen: dashCard
+                case .volcengine: volcengineConfigCard
+                case .appleNative: appleNativeConfigCard
                 }
+                testControls
             }
             .padding(28)
         }
+        .onChange(of: configStore.config.asrProvider) { _, _ in asrTestMessage = nil }
         .onAppear {
             syncPresetSelection()
             deviceManager.refreshDevices()
         }
     }
 
-    // MARK: - Dual Mode Selection Cards
+    // MARK: - Engine Selection Cards
 
     private func asrModeCard(
         provider: ASRProviderType,
         title: String,
         subtitle: String,
         icon: String,
-        recommended: Bool
+        badge: String? = nil
     ) -> some View {
         let isSelected = configStore.config.asrProvider == provider
 
         return Button {
             withAnimation(.easeInOut(duration: 0.18)) {
-                configStore.config.asrProvider = provider
-                configStore.config.preferAppleNativeASR = (provider == .appleNative)
+                coordinator.selectASRProvider(provider)
             }
-            coordinator.saveConfiguration()
         } label: {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top) {
@@ -96,14 +92,15 @@ struct VoiceEnginePageView: View {
 
                     Spacer()
 
-                    if recommended {
-                        Text("推荐")
+                    if let badge {
+                        Text(badge)
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 3.5)
                             .background(OSTheme.brandOrange, in: Capsule())
-                    } else if isSelected {
+                    }
+                    if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 18))
                             .foregroundStyle(OSTheme.brandOrange)
@@ -203,7 +200,7 @@ struct VoiceEnginePageView: View {
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(OSTheme.inkPrimary)
                     Spacer()
-                    Text("0600 本地加密权限保存")
+                    Text("本地文件权限 0600")
                         .font(.system(size: 11))
                         .foregroundStyle(OSTheme.inkMuted)
                 }
@@ -274,51 +271,6 @@ struct VoiceEnginePageView: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(OSTheme.cardBorder, lineWidth: 1)
                 )
-
-                Divider().overlay(OSTheme.cardBorder)
-
-                HStack(spacing: 12) {
-                    Button {
-                        testVolcengineConnection()
-                    } label: {
-                        HStack(spacing: 7) {
-                            if isTestingASR {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "bolt.horizontal.circle.fill")
-                            }
-                            Text(isTestingASR ? "正在握手测试…" : "测试语音连接")
-                        }
-                    }
-                    .buttonStyle(BrandOrangePillButtonStyle())
-                    .disabled(isTestingASR)
-
-                    if let asrTestMessage, let ok = asrTestSuccess {
-                        HStack(spacing: 6) {
-                            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundStyle(ok ? OSTheme.statusGreenText : Color.red)
-                            Text(asrTestMessage)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(ok ? OSTheme.statusGreenText : Color.red)
-                                .lineLimit(2)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            (ok ? OSTheme.statusGreenBg : Color.red.opacity(0.08)),
-                            in: Capsule()
-                        )
-                    }
-
-                    Spacer()
-
-                    Button("保存配置") {
-                        coordinator.saveConfiguration()
-                    }
-                    .buttonStyle(CoralPillButtonStyle())
-                }
             }
         }
     }
@@ -405,35 +357,199 @@ struct VoiceEnginePageView: View {
         }
     }
 
-    private func testVolcengineConnection() {
+    private var testControls: some View {
+        HStack(spacing: 12) {
+            Button {
+                testConnection()
+            } label: {
+                HStack(spacing: 7) {
+                    if isTestingASR {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "bolt.horizontal.circle.fill")
+                    }
+                    Text(isTestingASR ? "正在测试…" : (configStore.config.asrProvider == .localQwenASR ? "测试本地引擎" : "测试语音连接"))
+                }
+            }
+            .buttonStyle(BrandOrangePillButtonStyle())
+            .disabled(isTestingASR || (runtime.installing && configStore.config.asrProvider == .localQwenASR))
+
+            if let asrTestMessage, let ok = asrTestSuccess {
+                HStack(spacing: 6) {
+                    Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(ok ? OSTheme.statusGreenText : Color.red)
+                    Text(asrTestMessage)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(ok ? OSTheme.statusGreenText : Color.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    (ok ? OSTheme.statusGreenBg : Color.red.opacity(0.08)),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+            }
+
+            Spacer()
+
+            Button("保存配置") {
+                coordinator.saveConfiguration()
+            }
+            .buttonStyle(CoralPillButtonStyle())
+        }
+    }
+
+    private func testConnection() {
         coordinator.saveConfiguration()
         isTestingASR = true
-        asrTestSuccess = nil
         asrTestMessage = nil
-
-        let cfg = VolcengineASRConfiguration(
-            endpoint: configStore.config.volcengineEndpoint,
-            appKey: configStore.credentials.volcengineAppKey,
-            accessKey: configStore.credentials.volcengineAccessKey,
-            resourceId: configStore.config.volcengineResourceId,
-            hotwords: VocabularyCorrector.hotwords(from: configStore.config.customVocabulary)
-        )
-
-        Task {
+        let label = configStore.config.engineLabel
+        let engine = coordinator.makeASREngine()
+        Task { @MainActor in
+            defer { isTestingASR = false }
             do {
-                let result = try await VolcengineBigModelASR(configuration: cfg).testConnection()
-                await MainActor.run {
-                    self.isTestingASR = false
-                    self.asrTestSuccess = true
-                    self.asrTestMessage = "连接正常 · \(result.latencyMs)ms"
-                }
+                let result = try await engine.testConnection()
+                guard configStore.config.engineLabel == label else { return }
+                asrTestSuccess = true
+                asrTestMessage = "\(label) · \(result.successMessage) · \(result.latencyMs) ms"
             } catch {
-                await MainActor.run {
-                    self.isTestingASR = false
-                    self.asrTestSuccess = false
-                    self.asrTestMessage = error.localizedDescription
+                guard configStore.config.engineLabel == label else { return }
+                asrTestSuccess = false
+                asrTestMessage = "\(label) · \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private var gateCard: some View {
+        PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: $configStore.config.vadGateEnabled) {
+                    Label("智能人声探测门控（Local VAD Gate）", systemImage: "waveform.badge.magnifyingglass")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .toggleStyle(.switch)
+                .tint(OSTheme.brandOrange)
+                .onChange(of: configStore.config.vadGateEnabled) { _, _ in coordinator.saveConfiguration() }
+                Text("过滤键盘敲击与呼吸底噪，保留开口前约 350 ms 的声音，保护首字。没检测到说话时不提交识别。")
+                    .font(.system(size: 12)).foregroundStyle(OSTheme.inkSecondary)
+                Picker("灵敏度", selection: $configStore.config.vadSensitivity) {
+                    ForEach(VADSensitivity.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(!configStore.config.vadGateEnabled)
+                .onChange(of: configStore.config.vadSensitivity) { _, _ in coordinator.saveConfiguration() }
+            }
+        }
+    }
+
+    private var dashCard: some View {
+        PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                Label("百炼实时识别", systemImage: "cloud").font(.headline)
+                labeledRow("服务地域") {
+                    Picker("", selection: $configStore.config.dashscopeEndpoint) {
+                        Text("北京").tag(DashScopeConfiguration.beijing)
+                        Text("新加坡（国际）").tag(DashScopeConfiguration.singapore)
+                    }
+                    .labelsHidden().pickerStyle(.segmented)
+                    .onChange(of: configStore.config.dashscopeEndpoint) { _, _ in coordinator.saveConfiguration() }
+                }
+                labeledRow("API Key") {
+                    RevealableSecretField("填写所选地域的百炼 API Key", text: $configStore.credentials.dashscopeAPIKey)
+                }
+                labeledRow("模型名称") {
+                    PorcelainTextField(DashScopeConfiguration.defaultModel, text: $configStore.config.dashscopeModel, isMonospaced: true)
+                }
+                labeledRow("语种提示") {
+                    Picker("", selection: $configStore.config.dashscopeLanguage) {
+                        Text("自动识别（中英混说）").tag("")
+                        Text("中文").tag("zh")
+                        Text("英语").tag("en")
+                    }
+                    .labelsHidden()
+                    .onChange(of: configStore.config.dashscopeLanguage) { _, _ in coordinator.saveConfiguration() }
+                }
+                Text("音频发送到所选地域。连接测试会发送 200 ms 静音，费用按百炼规则计算。")
+                    .font(.caption).foregroundStyle(OSTheme.inkSecondary)
+            }
+        }
+    }
+
+    private var localCard: some View {
+        PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                Picker("运行方式", selection: $configStore.config.localQwenMode) {
+                    Text("本机托管 · MLX").tag(LocalQwenMode.managed)
+                    Text("自定义兼容端点").tag(LocalQwenMode.endpoint)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: configStore.config.localQwenMode) { _, _ in
+                    asrTestMessage = nil
+                    coordinator.saveConfiguration()
+                }
+                if configStore.config.localQwenMode == .managed {
+                    managedControls
+                } else {
+                    labeledRow("转写地址") {
+                        PorcelainTextField("http://127.0.0.1:8000/v1/audio/transcriptions",
+                                           text: $configStore.config.localQwenEndpoint, isMonospaced: true)
+                    }
+                    labeledRow("服务模型名") {
+                        PorcelainTextField("whisper-1", text: $configStore.config.localQwenEndpointModel)
+                    }
+                    labeledRow("API Key") {
+                        RevealableSecretField("可选", text: $configStore.credentials.localASRKey)
+                    }
+                    Text("松手后向该地址提交整段 WAV。请仅使用可信服务，跨设备时建议使用 HTTPS。")
+                        .font(.caption).foregroundStyle(OSTheme.inkSecondary)
                 }
             }
         }
+    }
+
+    private var managedControls: some View {
+        let model = configStore.config.localQwenModel
+        let source = configStore.config.localQwenSource
+        return VStack(alignment: .leading, spacing: 12) {
+            labeledRow("模型规格") {
+                Picker("", selection: $configStore.config.localQwenModel) {
+                    Text("Qwen3-ASR 0.6B（极速推荐 · 约 1.01 GB）").tag(LocalQwenModel.small)
+                    Text("Qwen3-ASR 1.7B（旗舰高精 · 约 2.46 GB）").tag(LocalQwenModel.large)
+                }
+                .labelsHidden()
+                .onChange(of: model) { _, _ in
+                    asrTestMessage = nil
+                    coordinator.saveConfiguration()
+                }
+            }
+            labeledRow("下载源") {
+                Picker("", selection: $configStore.config.localQwenSource) {
+                    Text("国内镜像加速（hf-mirror.com，推荐）").tag(LocalQwenSource.mirror)
+                    Text("Hugging Face 官方源").tag(LocalQwenSource.official)
+                }
+                .labelsHidden().onChange(of: source) { _, _ in coordinator.saveConfiguration() }
+            }
+            Toggle("录音时预览文字（前 30 秒，每约 1.2 秒更新）", isOn: $configStore.config.localQwenPreview)
+                .onChange(of: configStore.config.localQwenPreview) { _, _ in coordinator.saveConfiguration() }
+            HStack {
+                Button("一键安装运行时并下载模型") {
+                    coordinator.saveConfiguration()
+                    Task { try? await runtime.install(model: model, source: source) }
+                }
+                .buttonStyle(CoralPillButtonStyle())
+                Button("预热加载") { Task { try? await runtime.warm(model) } }
+                Button("释放内存") { runtime.release() }
+            }
+            HStack {
+                if runtime.installing { ProgressView().controlSize(.small) }
+                Text(runtime.status.isEmpty ? (runtime.isInstalled(model) ? "已安装 · 可离线使用" : "首次安装需联网下载独立 Python 环境和模型") : runtime.status)
+                    .font(.caption).foregroundStyle(OSTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(runtime.installing || isTestingASR)
     }
 }

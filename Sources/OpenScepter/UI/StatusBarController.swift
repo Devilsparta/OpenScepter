@@ -223,7 +223,7 @@ public final class StatusBarController: NSObject {
 
         // 5. ASR Engine submenu
         let asrMenuItem = NSMenuItem(
-            title: "识别引擎：\(config.asrProvider == .volcengine ? "豆包流式 2.0" : "macOS 原生")",
+            title: "识别引擎：\(config.engineLabel)",
             action: nil,
             keyEquivalent: ""
         )

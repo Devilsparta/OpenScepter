@@ -163,6 +163,7 @@ public final class AppCoordinator: ObservableObject {
         permissionMonitorTimer?.invalidate()
         telemetryMonitor.releaseHostPowerLeases()
         telemetryMonitor.stop()
+        LocalQwenRuntimeManager.shared.release()
     }
 
     public func start() {
@@ -206,11 +207,25 @@ public final class AppCoordinator: ObservableObject {
             }
         }
 
-        // Auto-open main console on launch if permissions are incomplete or API keys are both empty
+        // Auto-open main console on launch if permissions or the selected engine need setup
         // (prevents users on notch Macs from losing track of the menu bar icon on first launch).
         let creds = configStore.credentials
-        let hasNoKeys = creds.volcengineAccessKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && creds.llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let cfg = configStore.config
+        let hasNoKeys: Bool
+        switch cfg.asrProvider {
+        case .volcengine:
+            hasNoKeys = [creds.volcengineAppKey, creds.volcengineAccessKey].contains {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+        case .dashscopeQwen:
+            hasNoKeys = creds.dashscopeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .localQwenASR:
+            hasNoKeys = cfg.localQwenMode == .managed
+                ? !LocalQwenRuntimeManager.shared.isInstalled(cfg.localQwenModel)
+                : cfg.localQwenEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .appleNative:
+            hasNoKeys = false
+        }
         if !allPermissionsReady || hasNoKeys {
             showMainConsole(tab: .home)
         }
@@ -231,8 +246,15 @@ public final class AppCoordinator: ObservableObject {
         applyConfiguration()
     }
 
+    private var managedModel: LocalQwenModel?
+
     public func applyConfiguration() {
         let cfg = configStore.config
+        let model = cfg.asrProvider == .localQwenASR && cfg.localQwenMode == .managed ? cfg.localQwenModel : nil
+        if model != managedModel {
+            if managedModel != nil { LocalQwenRuntimeManager.shared.release() }
+            managedModel = model
+        }
         let connected = isWhisPromptHardwareConnected
         let keyboard = isKeyboardFirstMode
         let trigger = effectiveTriggerKeyCode
@@ -1521,16 +1543,23 @@ public final class AppCoordinator: ObservableObject {
 
     private func attachAudioSenderPipeline(stream: AsyncStream<Data>, to asr: ASRProvider) {
         audioSenderTask?.cancel()
-        audioSenderTask = Task {
-            for await pcmFrame in stream {
-                if Task.isCancelled { break }
-                try? await asr.sendAudioFrame(pcmFrame)
+        let generation = audioSessionGeneration
+        audioSenderTask = Task { [weak self] in
+            do {
+                for await pcmFrame in stream {
+                    try Task.checkCancellation()
+                    try await asr.sendAudioFrame(pcmFrame)
+                }
+            } catch {
+                await asr.cancelSession()
+                guard let self, !Task.isCancelled, self.audioSessionGeneration == generation else { return }
+                self.abortWithError(error.localizedDescription)
             }
         }
     }
 
     private func currentMicAndEngineBadge() -> (micLabel: String, isHandsetMic: Bool, engineLabel: String) {
-        let engineLabel = (configStore.config.asrProvider == .volcengine) ? "豆包2.0" : "原生识别"
+        let engineLabel = configStore.config.engineLabel
         guard let dev = deviceManager.activeDevice else {
             return ("🎧 默认麦", false, engineLabel)
         }
@@ -1701,7 +1730,7 @@ public final class AppCoordinator: ObservableObject {
                 guard !Task.isCancelled, self.audioSessionGeneration == generation else { return }
                 self.attachAudioSenderPipeline(stream: audioStream, to: asr)
             } catch {
-                if !Task.isCancelled && self.activeRecordingSessionID == sessionID {
+                if !Task.isCancelled && self.audioSessionGeneration == generation {
                     self.abortWithError(error.localizedDescription)
                 }
             }
@@ -1750,12 +1779,15 @@ public final class AppCoordinator: ObservableObject {
                 self.telemetryMonitor.setVoiceSleepInhibit(active: false)
 
                 await startupTask?.value
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                 let pendingSender = self.audioSenderTask
                 self.audioSenderTask = nil
                 await pendingSender?.value
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
 
                 let rawFinal = (try await asr?.finishSession() ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                 let finalText = VocabularyCorrector.apply(to: rawFinal, vocabulary: vocab)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !finalText.isEmpty else {
@@ -1896,6 +1928,7 @@ public final class AppCoordinator: ObservableObject {
                     )
                 }
             } catch {
+                guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                 self.abortWithError(error.localizedDescription)
             }
         }
@@ -2053,7 +2086,7 @@ public final class AppCoordinator: ObservableObject {
                 guard !Task.isCancelled, self.audioSessionGeneration == generation else { return }
                 self.attachAudioSenderPipeline(stream: audioStream, to: asr)
             } catch {
-                if !Task.isCancelled && self.activeRecordingSessionID == sessionID {
+                if !Task.isCancelled && self.audioSessionGeneration == generation {
                     self.abortWithError(error.localizedDescription)
                 }
             }
@@ -2283,6 +2316,13 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func makeASRProvider() -> ASRProvider {
+        let engine = makeASREngine()
+        guard configStore.config.vadGateEnabled else { return engine }
+        return VoiceGatedASR(engine: engine, sensitivity: configStore.config.vadSensitivity)
+    }
+
+    // Connection tests send synthetic silence directly, bypassing the speech gate.
+    func makeASREngine() -> ASREngine {
         let cfg = configStore.config
         let creds = configStore.credentials
         let effectiveHotwords = VocabularyCorrector.hotwords(from: cfg.customVocabulary)
@@ -2298,6 +2338,13 @@ public final class AppCoordinator: ObservableObject {
                     enableDDC: cfg.volcengineEnableDDC
                 )
             )
+        case .dashscopeQwen:
+            return DashScopeRealtimeASR(configuration: .init(
+                endpoint: cfg.dashscopeEndpoint, model: cfg.dashscopeModel,
+                apiKey: creds.dashscopeAPIKey, language: cfg.dashscopeLanguage
+            ))
+        case .localQwenASR:
+            return LocalQwenASR(configuration: .init(config: cfg, apiKey: creds.localASRKey))
         case .appleNative:
             return AppleNativeASR(
                 localeIdentifier: cfg.appleSpeechLocale,
