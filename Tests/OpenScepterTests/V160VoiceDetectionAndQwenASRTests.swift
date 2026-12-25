@@ -27,20 +27,20 @@ struct V160VoiceDetectionAndQwenASRTests {
         }
     }
 
-    @Test("Recover 360 ms of pre-roll, hold 1.8 s, close and reopen without duplicating samples")
+    @Test("Keep the whole onset and stay open across pauses without duplicating samples")
     func roll() {
         let gate = VoiceActivityGate()
         let before = tone(600, frequency: 80, amplitude: 100)
         let speech = tone(100)
         #expect(gate.process(before).isEmpty)
         #expect(gate.process(speech.prefix(777)).isEmpty)
-        #expect(gate.process(speech.dropFirst(777)) == Data(before.suffix(360 * 32)) + speech)
+        #expect(gate.process(speech.dropFirst(777)) == before + speech)
         #expect(gate.hasDetectedSpeech && gate.isOpen)
         #expect(gate.process(Data(count: 1800 * 32)).count == 1800 * 32)
-        #expect(!gate.isOpen)
-        #expect(gate.process(Data(count: 3200)).isEmpty)
-        #expect(gate.process(speech + Data([1, 2])) == Data(count: 3200) + speech)
-        #expect(gate.finish() == Data([1, 2]))
+        #expect(gate.isOpen)
+        #expect(gate.process(Data(count: 3200)).count == 3200)
+        #expect(gate.process(speech + Data([1, 2])) == speech + Data([1, 2]))
+        #expect(gate.finish().isEmpty)
     }
 
     private actor Spy: ASRProvider {

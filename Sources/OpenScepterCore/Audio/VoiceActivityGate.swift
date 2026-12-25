@@ -14,9 +14,9 @@ public enum VADSensitivity: String, Codable, CaseIterable, Sendable {
 
     fileprivate var thresholds: (rms: Float, snr: Float, band: Float, zcr: Float, peak: Float) {
         switch self {
-        case .sensitive: return (0.002, 1.65, 0.21, 0.35, 7)
-        case .balanced: return (0.004, 2.2, 0.30, 0.29, 6)
-        case .strict: return (0.009, 3, 0.42, 0.23, 5)
+        case .sensitive: return (0.002, 1.65, 0.21, 0.46, 7)
+        case .balanced: return (0.004, 2.2, 0.30, 0.42, 6)
+        case .strict: return (0.009, 3, 0.42, 0.34, 5)
         }
     }
 }
@@ -36,12 +36,11 @@ public final class VoiceActivityGate {
     private var noiseFloor: Float = 0.0005
     private var minimum = Float.infinity
     private var windows = 0
-    private var consecutive = 0
-    private var hangover = 0
     private var pending = Data()
-    // 18 windows (360 ms) before the four-window onset, including leading consonants.
-    private var history = [Data](repeating: Data(), count: 22)
-    private var cursor = 0
+    private var onset = Data()
+    private var votes = [(window: Int, start: Int, end: Int)]()
+    private var windowIndex = 0
+    private static let maximumOnsetBytes = 30 * 16_000 * 2
 
     public init(sensitivity: VADSensitivity = .balanced) {
         self.sensitivity = sensitivity
@@ -53,43 +52,45 @@ public final class VoiceActivityGate {
     }
 
     public func process(_ pcm: Data) -> Data {
+        // A press defines the utterance. Never gate its pauses or trailing consonants.
+        if isOpen { return pcm }
         pending.append(pcm)
-        var output = Data()
         while pending.count >= 640 {
             let block = Data(pending.prefix(640))
             pending.removeFirst(640)
-            let voiced = classify(block)
-            consecutive = voiced ? consecutive + 1 : 0
-            if isOpen {
-                output.append(block)
-                if consecutive >= 2 { hangover = 90 } else { hangover -= 1 }
-                if hangover == 0 { isOpen = false }
-            } else {
-                history[cursor] = block
-                cursor = (cursor + 1) % history.count
-                // A <45 ms impulse can straddle as many as four windows. Require
-                // sustained energy in both halves of each candidate window.
-                if consecutive >= 4 {
-                    hasDetectedSpeech = true
-                    isOpen = true
-                    hangover = 90
-                    for i in history.indices {
-                        let index = (cursor + i) % history.count
-                        output.append(history[index])
-                        history[index] = Data()
-                    }
-                }
+            onset.append(block)
+            if onset.count > Self.maximumOnsetBytes {
+                onset.removeFirst(onset.count - Self.maximumOnsetBytes)
             }
+
+            windowIndex += 1
+            votes.removeAll { windowIndex - $0.window >= 6 }
+            guard let span = classify(block) else { continue }
+            let base = windowIndex * 320
+            votes.append((windowIndex, base + span.lowerBound, base + span.upperBound))
+            // Measure actual support, not just window count. A brief click can straddle
+            // three analysis windows without occupying 45 ms of the signal.
+            guard votes.count >= 3, let first = votes.first, let last = votes.last,
+                  last.end - first.start > 45 * 16 else { continue }
+            isOpen = true
+            hasDetectedSpeech = true
+            var output = Data(onset)
+            onset = Data()
+            output.append(pending)
+            pending = Data()
+            return output
         }
-        return output
+        return Data()
     }
 
     public func finish() -> Data {
-        defer { pending.removeAll() }
-        return isOpen ? Data(pending.prefix(pending.count & ~1)) : Data()
+        onset = Data()
+        pending = Data()
+        votes.removeAll()
+        return Data()
     }
 
-    private func classify(_ data: Data) -> Bool {
+    private func classify(_ data: Data) -> Range<Int>? {
         let limits = sensitivity.thresholds
         var power: Float = 0, firstHalf: Float = 0, peak: Float = 0
         var crossings = 0
@@ -111,7 +112,7 @@ public final class VoiceActivityGate {
         defer {
             // Minimum statistics over one second. Don't train on an open utterance.
             if windows == 50 {
-                if !isOpen { noiseFloor += 0.35 * (minimum - noiseFloor) }
+                noiseFloor += 0.35 * (minimum - noiseFloor)
                 minimum = .infinity
                 windows = 0
             }
@@ -120,20 +121,28 @@ public final class VoiceActivityGate {
               peak / rms < limits.peak,
               min(firstHalf, power - firstHalf) > power * 0.07,
               crossings > 1, Float(crossings) / 319 < limits.zcr,
-              let fft else { return false }
+              let fft else { return nil }
 
         vDSP_DFT_Execute(fft, input, zero, &real, &imaginary)
-        var total: Float = 0, speech: Float = 0, strongest: Float = 0
+        var total: Float = 0, speech: Float = 0
         for bin in 1...256 {
             let energy = real[bin] * real[bin] + imaginary[bin] * imaginary[bin]
             total += energy
             if (10...108).contains(bin) { // 31.25 Hz per bin
                 speech += energy
-                strongest = max(strongest, energy)
             }
         }
-        // Reject diffuse breath and broadband noise even when gain is high.
-        return speech > total * limits.band && strongest > speech * 0.055
+        guard speech > total * limits.band else { return nil }
+        let threshold = max(noiseFloor * 1.35, rms * 0.35)
+        return data.withUnsafeBytes { bytes in
+            let indices = 0..<320
+            func active(_ index: Int) -> Bool {
+                let value = bytes.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)
+                return abs(Float(value)) >= threshold * 32768
+            }
+            guard let start = indices.first(where: active), let end = indices.last(where: active) else { return nil }
+            return start..<(end + 1)
+        }
     }
 }
 
@@ -170,9 +179,9 @@ public actor VoiceGatedASR: ASRProvider {
                 started = true
             }
             // Flush the pre-roll in the same packet sizes as live capture.
-            for offset in stride(from: 0, to: audio.count, by: AudioCaptureService.frameByteCount) {
+            for offset in stride(from: audio.startIndex, to: audio.endIndex, by: AudioCaptureService.frameByteCount) {
                 try Task.checkCancellation()
-                let end = min(offset + AudioCaptureService.frameByteCount, audio.count)
+                let end = min(offset + AudioCaptureService.frameByteCount, audio.endIndex)
                 try await engine.sendAudioFrame(audio.subdata(in: offset..<end))
             }
         } catch {
@@ -185,9 +194,8 @@ public actor VoiceGatedASR: ASRProvider {
 
     public func finishSession() async throws -> String {
         if let sendError { throw sendError }
+        _ = gate.finish()
         guard !cancelled, started else { return "" }
-        let tail = gate.finish()
-        if !tail.isEmpty { try await engine.sendAudioFrame(tail) }
         return try await engine.finishSession()
     }
 

@@ -23,6 +23,10 @@ final class MicrophoneLevelPreviewer: ObservableObject {
     init(capture: PreviewCapture = AudioCaptureService(), duration: Duration = .seconds(15)) {
         self.capture = capture
         self.duration = duration
+        (capture as? AudioCaptureService)?.onStartFailure = { [weak self] error in
+            self?.stop()
+            self?.errorMessage = error.localizedDescription
+        }
     }
 
     func start(device: AudioInputDevice) {

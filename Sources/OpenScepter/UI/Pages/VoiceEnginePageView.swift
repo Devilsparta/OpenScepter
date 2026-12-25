@@ -433,7 +433,9 @@ struct VoiceEnginePageView: View {
                 .toggleStyle(.switch)
                 .tint(OSTheme.brandOrange)
                 .onChange(of: configStore.config.vadGateEnabled) { _, _ in coordinator.saveConfiguration() }
-                Text("过滤键盘敲击与呼吸底噪，保留开口前约 350 ms 的声音，保护首字。没检测到说话时不提交识别。")
+                Text("松手后或拿起手持设备时，麦克风会待命 25 秒，只在内存中滚动保留最近 400 ms。")
+                    .font(.system(size: 12)).foregroundStyle(OSTheme.inkSecondary)
+                Text("确认人声后补送句首，持续识别到松手。全程静音不提交。")
                     .font(.system(size: 12)).foregroundStyle(OSTheme.inkSecondary)
                 Picker("灵敏度", selection: $configStore.config.vadSensitivity) {
                     ForEach(VADSensitivity.allCases, id: \.self) { Text($0.title).tag($0) }

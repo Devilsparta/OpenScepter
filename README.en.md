@@ -147,9 +147,13 @@ OpenScepter/
 ## Release Highlights & Architecture Details
 
 <details>
-<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.6.0)</strong></summary>
+<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.6.1)</strong></summary>
 
-These notes describe controls as they worked in each release. For current instructions, see the [v1.6.0 user guide](docs/USER_GUIDE.en.md).
+These notes describe controls as they worked in each release. For current instructions, see the [v1.6.1 user guide](docs/USER_GUIDE.en.md).
+
+- **v1.6.1 (build 32) · Preserve the start of speech and speed up local recognition**
+  - The gate now votes across short windows and restores earlier audio once it detects speech. The mic stays ready for 25 seconds after pickup or key release. [How standby and pre-roll work](docs/USER_GUIDE.en.md#vad)
+  - Managed Qwen3-ASR preloads automatically and prioritizes the full recording over unfinished previews on release.
 
 - **v1.6.0 (build 31) · Local voice detection and four speech engines**
   - The voice gate measures speech-band energy, zero crossings and background noise. It keeps about 350 ms of pre-roll and stays open for 1.8 seconds after speech. Doubao now allows 1.6 seconds for a pause.

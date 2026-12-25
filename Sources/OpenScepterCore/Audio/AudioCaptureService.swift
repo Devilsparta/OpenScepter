@@ -27,6 +27,75 @@ public enum AudioCaptureError: LocalizedError {
     }
 }
 
+// Only the session queue talks to the device. The sample queue can keep accepting
+// a trigger, a cancellation or a device change while CoreAudio is starting up.
+protocol AudioCaptureHardware: AnyObject {
+    func start(uid: String?, levelsOnly: Bool, delegate: AVCaptureAudioDataOutputSampleBufferDelegate,
+               queue: DispatchQueue, bind: (AVCaptureAudioDataOutput, AVCaptureDevice) -> Bool) throws
+    func stop()
+}
+
+private final class MacCaptureHardware: AudioCaptureHardware {
+    private var session: AVCaptureSession?
+    private var output: AVCaptureAudioDataOutput?
+
+    func start(uid deviceUID: String?, levelsOnly: Bool, delegate: AVCaptureAudioDataOutputSampleBufferDelegate,
+               queue: DispatchQueue, bind: (AVCaptureAudioDataOutput, AVCaptureDevice) -> Bool) throws {
+        let resolvedDevice: AVCaptureDevice
+        if let uid = deviceUID, !uid.isEmpty, let matched = AVCaptureDevice(uniqueID: uid) {
+            resolvedDevice = matched
+        } else if !levelsOnly, let fallback = AVCaptureDevice.default(for: .audio) {
+            resolvedDevice = fallback
+        } else {
+            throw AudioCaptureError.noInputDeviceAvailable
+        }
+
+        let input: AVCaptureDeviceInput
+        do {
+            input = try AVCaptureDeviceInput(device: resolvedDevice)
+        } catch {
+            throw AudioCaptureError.sessionStartFailed(error.localizedDescription)
+        }
+
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+
+        guard session.canAddInput(input) else {
+            session.commitConfiguration()
+            throw AudioCaptureError.sessionStartFailed("无法绑定麦克风输入设备：\(resolvedDevice.localizedName)")
+        }
+        session.addInput(input)
+
+        let output = AVCaptureAudioDataOutput()
+        // Keep nil audioSettings so macOS delivers raw native multi-channel buffers without
+        // silently dropping channel 1 on stereo USB microphones like WhisPrompt Mic Stream.
+        output.audioSettings = nil
+        output.setSampleBufferDelegate(delegate, queue: queue)
+
+        guard session.canAddOutput(output) else {
+            session.commitConfiguration()
+            throw AudioCaptureError.sessionStartFailed("无法添加音频采集输出通道。")
+        }
+        session.addOutput(output)
+        session.commitConfiguration()
+
+        guard bind(output, resolvedDevice) else { return }
+        self.session = session
+        self.output = output
+        session.startRunning()
+        if !session.isRunning {
+            throw AudioCaptureError.sessionStartFailed("AVCaptureSession 启动失败。")
+        }
+    }
+
+    func stop() {
+        output?.setSampleBufferDelegate(nil, queue: nil)
+        session?.stopRunning()
+        output = nil
+        session = nil
+    }
+}
+
 /// Captures microphone audio via `AVCaptureSession` + `AVCaptureDeviceInput` + `AVCaptureAudioDataOutput`
 /// (aligned with official `ScepterAvCaptureRecorder`), avoiding `AVAudioEngine` non-default device
 /// sample-rate/channel negotiation bugs that can yield silent all-zero buffers.
@@ -68,40 +137,54 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         )!
     }()
 
-    private enum CaptureMode {
-        case stopped
-        case preRoll
-        case streaming
-    }
+    public static let warmIdleSeconds: TimeInterval = 25
+    private enum CaptureMode { case stopped, coasting, preRoll, streaming, preview }
+    private let sessionQueue = DispatchQueue(label: "com.openscepter.audio.session", qos: .userInitiated)
+    let sampleQueue = DispatchQueue(label: "com.openscepter.audio.avcapture", qos: .userInteractive)
+    private let hardware: AudioCaptureHardware
+    private let warmDuration: TimeInterval
+    private let maxIdleBytes: Int
+    private let authorized: () -> Bool
+    private let sampleKey = DispatchSpecificKey<Bool>()
 
-    private let stateLock = NSLock()
-    private let sampleQueue = DispatchQueue(label: "com.openscepter.audio.avcapture", qos: .userInteractive)
-
+    // Confined to sampleQueue, including the resampler and all transitions.
+    private var generation = 0
+    private var timeout: DispatchWorkItem?
     private var mode: CaptureMode = .stopped
-    private var captureSession: AVCaptureSession?
     private var audioOutput: AVCaptureAudioDataOutput?
     private var activeDeviceUID: String?
-    private var activeDeviceName: String?
     private var activeDigitalGain: Float = standardDigitalGain
-    private var levelsOnly = false
-
     private var resampler: AVAudioConverter?
     private var resamplerInputSampleRate: Double = 0
-
     private var pendingPCM = Data()
-    private var preRollFrames: [Data] = []
-    private let maxPreRollFrames: Int
-
     private var frameHandler: ((Data) -> Void)?
     private var levelHandler: ((Float) -> Void)?
+    /// Startup runs asynchronously. Notify UI only for the still-current capture.
+    public var onStartFailure: ((Error) -> Void)?
 
-    public init(maxPreRollFrames: Int = 8) {
-        self.maxPreRollFrames = max(1, maxPreRollFrames)
+    public convenience init(maxPreRollFrames: Int = 4) {
+        self.init(hardware: MacCaptureHardware(), maxPreRollFrames: maxPreRollFrames,
+                  warmDuration: Self.warmIdleSeconds, authorized: { Self.authorizationStatus() == .authorized })
+    }
+
+    init(hardware: AudioCaptureHardware, maxPreRollFrames: Int = 4, warmDuration: TimeInterval = AudioCaptureService.warmIdleSeconds,
+         authorized: @escaping () -> Bool) {
+        self.hardware = hardware
+        self.warmDuration = warmDuration
+        self.authorized = authorized
+        maxIdleBytes = max(1, maxPreRollFrames) * Self.frameByteCount
         super.init()
+        sampleQueue.setSpecific(key: sampleKey, value: true)
     }
 
     deinit {
-        stop()
+        timeout?.cancel()
+        sessionQueue.async { [hardware] in hardware.stop() }
+    }
+
+    private func withSamples<T>(_ block: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: sampleKey) != nil { return try block() }
+        return try sampleQueue.sync(execute: block)
     }
 
     public static func authorizationStatus() -> AVAuthorizationStatus {
@@ -132,220 +215,156 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         return (nameMatch || uidMatch) ? whisPromptDigitalGain : standardDigitalGain
     }
 
-    /// Starts pre-roll recording into the ring buffer immediately on `.trigger` / keyDown so
-    /// the first syllable is never clipped while awaiting gesture confirmation.
-    public func startPreRoll(
-        deviceUID: String?,
-        deviceName: String? = nil,
-        onLevel: ((Float) -> Void)? = nil
-    ) throws {
-        try startCapture(deviceUID: deviceUID, deviceName: deviceName, levelsOnly: false, onLevel: onLevel)
+    /// Pickup and key-up share this short-lived standby. Neither path acquires a HID lease.
+    public func warmPreRoll(deviceUID: String?, deviceName: String? = nil) throws {
+        try withSamples {
+            guard mode == .stopped || mode == .coasting else { return }
+            try ensureCapture(deviceUID, deviceName, preview: false)
+            coast()
+        }
+    }
+
+    /// Freeze the rolling cutoff at key-down. The gesture decision itself can take
+    /// longer than 400 ms, so frames from here to startStreaming must not roll off.
+    public func startPreRoll(deviceUID: String?, deviceName: String? = nil,
+                             onLevel: ((Float) -> Void)? = nil) throws {
+        try withSamples {
+            try ensureCapture(deviceUID, deviceName, preview: false)
+            timeout?.cancel()
+            mode = .preRoll
+            levelHandler = onLevel
+        }
     }
 
     public func startLevelPreview(_ device: AudioInputDevice, level: @escaping (Float) -> Void) throws {
-        try startCapture(deviceUID: device.uid, deviceName: device.name, levelsOnly: true, onLevel: level)
-    }
-
-    private func startCapture(
-        deviceUID: String?,
-        deviceName: String?,
-        levelsOnly: Bool,
-        onLevel: ((Float) -> Void)?
-    ) throws {
-        stateLock.lock()
-        let alreadyRunning = (
-            mode != .stopped
-                && self.levelsOnly == levelsOnly
-                && activeDeviceUID == deviceUID
-                && captureSession?.isRunning == true
-        )
-        if alreadyRunning {
-            levelHandler = onLevel
-            mode = .preRoll
-            preRollFrames.removeAll(keepingCapacity: true)
-            pendingPCM.removeAll(keepingCapacity: true)
-            stateLock.unlock()
-            return
-        }
-        stateLock.unlock()
-
-        stop()
-
-        guard Self.authorizationStatus() != .denied && Self.authorizationStatus() != .restricted else {
-            throw AudioCaptureError.microphonePermissionDenied
-        }
-
-        let resolvedDevice: AVCaptureDevice
-        if let uid = deviceUID, !uid.isEmpty, let matched = AVCaptureDevice(uniqueID: uid) {
-            resolvedDevice = matched
-        } else if !levelsOnly, let fallback = AVCaptureDevice.default(for: .audio) {
-            resolvedDevice = fallback
-        } else {
-            throw AudioCaptureError.noInputDeviceAvailable
-        }
-
-        let input: AVCaptureDeviceInput
-        do {
-            input = try AVCaptureDeviceInput(device: resolvedDevice)
-        } catch {
-            throw AudioCaptureError.sessionStartFailed(error.localizedDescription)
-        }
-
-        let session = AVCaptureSession()
-        session.beginConfiguration()
-
-        guard session.canAddInput(input) else {
-            session.commitConfiguration()
-            throw AudioCaptureError.sessionStartFailed("无法绑定麦克风输入设备：\(resolvedDevice.localizedName)")
-        }
-        session.addInput(input)
-
-        let output = AVCaptureAudioDataOutput()
-        // Keep nil audioSettings so macOS delivers raw native multi-channel buffers without
-        // silently dropping channel 1 on stereo USB microphones like WhisPrompt Mic Stream.
-        output.audioSettings = nil
-        output.setSampleBufferDelegate(self, queue: sampleQueue)
-
-        guard session.canAddOutput(output) else {
-            session.commitConfiguration()
-            throw AudioCaptureError.sessionStartFailed("无法添加音频采集输出通道。")
-        }
-        session.addOutput(output)
-        session.commitConfiguration()
-
-        let resolvedName = deviceName ?? resolvedDevice.localizedName
-        let resolvedUID = resolvedDevice.uniqueID
-        let gain = Self.recommendedDigitalGain(deviceName: resolvedName, deviceUID: resolvedUID)
-
-        stateLock.lock()
-        self.captureSession = session
-        self.levelsOnly = levelsOnly
-        self.audioOutput = output
-        self.activeDeviceUID = deviceUID ?? resolvedUID
-        self.activeDeviceName = resolvedName
-        self.activeDigitalGain = gain
-        self.resampler = nil
-        self.resamplerInputSampleRate = 0
-        self.levelHandler = onLevel
-        self.frameHandler = nil
-        self.preRollFrames.removeAll(keepingCapacity: true)
-        self.pendingPCM.removeAll(keepingCapacity: true)
-        self.mode = .preRoll
-        stateLock.unlock()
-
-        session.startRunning()
-        if !session.isRunning {
-            stop()
-            throw AudioCaptureError.sessionStartFailed("AVCaptureSession 启动失败。")
+        try withSamples {
+            try ensureCapture(device.uid, device.name, preview: true)
+            mode = .preview
+            levelHandler = level
         }
     }
 
-    /// Transitions from pre-roll to live streaming, flushing buffered pre-roll frames first.
-    /// If pre-roll was not active, starts capturing immediately.
-    public func startStreaming(
-        deviceUID: String?,
-        deviceName: String? = nil,
-        includePreRoll: Bool = true,
-        onFrame: @escaping (Data) -> Void,
-        onLevel: ((Float) -> Void)? = nil
-    ) throws {
-        stateLock.lock()
-        let needsStart = (
-            captureSession == nil
-                || levelsOnly
-                || captureSession?.isRunning == false
-                || mode == .stopped
-                || (deviceUID != nil && activeDeviceUID != deviceUID)
-        )
-        stateLock.unlock()
-
-        if needsStart {
-            try startPreRoll(deviceUID: deviceUID, deviceName: deviceName, onLevel: onLevel)
-        }
-
-        stateLock.lock()
-        let bufferedToFlush: [Data] = includePreRoll ? preRollFrames : []
-        preRollFrames.removeAll(keepingCapacity: true)
-        if !includePreRoll {
-            pendingPCM.removeAll(keepingCapacity: true)
-        }
-        frameHandler = onFrame
-        if let onLevel {
-            levelHandler = onLevel
-        }
-        mode = .streaming
-        stateLock.unlock()
-
-        for frame in bufferedToFlush {
-            onFrame(frame)
-        }
-    }
-
-    /// Hot-switches microphone seamlessly if currently recording.
-    public func switchDeviceIfActive(to deviceUID: String?, deviceName: String? = nil) {
-        stateLock.lock()
-        let currentMode = mode
-        let currentFrameHandler = frameHandler
-        let currentLevelHandler = levelHandler
-        let currentUID = activeDeviceUID
-        let previewing = levelsOnly
-        stateLock.unlock()
-
-        guard currentMode != .stopped, currentUID != deviceUID else { return }
-
-        stop()
-        guard !previewing else { return }
-        do {
-            switch currentMode {
-            case .preRoll:
-                try startPreRoll(deviceUID: deviceUID, deviceName: deviceName, onLevel: currentLevelHandler)
-            case .streaming:
-                if let currentFrameHandler {
-                    try startStreaming(
-                        deviceUID: deviceUID,
-                        deviceName: deviceName,
-                        includePreRoll: false,
-                        onFrame: currentFrameHandler,
-                        onLevel: currentLevelHandler
-                    )
+    private func ensureCapture(_ uid: String?, _ name: String?, preview: Bool) throws {
+        guard authorized() else { throw AudioCaptureError.microphonePermissionDenied }
+        if mode != .stopped, activeDeviceUID == uid, (mode == .preview) == preview { return }
+        stopCapture()
+        activeDeviceUID = uid
+        generation &+= 1
+        let id = generation
+        sessionQueue.async { [weak self] in
+            guard let self, self.withSamples({ self.generation == id }) else { return }
+            do {
+                try self.hardware.start(uid: uid, levelsOnly: preview, delegate: self, queue: self.sampleQueue) { output, device in
+                    self.withSamples {
+                        guard self.generation == id else { return false }
+                        self.audioOutput = output
+                        self.activeDigitalGain = Self.recommendedDigitalGain(
+                            deviceName: name ?? device.localizedName, deviceUID: device.uniqueID)
+                        return true
+                    }
                 }
-            case .stopped:
-                break
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let report = self.withSamples {
+                        guard self.generation == id else { return false }
+                        let visible = self.mode == .streaming || self.mode == .preview
+                        self.stopCapture()
+                        return visible
+                    }
+                    if report { self.onStartFailure?(error) }
+                }
             }
-        } catch {
-            // Leave cleanly stopped on unexpected hot-plug failure.
         }
     }
 
-    /// Stops capturing and flushes any remaining partial PCM frame if `flushRemaining` is true.
-    public func stop(flushRemaining: Bool = false) {
-        stateLock.lock()
-        let session = captureSession
-        let output = audioOutput
-        let remaining = (flushRemaining && mode == .streaming && !pendingPCM.isEmpty) ? pendingPCM : nil
-        let handler = frameHandler
+    public func startStreaming(
+        deviceUID: String?, deviceName: String? = nil, includePreRoll: Bool = true,
+        onFrame: @escaping (Data) -> Void, onLevel: ((Float) -> Void)? = nil
+    ) throws {
+        try withSamples {
+            try ensureCapture(deviceUID, deviceName, preview: false)
+            timeout?.cancel()
+            if !includePreRoll && mode != .coasting { pendingPCM = Data() }
+            frameHandler = onFrame
+            levelHandler = onLevel ?? levelHandler
+            mode = .streaming
+            drainFrames()
+        }
+    }
 
+    /// Do not silently transfer a warm microphone to a different device.
+    public func switchDeviceIfActive(to deviceUID: String?, deviceName: String? = nil) {
+        withSamples {
+            guard mode != .stopped, activeDeviceUID != deviceUID else { return }
+            let prior = mode
+            let frame = frameHandler
+            let level = levelHandler
+            stopCapture()
+            do {
+                if prior == .streaming, let frame {
+                    try startStreaming(deviceUID: deviceUID, deviceName: deviceName, includePreRoll: false,
+                                       onFrame: frame, onLevel: level)
+                } else if prior == .preRoll {
+                    try startPreRoll(deviceUID: deviceUID, deviceName: deviceName, onLevel: level)
+                }
+            } catch {
+                let id = generation
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.withSamples({ self.generation == id }) else { return }
+                    self.onStartFailure?(error)
+                }
+            }
+        }
+    }
+
+    public func finishStreamingAndCoast() {
+        withSamples {
+            guard mode == .streaming else { return }
+            let tail = pendingPCM
+            let handler = frameHandler
+            pendingPCM = Data()
+            coast()
+            if !tail.isEmpty { handler?(tail) }
+        }
+    }
+
+    private func coast() {
+        timeout?.cancel()
+        mode = .coasting
+        levelHandler = nil
+        frameHandler = nil
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.mode == .coasting else { return }
+            self.stopCapture()
+        }
+        timeout = work
+        sampleQueue.asyncAfter(deadline: .now() + warmDuration, execute: work)
+    }
+
+    public func stop(flushRemaining: Bool = false) {
+        withSamples {
+            let tail = pendingPCM
+            let handler = frameHandler
+            stopCapture()
+            if flushRemaining, !tail.isEmpty { handler?(tail) }
+        }
+    }
+
+    private func stopCapture() {
+        timeout?.cancel()
+        timeout = nil
+        guard mode != .stopped else { return }
+        generation &+= 1
         mode = .stopped
-        captureSession = nil
         audioOutput = nil
         activeDeviceUID = nil
-        activeDeviceName = nil
         resampler = nil
         resamplerInputSampleRate = 0
         frameHandler = nil
         levelHandler = nil
-        pendingPCM.removeAll(keepingCapacity: false)
-        preRollFrames.removeAll(keepingCapacity: false)
-        stateLock.unlock()
-
-        output?.setSampleBufferDelegate(nil, queue: nil)
-        if let session, session.isRunning {
-            session.stopRunning()
-        }
-
-        if let remaining, let handler {
-            handler(remaining)
-        }
+        pendingPCM = Data()
+        sessionQueue.async { [hardware] in hardware.stop() }
     }
 
     // MARK: - AVCaptureAudioDataOutputSampleBufferDelegate
@@ -355,12 +374,9 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        stateLock.lock()
-        let currentMode = mode
+        guard output === audioOutput, mode != .stopped else { return }
         let gain = activeDigitalGain
-        let meter = levelsOnly ? levelHandler : nil
-        stateLock.unlock()
-        guard currentMode != .stopped else { return }
+        let meter = mode == .preview ? levelHandler : nil
 
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
@@ -397,45 +413,25 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
             Data(buffer: buf)
         }
 
-        var framesToEmit: [Data] = []
-        var activeFrameHandler: ((Data) -> Void)?
-        var activeLevelHandler: ((Float) -> Void)?
+        consumePCM(chunkData)
+        levelHandler?(normalizedRMS)
+    }
 
-        stateLock.lock()
-        guard mode != .stopped else {
-            stateLock.unlock()
-            return
+    func consumePCM(_ data: Data) {
+        dispatchPrecondition(condition: .onQueue(sampleQueue))
+        guard mode != .stopped, mode != .preview else { return }
+        pendingPCM.append(data)
+        if mode == .coasting, pendingPCM.count > maxIdleBytes {
+            pendingPCM.removeFirst(pendingPCM.count - maxIdleBytes)
         }
+        drainFrames()
+    }
 
-        activeLevelHandler = levelHandler
-        pendingPCM.append(chunkData)
-
-        while pendingPCM.count >= Self.frameByteCount {
+    private func drainFrames() {
+        while mode == .streaming, pendingPCM.count >= Self.frameByteCount {
             let frame = Data(pendingPCM.prefix(Self.frameByteCount))
             pendingPCM.removeFirst(Self.frameByteCount)
-
-            switch mode {
-            case .preRoll:
-                preRollFrames.append(frame)
-                if preRollFrames.count > maxPreRollFrames {
-                    preRollFrames.removeFirst(preRollFrames.count - maxPreRollFrames)
-                }
-            case .streaming:
-                framesToEmit.append(frame)
-                activeFrameHandler = frameHandler
-            case .stopped:
-                break
-            }
-        }
-        stateLock.unlock()
-
-        if let activeLevelHandler {
-            activeLevelHandler(normalizedRMS)
-        }
-        if let activeFrameHandler {
-            for frame in framesToEmit {
-                activeFrameHandler(frame)
-            }
+            frameHandler?(frame)
         }
     }
 

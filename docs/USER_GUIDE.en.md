@@ -114,7 +114,7 @@ In OpenScepter, go to **Speech Engine ("语音引擎") → Doubao Streaming 2.0 
 
 1. Open Speech Engine ("语音引擎") → Local Qwen3-ASR ("本地 Qwen3-ASR") → Managed MLX ("本机托管 · MLX"). Start with 0.6B for speed or compare it with 1.7B for accuracy. The 8-bit weights take about 1.01 GB and 2.46 GB respectively. Allow extra space for the runtime.
 2. Choose Hugging Face or the mirror. Click Install Runtime and Download Model ("一键安装运行时并下载模型"). Setup requires internet access and tries the other model source if a download fails. The isolated Python environment and weights live in `~/Library/Application Support/OpenScepter/local-qwen-asr/`.
-3. Click Preload ("预热加载"), then Test Local Engine ("测试本地引擎"). Try dictating on the Home page. Optional previews update roughly every 1.2 seconds for the first 30 seconds. Release the key for the full transcript. The app unloads the model when you click Free Memory ("释放内存"), switch engines or leave it idle for 30 minutes.
+3. OpenScepter preloads the selected model in the background after installation, at launch and when you switch to an installed model. Click Test Local Engine ("测试本地引擎"). Try dictating on the Home page. Optional previews update roughly every 1.2 seconds for the first 30 seconds. Release the key for the full transcript. The app unloads the model when you click Free Memory ("释放内存"), switch engines or leave it idle for 30 minutes.
 4. To use your own server, select Custom Endpoint ("自定义兼容端点"). Enter a URL compatible with `POST /v1/audio/transcriptions`, the model name and an optional API key. Use a trusted server because it receives the complete WAV recording.
 
 <a id="dashscope"></a>
@@ -127,7 +127,9 @@ In Speech Engine, select Qwen3-ASR-Flash ("阿里百炼"). Choose Beijing ("北�
 
 ### 3.6 Adjust the voice gate
 
-Under the microphone picker, start with Balanced ("均衡推荐"). Try Sensitive ("高灵敏") for soft speech or Strict ("严格降噪") in a noisy room. The gate keeps about 350 ms before speech and stays open for 1.8 seconds after it. If it detects no speech, the app skips recognition. Turn off "智能人声探测门控" to compare unfiltered input.
+Under the microphone picker, start with Balanced ("均衡推荐"). Try Sensitive ("高灵敏") for soft speech or Strict ("严格降噪") in a noisy room. When the gate detects speech, it sends the preceding audio from this recording (up to 30 seconds) and stays open through pauses until you release the key. If it detects no speech, the app skips recognition. Turn off "智能人声探测门控" to compare unfiltered input.
+
+**Why is the microphone indicator still on?** After you release the key or pick up the handheld, the app keeps an authorized mic ready for 25 seconds. During standby it holds only the latest 400 ms in memory and includes that sound at the start of your next recording. Capture stops when standby expires, the handheld goes to sleep, you lock the Mac, the display or Mac sleeps, or you quit the app. On a cold start, the app cannot recover sound from before the mic delivers its first samples.
 
 <a id="practice"></a>
 

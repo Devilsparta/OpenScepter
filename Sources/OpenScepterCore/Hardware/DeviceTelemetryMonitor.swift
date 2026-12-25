@@ -292,6 +292,8 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     // Screen sleep, screen lock and system sleep can overlap and resume in any order.
     enum Suspension { case system, display, lock }
     public var onHostSessionSuspended: (() -> Void)?
+    public var onHandsetWake: (() -> Void)?
+    public var onHandsetGoingDown: (() -> Void)?
     private var suspensions: Set<Suspension> = []
     public var isHostSessionSuspended: Bool { !suspensions.isEmpty }
 
@@ -1272,6 +1274,11 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         }
         updated.lastUpdatedAt = now
         telemetry = updated
+        switch event {
+        case .handsetBooted, .handsetActivity(isActive: true): onHandsetWake?()
+        case .handsetGoingDown: onHandsetGoingDown?()
+        default: break
+        }
         if event == .handsetBooted, updated.battery == nil { queryHIDReadOnly() }
     }
 

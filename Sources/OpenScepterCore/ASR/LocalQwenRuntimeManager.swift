@@ -11,8 +11,36 @@ public final class LocalQwenRuntimeManager: ObservableObject, @unchecked Sendabl
     private var worker: Process?
     private var loaded: LocalQwenModel?
     private var idle: DispatchWorkItem?
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private var lastActivity: ContinuousClock.Instant?
+    @MainActor private var selectedModel: LocalQwenModel?
 
-    public init(baseDirectory: URL? = nil) {
+    public static func managedModel(for config: AppConfig) -> LocalQwenModel? {
+        config.asrProvider == .localQwenASR && config.localQwenMode == .managed ? config.localQwenModel : nil
+    }
+
+    /// Called at launch and on engine changes. Installation can complete after the
+    /// user switches away, so recheck the current selection before warming.
+    @MainActor public func select(_ model: LocalQwenModel?) {
+        guard selectedModel != model else { return }
+        if selectedModel != nil { release() }
+        selectedModel = model
+        prepareSelectedModel()
+    }
+
+    @MainActor public func prepareSelectedModel() {
+        guard let model = selectedModel else { return }
+        queue.async { [self] in
+            guard isInstalled(model) else { return }
+            do { try ensureLoaded(model) }
+            catch { report(error.localizedDescription) }
+        }
+    }
+
+    static func needsPing(elapsed: Duration) -> Bool { elapsed > .seconds(45) }
+
+    public init(baseDirectory: URL? = nil, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+        self.now = now
         root = baseDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("OpenScepter/local-qwen-asr")
     }
@@ -41,7 +69,7 @@ public final class LocalQwenRuntimeManager: ObservableObject, @unchecked Sendabl
             queue.async {
                 do { continuation.resume(returning: try action()) }
                 catch {
-                    self.report(error.localizedDescription)
+                    if !(error is CancellationError) { self.report(error.localizedDescription) }
                     continuation.resume(throwing: error)
                 }
             }
@@ -93,6 +121,9 @@ public final class LocalQwenRuntimeManager: ObservableObject, @unchecked Sendabl
             }
             report("\(model.label) 已安装，可离线使用")
         }
+        await MainActor.run {
+            if selectedModel == model { prepareSelectedModel() }
+        }
     }
 
     public func warm(_ model: LocalQwenModel) async throws {
@@ -104,6 +135,46 @@ public final class LocalQwenRuntimeManager: ObservableObject, @unchecked Sendabl
             try self.ensureLoaded(model)
             return try self.call(pcm)
         }
+    }
+
+    /// A queued preview can be discarded outright. A running one yields at the
+    /// next decoded token. Only its own request may receive the interrupt.
+    private final class Preview: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        func begin() throws {
+            try lock.withLock { if cancelled { throw CancellationError() } }
+        }
+
+        func sent(to child: Process) {
+            lock.withLock {
+                process = child
+                if cancelled && child.isRunning { kill(child.processIdentifier, SIGUSR1) }
+            }
+        }
+
+        func cancel() {
+            lock.withLock {
+                cancelled = true
+                if let process, process.isRunning { kill(process.processIdentifier, SIGUSR1) }
+            }
+        }
+
+        func end() { lock.withLock { process = nil } }
+    }
+
+    func preview(_ pcm: Data, model: LocalQwenModel) async throws -> String {
+        let ticket = Preview()
+        return try await withTaskCancellationHandler {
+            try await perform {
+                try ticket.begin()
+                try self.ensureLoaded(model)
+                try ticket.begin()
+                return try self.call(pcm, preview: ticket)
+            }
+        } onCancel: { ticket.cancel() }
     }
 
     public func release() {
@@ -119,6 +190,7 @@ public final class LocalQwenRuntimeManager: ObservableObject, @unchecked Sendabl
         if let worker, worker.isRunning { worker.terminate(); worker.waitUntilExit() }
         worker = nil
         loaded = nil
+        lastActivity = nil
     }
 
     private func ensureLoaded(_ model: LocalQwenModel) throws {
@@ -140,14 +212,20 @@ public final class LocalQwenRuntimeManager: ObservableObject, @unchecked Sendabl
             guard try call(nil) == "ready" else { shutdown(); throw SpeechEngineError("模型未就绪。") }
             loaded = model
             report("\(model.label) 已预热 · 空闲 30 分钟后释放")
+        } else if let lastActivity, Self.needsPing(elapsed: lastActivity.duration(to: now())) {
+            guard try call(nil, ping: true) == "pong" else {
+                shutdown()
+                throw SpeechEngineError("本地模型唤醒失败。")
+            }
         }
         idle = timeout
         queue.asyncAfter(deadline: .now() + 1800, execute: timeout)
     }
 
-    static func request(id: String, pcm: Data?) throws -> Data {
+    static func request(id: String, pcm: Data?, ping: Bool = false, preview: Bool = false) throws -> Data {
+        let method = pcm == nil ? (ping ? "ping" : "warm") : (preview ? "preview" : "transcribe")
         let fields: [String: Any] = [
-            "jsonrpc": "2.0", "id": id, "method": pcm == nil ? "warm" : "transcribe",
+            "jsonrpc": "2.0", "id": id, "method": method,
             "params": pcm.map { ["pcm": $0.base64EncodedString()] } ?? [:]
         ]
         var data = try JSONSerialization.data(withJSONObject: fields)
@@ -155,7 +233,7 @@ public final class LocalQwenRuntimeManager: ObservableObject, @unchecked Sendabl
         return data
     }
 
-    private func call(_ pcm: Data?) throws -> String {
+    private func call(_ pcm: Data?, ping: Bool = false, preview: Preview? = nil) throws -> String {
         guard let worker, let input = worker.standardInput as? Pipe, let output = worker.standardOutput as? Pipe else {
             throw SpeechEngineError("本地引擎未启动。")
         }
@@ -164,7 +242,10 @@ public final class LocalQwenRuntimeManager: ObservableObject, @unchecked Sendabl
         defer { watchdog.cancel() }
         do {
             let id = UUID().uuidString
-            try input.fileHandleForWriting.write(contentsOf: Self.request(id: id, pcm: pcm))
+            let request = try Self.request(id: id, pcm: pcm, ping: ping, preview: preview != nil)
+            try input.fileHandleForWriting.write(contentsOf: request)
+            preview?.sent(to: worker)
+            defer { preview?.end() }
             var buffer = Data()
             repeat {
                 let bytes = output.fileHandleForReading.availableData
@@ -175,7 +256,11 @@ public final class LocalQwenRuntimeManager: ObservableObject, @unchecked Sendabl
                   reply["id"] as? String == id, reply["jsonrpc"] as? String == "2.0" else {
                 throw SpeechEngineError("本地引擎响应无效。")
             }
-            if let result = reply["result"] as? String { return result }
+            if let result = reply["result"] as? String {
+                // A no-op pickup must not postpone the next real page touch.
+                lastActivity = now()
+                return result
+            }
             let error = reply["error"] as? [String: Any]
             throw SpeechEngineError(error?["message"] as? String ?? "本地推理失败。")
         } catch {

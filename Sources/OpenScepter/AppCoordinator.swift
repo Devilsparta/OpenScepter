@@ -163,7 +163,8 @@ public final class AppCoordinator: ObservableObject {
         permissionMonitorTimer?.invalidate()
         telemetryMonitor.releaseHostPowerLeases()
         telemetryMonitor.stop()
-        LocalQwenRuntimeManager.shared.release()
+        hasStarted = false
+        LocalQwenRuntimeManager.shared.select(nil)
     }
 
     public func start() {
@@ -229,6 +230,8 @@ public final class AppCoordinator: ObservableObject {
         if !allPermissionsReady || hasNoKeys {
             showMainConsole(tab: .home)
         }
+        hasStarted = true
+        LocalQwenRuntimeManager.shared.select(LocalQwenRuntimeManager.managedModel(for: cfg))
     }
 
     public func setMainConsoleVisible(_ visible: Bool) {
@@ -246,14 +249,12 @@ public final class AppCoordinator: ObservableObject {
         applyConfiguration()
     }
 
-    private var managedModel: LocalQwenModel?
+    private var hasStarted = false
 
     public func applyConfiguration() {
         let cfg = configStore.config
-        let model = cfg.asrProvider == .localQwenASR && cfg.localQwenMode == .managed ? cfg.localQwenModel : nil
-        if model != managedModel {
-            if managedModel != nil { LocalQwenRuntimeManager.shared.release() }
-            managedModel = model
+        if hasStarted {
+            LocalQwenRuntimeManager.shared.select(LocalQwenRuntimeManager.managedModel(for: cfg))
         }
         let connected = isWhisPromptHardwareConnected
         let keyboard = isKeyboardFirstMode
@@ -306,6 +307,8 @@ public final class AppCoordinator: ObservableObject {
             cancelPreRollSilently()
             if isSkillPreselectActive { dismissSkillPreselect() }
         }
+        // Standby has no active session ID or pressed key.
+        audioCapture.stop()
         hotkeyInterceptor.resetInputState()
     }
 
@@ -352,6 +355,7 @@ public final class AppCoordinator: ObservableObject {
         guard isKeyboardFirstMode, menuBarState != .processing,
               activeRecordingSessionID == nil, hotkeyInterceptor.stateMachine.state == .idle,
               !v2GestureRouter.isPreRollArmed, let device = deviceManager.activeDevice else { return }
+        audioCapture.stop()
         micPreview.start(device: device)
     }
 
@@ -570,6 +574,24 @@ public final class AppCoordinator: ObservableObject {
         // A lock or dark display can swallow the key-up even if the Mac stays awake.
         telemetryMonitor.onHostSessionSuspended = { [weak self] in
             self?.resetPendingInput()
+        }
+
+        audioCapture.onStartFailure = { [weak self] error in
+            guard let self, self.audioFrameContinuation != nil else { return }
+            self.abortWithError(error.localizedDescription)
+        }
+
+        telemetryMonitor.onHandsetWake = { [weak self] in
+            guard let self, self.configStore.config.isEnabled,
+                  !self.telemetryMonitor.isHostSessionSuspended else { return }
+            LocalQwenRuntimeManager.shared.prepareSelectedModel()
+            guard !self.micPreview.isRunning, AudioCaptureService.authorizationStatus() == .authorized else { return }
+            let device = self.deviceManager.activeDevice
+            try? self.audioCapture.warmPreRoll(deviceUID: device?.uid, deviceName: device?.name)
+        }
+        telemetryMonitor.onHandsetGoingDown = { [weak self] in
+            self?.micPreview.stop()
+            self?.audioCapture.stop(flushRemaining: true)
         }
 
         telemetryMonitor.onHardwareGesture = { [weak self] event in
@@ -1301,10 +1323,9 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func beginPreRoll() {
+        LocalQwenRuntimeManager.shared.prepareSelectedModel()
         micPreview.stop()
-        prewarmLLMConnectionIfNeeded()
         audioSessionGeneration &+= 1
-        telemetryMonitor.setVoiceSleepInhibit(active: true)
         let activeDev = deviceManager.activeDevice
         do {
             try audioCapture.startPreRoll(
@@ -1318,6 +1339,8 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             // Delay showing permission error until user actually commits a mode.
         }
+        telemetryMonitor.setVoiceSleepInhibit(active: true)
+        prewarmLLMConnectionIfNeeded()
     }
 
     private func cancelPreRollSilently() {
@@ -1773,7 +1796,7 @@ public final class AppCoordinator: ObservableObject {
                     startupTask?.cancel()
                     return
                 }
-                self.audioCapture.stop(flushRemaining: true)
+                self.audioCapture.finishStreamingAndCoast()
                 capturedContinuation?.finish()
                 self.audioFrameContinuation = nil
                 self.telemetryMonitor.setVoiceSleepInhibit(active: false)
@@ -2121,7 +2144,7 @@ public final class AppCoordinator: ObservableObject {
                     startupTask?.cancel()
                     return
                 }
-                self.audioCapture.stop(flushRemaining: true)
+                self.audioCapture.finishStreamingAndCoast()
                 capturedContinuation?.finish()
                 self.audioFrameContinuation = nil
                 self.telemetryMonitor.setVoiceSleepInhibit(active: false)

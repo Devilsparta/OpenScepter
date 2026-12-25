@@ -71,7 +71,7 @@ public actor LocalQwenASR: ASREngine {
         previewText = nil
         let snapshot = audio
         previewTask = Task {
-            let value = try? await runtime.transcribe(snapshot, model: config.model)
+            let value = try? await runtime.preview(snapshot, model: config.model)
             guard !Task.isCancelled else { return }
             previewTask = nil
             if active, let value, !value.isEmpty {
@@ -83,10 +83,13 @@ public actor LocalQwenASR: ASREngine {
 
     public func finishSession() async throws -> String {
         guard active, !audio.isEmpty else { return "" }
-        if audio.count == previewSize { await previewTask?.value }
+        if audio.count > previewSize {
+            previewTask?.cancel()
+        } else if audio.count == previewSize {
+            await previewTask?.value
+        }
         let data = audio
         active = false
-        previewTask?.cancel()
         previewTask = nil
         audio = Data()
         partial = nil
