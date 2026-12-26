@@ -1,15 +1,11 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag_name:
         description: "Release tag name (e.g. v1.0.0)"
         required: true
-        default: "v1.0.0"
 
 permissions:
   contents: write
@@ -28,19 +24,13 @@ jobs:
       - name: Resolve release metadata
         id: meta
         shell: bash
+        env:
+          RAW_TAG: ${{ inputs.tag_name }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            RAW_TAG="${{ inputs.tag_name }}"
-          else
-            RAW_TAG="${{ github.ref_name }}"
-          fi
-          if [[ "${RAW_TAG}" != v* ]]; then
-            TAG_NAME="v${RAW_TAG}"
-          else
-            TAG_NAME="${RAW_TAG}"
-          fi
-          VERSION="${TAG_NAME#v}"
-
+          VERSION="${RAW_TAG#v}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          TAG_NAME="v$VERSION"
+          [[ "$(git rev-parse "refs/tags/$TAG_NAME^{commit}")" == "$GITHUB_SHA" ]]
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Resolved TAG_NAME=${TAG_NAME}, VERSION=${VERSION}"
@@ -63,35 +53,12 @@ jobs:
           ./scripts/package-release.sh "${APP_VERSION}"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.meta.outputs.tag_name }}
-          name: OpenScepter ${{ steps.meta.outputs.tag_name }}
-          generate_release_notes: true
-          files: |
-            dist/release/*.dmg
-            dist/release/*.zip
-            dist/release/SHA256SUMS.txt
-          body: |
-            ## 下载安装与首次打开指南（macOS 14+ Apple Silicon）
-
-            ### 方式一：直接下载安装包（推荐普通用户）
-            1. 从下方 **Assets** 下载 `OpenScepter-${{ steps.meta.outputs.tag_name }}-macos-arm64.dmg`（或 `.zip`）。
-            2. 双击打开 `.dmg`，将 `OpenScepter.app` 拖拽到 `Applications`（应用程序）文件夹。
-            3. **首次打开放行**：由于本项目为社区独立开源软件、暂未购买 Apple 付费公证签名，首次从浏览器下载启动时若 macOS Gatekeeper 提示“已损坏”或“无法验证开发者”，请在终端运行以下命令清除下载隔离属性后即可正常打开：
-               ```bash
-               xattr -cr /Applications/OpenScepter.app
-               ```
-            4. 打开后按首页向导授权即可使用：
-               - **未连接硬件时**自动启用键盘模式。授权麦克风和辅助功能后，按住右 `Option ⌥` 语音直输，单击使用智能嘴替。`⌥ S` 切换 AI 会话，`⌥ C` 预选技能。
-               - **USB 手持硬件模式**：额外授权「输入监控」即可读取实体按键与实时电量。
-
-            ### 方式二：开发者源码编译 + 10 年期本地持久签名（升级免重复授权）
-            ```bash
-            git clone https://github.com/Devilsparta/OpenScepter.git
-            cd OpenScepter
-            ./scripts/install-local.sh
-            ```
-
-            ---
-            ### 变更日志（Auto-Generated）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag_name }}
+        run: |
+          # Never replace published assets or invalidate the Homebrew checksum.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" dist/release/*.dmg dist/release/*.zip dist/release/SHA256SUMS.txt \
+              --verify-tag --title "OpenScepter $TAG" --generate-notes
+          fi

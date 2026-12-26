@@ -2,6 +2,18 @@ import Cocoa
 import Combine
 import OpenScepterCore
 
+enum AppVersionInfo {
+    static var displayBadge: String { badge(from: Bundle.main.infoDictionary) }
+
+    static func badge(from info: [String: Any]?) -> String {
+        guard let short = info?["CFBundleShortVersionString"] as? String, !short.isEmpty,
+              let build = info?["CFBundleVersion"] as? String, !build.isEmpty else {
+            return "v1.6.2 (Build 34)"
+        }
+        return "v\(short) (Build \(build))"
+    }
+}
+
 @MainActor
 public final class StatusBarController: NSObject {
     private let statusItem: NSStatusItem
@@ -99,6 +111,10 @@ public final class StatusBarController: NSObject {
         guard let coordinator else { return }
         let config = coordinator.configStore.config
         let menu = NSMenu()
+        let version = NSMenuItem(title: "OpenScepter \(AppVersionInfo.displayBadge)", action: nil, keyEquivalent: "")
+        version.isEnabled = false
+        menu.addItem(version)
+        menu.addItem(.separator())
 
         // 1. Header status
         let keyName = KeyCodeNames.name(for: coordinator.effectiveTriggerKeyCode)

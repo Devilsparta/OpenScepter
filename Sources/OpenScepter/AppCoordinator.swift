@@ -67,6 +67,9 @@ public final class AppCoordinator: ObservableObject {
 
     private var hudPanel: FloatingCapsulePanel!
     private var switcherPanel: SwitcherPanel!
+    private let completionPanel = CompletionToastPanel()
+    private var completionPolling: Task<Void, Never>?
+    private var deferredNotices: [AgentCompletionNotice] = []
     private var sessionActivator: AgentSessionActivator!
     private var statusBarController: StatusBarController!
     private var mainConsoleController: MainConsoleWindowController!
@@ -146,6 +149,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     deinit {
+        completionPolling?.cancel()
         preRollTimeoutTimer?.invalidate()
         skillPreselectDismissTimer?.invalidate()
         permissionMonitorTimer?.invalidate()
@@ -158,6 +162,10 @@ public final class AppCoordinator: ObservableObject {
     }
 
     @MainActor public func prepareForTermination() {
+        completionPolling?.cancel()
+        completionPolling = nil
+        deferredNotices.removeAll()
+        completionPanel.shutdown()
         resetPendingInput()
         hotkeyInterceptor.stop()
         permissionMonitorTimer?.invalidate()
@@ -231,7 +239,96 @@ public final class AppCoordinator: ObservableObject {
             showMainConsole(tab: .home)
         }
         hasStarted = true
+        configureCompletionPopups(cfg)
         LocalQwenRuntimeManager.shared.select(LocalQwenRuntimeManager.managedModel(for: cfg))
+    }
+
+    private func activateSession(_ session: AgentSessionItem) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if await sessionActivator.activate(session: session) == .appNotFound {
+                hudViewModel.anchorRect = nil
+                hudViewModel.presentation = .toast(message: "该会话所在终端或客户端当前未打开")
+            }
+        }
+    }
+
+    // One cancellable clock owns the tracker. Slow scans never overlap or run on the main actor.
+    private func configureCompletionPopups(_ config: AppConfig) {
+        completionPanel.soundEnabled = config.completionPopupSoundEnabled
+        completionPanel.model.configure(duration: config.completionPopupDurationSeconds)
+        guard config.completionPopupEnabled else {
+            if completionPolling != nil {
+                completionPolling?.cancel()
+                completionPolling = nil
+                deferredNotices.removeAll()
+                completionPanel.model.clear()
+            }
+            return
+        }
+        guard completionPolling == nil else { return }
+        completionPolling = Task.detached(priority: .utility) { [weak self] in
+            var tracker = AgentSessionCompletionTracker()
+            while !Task.isCancelled {
+                let nextPoll = ContinuousClock.now + .milliseconds(2500)
+                let sessions = autoreleasepool { AgentSessionDiscovery.discoverAllAgentSessions() }
+                guard !Task.isCancelled, let includeWaiting = await self?.includeWaitingNotices else { return }
+                let notices = tracker.ingest(sessions: sessions, includeWaitingForInput: includeWaiting,
+                                             previewResolver: AgentResponsePreview.resolve)
+                if !notices.isEmpty { await self?.deliverCompletionNotices(notices) }
+                // A slow or locked data source must not turn polling into a tight loop.
+                let wake = max(nextPoll, ContinuousClock.now + .milliseconds(250))
+                do { try await Task.sleep(until: wake, clock: .continuous) } catch { return }
+            }
+        }
+    }
+
+    private var includeWaitingNotices: Bool { configStore.config.completionPopupIncludeWaitingForInput }
+
+    private func deliverCompletionNotices(_ notices: [AgentCompletionNotice], draining: Bool = false) {
+        guard !Task.isCancelled else { return }
+        let cfg = configStore.config
+        let front = NSWorkspace.shared.frontmostApplication
+        for notice in notices {
+            if !notice.isTestNotice && notice.kind == .waitingForInput && !includeWaitingNotices { continue }
+            let decision = CompletionPopupGate.decision(
+                notice: notice, enabled: cfg.completionPopupEnabled,
+                suppressWhenHostFrontmost: cfg.completionPopupSuppressWhenHostFrontmost,
+                isSwitcherVisible: switcherViewModel.isVisible, isVoiceHUDActive: hudViewModel.presentation != .hidden,
+                frontmostBundleID: front?.bundleIdentifier, frontmostAppName: front?.localizedName,
+                frontmostPID: front?.processIdentifier
+            )
+            switch decision {
+            case .suppress: continue
+            case .deferUntilClear: deferredNotices.append(notice)
+            case .showNow:
+                if draining && completionPanel.model.isFull {
+                    deferredNotices.append(notice)
+                } else {
+                    completionPanel.model.enqueue(notice)
+                }
+            }
+        }
+    }
+
+    private func flushDeferredNotices() {
+        guard !deferredNotices.isEmpty, !switcherViewModel.isVisible, hudViewModel.presentation == .hidden else { return }
+        let pending = deferredNotices
+        deferredNotices.removeAll()
+        deliverCompletionNotices(pending, draining: true)
+    }
+
+    func previewCompletionToast(kind: AgentCompletionNotice.Kind) {
+        let done = kind == .completed
+        let session = AgentSessionItem(
+            sessionId: UUID().uuidString, platform: done ? .codex : .claudeCode,
+            title: done ? "优化会话切换体验" : "整理项目文档",
+            status: done ? .completed : .waitingForInput
+        )
+        let preview = done
+            ? "已优化会话列表的加载速度，并补充了滚轮切换的回归测试。所有测试均已通过。"
+            : "中文使用指南已经整理完成。需要我同时更新英文版中的快捷键说明吗？"
+        deliverCompletionNotices([AgentCompletionNotice(session: session, kind: kind, preview: preview, isTestNotice: true)])
     }
 
     public func setMainConsoleVisible(_ visible: Bool) {
@@ -675,6 +772,7 @@ public final class AppCoordinator: ObservableObject {
         configStore.$config
             .sink { [weak self] config in
                 self?.setWheelDirectionFlags(config)
+                if self?.hasStarted == true { self?.configureCompletionPopups(config) }
             }
             .store(in: &cancellables)
 
@@ -712,18 +810,22 @@ public final class AppCoordinator: ObservableObject {
             self?.handleHardwareHIDWheelStep(rawStep)
         }
 
+        completionPanel.model.onActivate = { [weak self] notice in
+            self?.activateSession(notice.session)
+        }
+        completionPanel.model.onSpaceAvailable = { [weak self] in self?.flushDeferredNotices() }
+        switcherViewModel.$isVisible
+            .combineLatest(hudViewModel.$presentation.map { $0 != .hidden }.removeDuplicates())
+            .filter { !$0 && !$1 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.flushDeferredNotices() }
+            .store(in: &cancellables)
+
         // Switcher overlay lifecycle & closed-loop scroll/key interception
         switcherViewModel.onSelectSession = { [weak self] session in
             guard let self else { return }
             self.setSwitcherActiveFlag(false)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let result = await self.sessionActivator.activate(session: session)
-                if result == .appNotFound {
-                    self.hudViewModel.anchorRect = nil
-                    self.hudViewModel.presentation = .toast(message: "该会话所在终端或客户端当前未打开")
-                }
-            }
+            self.activateSession(session)
         }
 
         switcherViewModel.onSelectWindow = { [weak self] window in

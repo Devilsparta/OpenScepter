@@ -110,6 +110,9 @@ struct KeyBindingPageView: View {
                         }
                     }
                     .padding(24)
+                    CompletionPopupSettingsCard(configStore: configStore, preview: coordinator.previewCompletionToast)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 24)
                 }
             } else {
                 hardwareStage
@@ -726,6 +729,7 @@ struct KeyBindingPageView: View {
                     if ctrl != .touch {
                         if ctrl == .wheel {
                             WheelDirectionCard(configStore: configStore, applyConfiguration: coordinator.applyConfiguration)
+                            CompletionPopupSettingsCard(configStore: configStore, preview: coordinator.previewCompletionToast)
                         }
 
                         if ctrl == .keyB || ctrl == .keyC {
@@ -1275,10 +1279,10 @@ struct WheelDirectionCard: View {
             }
             .font(.system(size: 12.5, weight: .bold))
             Toggle(isOn: preference(\.reverseNormalWheelDirection)) {
-                Text("自然滚动方向（反转日常上下滚轮）")
+                Text("反转 WhisPrompt 日常滚轮方向")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            detail("日常浏览网页、代码与对话时反转物理滚轮上下滚动方向（符合 macOS 自然方向直觉，不影响触控板双指滑动）")
+            detail("只反转 WhisPrompt 的上下滚动。其他鼠标和触控板继续使用系统设置。")
             Divider().overlay(OSTheme.cardBorder)
             Toggle(isOn: preference(\.reverseSwitcherWheelDirection)) {
                 Text("反转切换面板滚轮方向")
@@ -1306,5 +1310,70 @@ struct WheelDirectionCard: View {
             .foregroundStyle(OSTheme.inkSecondary)
             .lineSpacing(2.5)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct CompletionPopupSettingsCard: View {
+    @ObservedObject var configStore: ConfigStore
+    let preview: (AgentCompletionNotice.Kind) -> Void
+
+    private func preference<Value>(_ key: WritableKeyPath<AppConfig, Value>) -> Binding<Value> {
+        Binding(get: { configStore.config[keyPath: key] },
+                set: { value in configStore.update { $0[keyPath: key] = value } })
+    }
+
+    var body: some View {
+        PorcelainCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 6) {
+                    Image(systemName: "bell.badge.fill").foregroundStyle(OSTheme.brandOrange)
+                    Text("Agent 完成提醒弹窗")
+                }
+                .font(.system(size: 12.5, weight: .bold))
+                setting("Agent 执行完毕时右下角弹窗提醒", \.completionPopupEnabled)
+                setting("同时提醒「待输入 / 等审批」状态", \.completionPopupIncludeWaitingForInput)
+                setting("前台正在查看该应用时静默不弹", \.completionPopupSuppressWhenHostFrontmost)
+                HStack {
+                    Text("自动消失")
+                    Picker("自动消失", selection: preference(\.completionPopupDurationSeconds)) {
+                        ForEach(AppConfig.completionPopupDurations, id: \.self) { value in
+                            Text(value == 0 ? "手动关闭" : "\(value) 秒").tag(value)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                }
+                setting("弹出时播放轻提示音", \.completionPopupSoundEnabled)
+                Divider().overlay(OSTheme.cardBorder)
+                HStack(spacing: 8) {
+                    testButton("测试「已完成」弹窗", .completed, OSTheme.statusGreenText)
+                    testButton("测试「待输入」弹窗", .waitingForInput, OSTheme.brandOrangeDeep)
+                }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(OSTheme.inkPrimary)
+            .tint(OSTheme.brandOrange)
+            .controlSize(.small)
+        }
+    }
+
+    private func setting(_ label: String, _ key: WritableKeyPath<AppConfig, Bool>) -> some View {
+        Toggle(isOn: preference(key)) {
+            Text(label).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toggleStyle(.switch)
+    }
+
+    private func testButton(_ label: String, _ kind: AgentCompletionNotice.Kind, _ color: Color) -> some View {
+        Button { preview(kind) } label: {
+            Text(label)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(color)
+                .frame(maxWidth: .infinity, minHeight: 29)
+                .background(color.opacity(0.07), in: Capsule())
+                .overlay(Capsule().strokeBorder(color.opacity(0.22)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }

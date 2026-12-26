@@ -14,6 +14,9 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
     exit 1
 fi
 
+codesign --verify --deep --strict "${APP_BUNDLE}"
+SIGN_ID="${CODESIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-}}"
+
 ZIP_NAME="${APP_NAME}-v${VERSION}-macos-arm64.zip"
 DMG_NAME="${APP_NAME}-v${VERSION}-macos-arm64.dmg"
 ZIP_PATH="${RELEASE_DIR}/${ZIP_NAME}"
@@ -37,22 +40,17 @@ cat > "${STAGING_DIR}/首次打开说明.txt" <<EOF
 OpenScepter v${VERSION} 安装与首次打开说明
 ========================================
 
-1. 将 OpenScepter.app 拖拽到右侧的 Applications（应用程序）文件夹中。
-2. 由于本项目为社区开源软件、暂未购买 Apple 付费公证签名，首次从浏览器下载打开时
-   macOS Gatekeeper 可能会提示“已损坏”或“无法验证开发者”。
-   请在「终端」中执行以下一行命令清除下载隔离属性后即可正常打开：
+官方发布的 OpenScepter.app 和 DMG 均使用 Developer ID Application（AK9547694P）签名，
+尚未通过 Apple 公证。请从项目发布页下载，并用同一版本的 SHA256SUMS.txt 核对 DMG。
+若校验不符，或系统报告文件损坏或含恶意软件，请停止安装。
 
-   xattr -cr /Applications/OpenScepter.app
+1. 将 OpenScepter.app 拖入 Applications（应用程序），再从那里打开。
+2. 若 Gatekeeper 提示 Apple 无法检查此应用，仅在确认来源可信、校验一致后，
+   前往「系统设置」→「隐私与安全性」，点「仍要打开」并确认。
+3. 按首页向导授予「麦克风」与「辅助功能」权限。
+   使用 WhisPrompt 手持设备时，额外授予「输入监控」权限以读取实体按键与电量。
 
-3. 打开后按首页向导授予「麦克风」与「辅助功能」权限即可使用：
-   - 纯键盘免硬件模式：仅需上述两项权限（推荐触发键：右 Option ⌥，会话切换：⌥ + S）。
-   - USB 手持硬件模式：额外授予「输入监控」权限即可实时读取实体按键与电量。
-
-4. 若希望后续升级无需重复授权辅助功能，也可克隆源码运行：
-   ./scripts/install-local.sh
-   （会自动在本机签发 10 年期本地代码签名证书并安装到 /Applications）。
-
-项目主页：https://github.com/Devilsparta/OpenScepter
+项目发布页：https://github.com/Devilsparta/OpenScepter/releases
 EOF
 
 echo "==> Creating ${DMG_NAME}..."
@@ -62,6 +60,12 @@ hdiutil create \
     -ov \
     -format UDZO \
     "${DMG_PATH}"
+
+if [[ -n "${SIGN_ID}" && "${SIGN_ID}" != "-" ]]; then
+    echo "==> Signing and verifying ${DMG_NAME}..."
+    codesign --force --sign "${SIGN_ID}" --timestamp "${DMG_PATH}"
+    codesign --verify --strict "${DMG_PATH}"
+fi
 
 echo "==> Generating SHA256SUMS.txt..."
 (

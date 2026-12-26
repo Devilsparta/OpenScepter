@@ -24,7 +24,7 @@ Open OpenScepter from Applications, then [grant permissions](#permissions).
 
 **Manual installation (DMG)**
 
-1. Open the [latest GitHub release](https://github.com/Devilsparta/OpenScepter/releases/latest). Expand **Assets** and download `OpenScepter-v*-macos-arm64.dmg`. The asterisk stands for the version number, as in `OpenScepter-v1.5.0-macos-arm64.dmg`.
+1. Open the [latest GitHub release](https://github.com/Devilsparta/OpenScepter/releases/latest). Expand **Assets** and download `OpenScepter-v*-macos-arm64.dmg`. The asterisk stands for the version number, as in `OpenScepter-v1.6.2-macos-arm64.dmg`.
 2. Double-click the disk image, drag `OpenScepter.app` into **Applications**, then open it from there.
 3. If Home ("首页") appears, [set up permissions](#permissions). To reopen the window later, click the microphone icon in the menu bar and choose **Open Main Console ("打开主控制台…")**. You may see an orange warning triangle until you grant permissions.
 
@@ -32,20 +32,9 @@ The sidebar lists Home ("首页"), Key Bindings ("按键绑定"), Speech Engine 
 
 **What if Gatekeeper can't verify the developer or says the app is damaged?**
 
-The community build doesn't carry an Apple Developer ID signature or notarization. If macOS can't verify the developer, first check that you downloaded the unmodified app from the project's [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest). Follow [Apple's instructions for opening apps safely](https://support.apple.com/en-us/102445) to use **System Settings → Privacy & Security → Open Anyway**, then confirm.
+The official v1.6.2 DMG and app are signed with Developer ID Application (`AK9547694P`). Apple has not yet notarized this release. Download the DMG and `SHA256SUMS.txt` from the same [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest) entry. In Terminal, type `shasum -a 256` followed by a space, drag in the DMG and press Return. Compare the result with the line for that exact filename.
 
-If macOS says the app is damaged, download the disk image again and open `SHA256SUMS.txt` from the same release. In Terminal, type `shasum -a 256` followed by a space, drag the downloaded `.dmg` into the window, and press Return. Compare the result with the checksum next to **the same .dmg filename**. **Stop if the checksum doesn't match or macOS reports malware.**
-
-If the download quarantine flag still prevents the app from opening, the steps below clear the app's extended attributes, including that flag. **Proceed only if you've verified the download and trust the app.** Make sure it's already in Applications.
-
-1. Press `⌘ + Space`, type `Terminal`, and press Return.
-2. Paste the following command and press Return. It applies only to this copy of OpenScepter.
-
-   ```bash
-   xattr -cr /Applications/OpenScepter.app
-   ```
-
-3. Go back to Applications and double-click OpenScepter.
+If Gatekeeper says Apple cannot check the app, first verify the source and checksum. If you trust the download, follow [Apple's instructions for opening apps safely](https://support.apple.com/en-us/102445) and choose **System Settings → Privacy & Security → Open Anyway**. **Stop if the checksum differs or macOS reports damage or malware.**
 
 <a id="permissions"></a>
 
@@ -160,6 +149,14 @@ On **Home ("首页")**, scroll down to the practice box ("快速上手 · 内置
 
 On Home or in Key Bindings, click Record Any Key ("录制任意键…") to change the talk key, or Record ("录制…") next to a shortcut to change the combination.
 
+<a id="agent-alerts"></a>
+
+**Session status and alerts in v1.6.2**
+
+Press `⌥ + S` to see read-only status badges inferred from local Antigravity, Codex and Claude Code records. Antigravity shows Running (运行中) and Completed (已完成). Codex and Claude Code can also show Waiting for input (待输入) and Interrupted (已中断). Antigravity discovery includes changes still in SQLite’s write-ahead log (WAL) and uses a preview for untitled sessions.
+
+When an Agent finishes or needs input, a porcelain-style card appears at the bottom right without taking focus. Hover to pause the timer or click to return to the session. By default, alerts stay quiet when the host app is frontmost. In **Key Bindings → Agent 完成提醒弹窗**, use the **已完成** and **待输入** test buttons to preview both cards. Clicking a test card dismisses it.
+
 <a id="hardware"></a>
 
 ### Table B · With WhisPrompt USB Receiver: Buttons A / C / B / Scroll Wheel
@@ -173,7 +170,7 @@ Plug in the receiver to use these defaults. Unplug it to return to the keyboard.
 | **B · Upper left** | Tap for Return. In many chat apps this sends the message. | Double-tap for `⌥ + Return`. This often inserts a line break, depending on the app. |
 | **Side wheel** | Press briefly for windows or hold for AI sessions. | Release and scroll, then click to confirm or press C to dismiss. You can also hold and scroll, then release to switch immediately. |
 
-**Adjust direction** in Key Bindings → Wheel ("滚轮") → Wheel Steps & Direction ("滚轮步进与方向"). Natural scrolling ("自然滚动方向（反转日常上下滚轮）") is on by default for everyday scrolling. Reverse Switcher Direction ("反转切换面板滚轮方向") controls the carousel independently.
+**Adjust direction** in Key Bindings → Wheel ("滚轮") → Wheel Steps & Direction ("滚轮步进与方向"). Reverse WhisPrompt wheel ("反转 WhisPrompt 日常滚轮方向") applies only to WhisPrompt. Other mice and trackpads keep their system settings. Reverse Switcher Direction ("反转切换面板滚轮方向") controls the carousel independently.
 
 <a id="tips"></a>
 

@@ -148,7 +148,21 @@ public struct PixelRobotMascotView: View {
                     floatOffset = -5.5
                 }
             }
-            scheduleBlinkLoop()
+        }
+        .task {
+            guard animated else { return }
+            while !Task.isCancelled {
+                let delay = style == .hero ? Double.random(in: 2.6...4.8) : Double.random(in: 3.4...5.8)
+                do {
+                    try await Task.sleep(for: .seconds(delay))
+                    isBlinking = true
+                    try await Task.sleep(for: .milliseconds(130))
+                } catch {
+                    isBlinking = false
+                    return
+                }
+                isBlinking = false
+            }
         }
     }
 
@@ -216,17 +230,6 @@ public struct PixelRobotMascotView: View {
                 )
         }
         .frame(width: style == .hud ? s : s * 1.14, height: s)
-    }
-
-    private func scheduleBlinkLoop() {
-        let delay = style == .hero ? Double.random(in: 2.6...4.8) : Double.random(in: 3.4...5.8)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            isBlinking = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
-                isBlinking = false
-                scheduleBlinkLoop()
-            }
-        }
     }
 }
 

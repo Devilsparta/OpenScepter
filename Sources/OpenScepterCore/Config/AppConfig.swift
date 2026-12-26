@@ -437,6 +437,13 @@ public struct AppConfig: Codable, Equatable, Sendable {
         return isKeyboardFirstMode(isHardwareConnected: isHardwareConnected) && !didClearDefaultSkillPickerShortcut ? .optionC : nil
     }
 
+    public static let completionPopupDurations = [5, 8, 12, 0]
+    public var completionPopupEnabled: Bool
+    public var completionPopupIncludeWaitingForInput: Bool
+    public var completionPopupSuppressWhenHostFrontmost: Bool
+    public var completionPopupDurationSeconds: Int
+    public var completionPopupSoundEnabled: Bool
+
     // Ordinary discrete scrolling and the switcher have independent direction preferences.
     public var reverseSwitcherWheelDirection: Bool
     public var reverseNormalWheelDirection: Bool
@@ -512,6 +519,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         skillQuickPickerShortcut: CustomKeyShortcut? = nil,
         didClearDefaultAISwitcherShortcut: Bool = false,
         didClearDefaultSkillPickerShortcut: Bool = false,
+        completionPopupEnabled: Bool = true,
+        completionPopupIncludeWaitingForInput: Bool = true,
+        completionPopupSuppressWhenHostFrontmost: Bool = true,
+        completionPopupDurationSeconds: Int = 8,
+        completionPopupSoundEnabled: Bool = true,
         reverseSwitcherWheelDirection: Bool = false,
         reverseNormalWheelDirection: Bool = true,
         didMigrateV144NormalWheelNaturalDirection: Bool = true,
@@ -580,6 +592,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.didClearDefaultSkillPickerShortcut = didClearDefaultSkillPickerShortcut
         self.keyboardInput = KeyboardInput(microphoneUID: selectedMicrophoneUID, holdThresholdMs: holdThresholdMs,
                                            swapHoldAndTapActions: swapHoldAndTapActions)
+        self.completionPopupEnabled = completionPopupEnabled
+        self.completionPopupIncludeWaitingForInput = completionPopupIncludeWaitingForInput
+        self.completionPopupSuppressWhenHostFrontmost = completionPopupSuppressWhenHostFrontmost
+        self.completionPopupDurationSeconds = Self.completionPopupDurations.contains(completionPopupDurationSeconds) ? completionPopupDurationSeconds : 8
+        self.completionPopupSoundEnabled = completionPopupSoundEnabled
         self.reverseSwitcherWheelDirection = reverseSwitcherWheelDirection
         self.reverseNormalWheelDirection = reverseNormalWheelDirection
         self.didMigrateV144NormalWheelNaturalDirection = didMigrateV144NormalWheelNaturalDirection
@@ -693,6 +710,12 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.keyboardInput = try c.decodeIfPresent(KeyboardInput.self, forKey: .keyboardInput)
             ?? KeyboardInput(microphoneUID: selectedMicrophoneUID, holdThresholdMs: holdThresholdMs,
                              swapHoldAndTapActions: swapHoldAndTapActions)
+        self.completionPopupEnabled = try c.decodeIfPresent(Bool.self, forKey: .completionPopupEnabled) ?? d.completionPopupEnabled
+        self.completionPopupIncludeWaitingForInput = try c.decodeIfPresent(Bool.self, forKey: .completionPopupIncludeWaitingForInput) ?? d.completionPopupIncludeWaitingForInput
+        self.completionPopupSuppressWhenHostFrontmost = try c.decodeIfPresent(Bool.self, forKey: .completionPopupSuppressWhenHostFrontmost) ?? d.completionPopupSuppressWhenHostFrontmost
+        self.completionPopupSoundEnabled = try c.decodeIfPresent(Bool.self, forKey: .completionPopupSoundEnabled) ?? d.completionPopupSoundEnabled
+        let seconds = try c.decodeIfPresent(Int.self, forKey: .completionPopupDurationSeconds) ?? d.completionPopupDurationSeconds
+        self.completionPopupDurationSeconds = Self.completionPopupDurations.contains(seconds) ? seconds : d.completionPopupDurationSeconds
         self.reverseSwitcherWheelDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseSwitcherWheelDirection) ?? false
         let migratedWheel = try c.decodeIfPresent(Bool.self, forKey: .didMigrateV144NormalWheelNaturalDirection) ?? false
         // A saved preference wins even when it predates the migration marker.

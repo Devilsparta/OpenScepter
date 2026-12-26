@@ -44,6 +44,8 @@ brew install --cask devilsparta/tap/open-scepter
 1. 打开 [GitHub Releases 最新版](https://github.com/Devilsparta/OpenScepter/releases/latest)，在 **Assets** 下下载 `OpenScepter-v*-macos-arm64.dmg`。
 2. 双击打开 `.dmg`，将 `OpenScepter.app` 拖进「应用程序」，再从那里打开。遇到验证或损坏提示，先看[安装与弹窗处理](docs/USER_GUIDE.md#install)。
 
+v1.6.2 官方 DMG 和应用均已使用 Developer ID Application（`AK9547694P`）签名，尚未通过 Apple 公证。
+
 ## 首次使用配置指南
 
 1. **授权。** 点菜单栏 OpenScepter 图标 →「打开主控制台…」→「首页」，允许「麦克风」和「辅助功能」。连接 WhisPrompt 时再开「输入监控」。[查看权限步骤](docs/USER_GUIDE.md#permissions)
@@ -143,9 +145,15 @@ OpenScepter/
 ## 版本演进与底层架构细节
 
 <details>
-<summary><strong>📜 点击展开完整版本演进与底层技术实现（v0.3 – v1.6.1）</strong></summary>
+<summary><strong>📜 点击展开完整版本演进与底层技术实现（v0.3 – v1.6.2）</strong></summary>
 
-以下记录保留各版本当时的操作方式。当前操作见 [v1.6.1 使用说明](docs/USER_GUIDE.md)。
+以下记录保留各版本当时的操作方式。当前操作见 [v1.6.2 使用说明](docs/USER_GUIDE.md)。
+
+- **v1.6.2（build 34）会话状态与 Agent 提醒**
+  - Antigravity 会话列表会读取 SQLite 预写日志（WAL）中的最新变更。会话没有标题时，用预览文字代替。
+  - 切换面板只读本机的 Antigravity、Codex 和 Claude Code 记录，按可用信息显示「运行中 / 待输入 / 已完成 / 已中断」。
+  - Agent 完成任务或等待输入时，右下角会出现瓷白色卡片。悬停暂停倒计时，点击返回会话。对应应用在前台时默认静默，可用[两个测试按钮](docs/USER_GUIDE.md#agent-alerts)预览。
+  - 日常滚轮反转只对 WhisPrompt 生效，其他鼠标和触控板沿用系统设置。
 
 - **v1.6.1（build 32）保留句首与加快本地识别启动**
   - 人声门控改用滑窗投票，确认人声后补送开头的音频。拿起手持设备或松手后麦克风待命 25 秒，[了解预录和停止条件](docs/USER_GUIDE.md#vad)。
@@ -178,8 +186,8 @@ OpenScepter/
   - 鼠标悬停相邻卡片时，对应主刻度会点亮并略微伸长，中心指针和读数保持不动。点击卡片确认切换，点击刻度弧或空白区域关闭面板。
 
 - **v1.4.4 日常滚轮与切换面板可分别设置方向**
-  - 打开「按键绑定」→「滚轮」→「滚轮步进与方向」，可切换「自然滚动方向（反转日常上下滚轮）」。设置立即生效，3D 舞台的滚轮标注会显示开启或暂停状态。新装和升级默认开启，已明确关闭的设置会保留。
-  - 日常浏览时，OpenScepter 只反转离散滚轮事件的垂直分量。此设置按事件类型生效，也适用于其他离散滚轮鼠标。水平滚动、触控板和 Magic Mouse 的连续滚动、手势及惯性事件保持原样。暂停 OpenScepter 或进入纯键盘模式后停止反转。
+  - 打开「按键绑定」→「滚轮」→「滚轮步进与方向」，可切换「反转 WhisPrompt 日常滚轮方向」。设置立即生效，3D 舞台的滚轮标注会显示开启或暂停状态。新装和升级默认开启，已明确关闭的设置会保留。
+  - v1.4.4 最初会反转所有离散滚轮。当前修复版只反转 WhisPrompt 滚轮的垂直方向，其他鼠标和无法识别的设备沿用系统设置。水平滚动、触控板和 Magic Mouse 的连续滚动、手势及惯性事件保持原样。暂停 OpenScepter 或进入纯键盘模式后停止反转。
   - 切换面板打开时，滚轮只使用「反转切换面板滚轮方向」设置。两个开关互相独立，无需修改 macOS 的系统滚动设置。
 
 - **v1.4.3 应用与 AI 会话切换器光晕修复**

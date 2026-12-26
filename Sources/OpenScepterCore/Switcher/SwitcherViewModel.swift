@@ -65,7 +65,33 @@ public final class SwitcherViewModel: ObservableObject {
     private var lastPhysicsTickTime: CFAbsoluteTime = 0
     nonisolated(unsafe) private var physicsTimer: Timer?
 
-    public init() {}
+    enum DiscoveredItems: Sendable {
+        case windows([DesktopWindowItem])
+        case sessions([AgentSessionItem])
+    }
+
+    typealias DiscoveryCompletion = @MainActor @Sendable (DiscoveredItems) -> Void
+    private let discover: (SwitcherMode, @escaping DiscoveryCompletion) -> Void
+    private var reloadGeneration: UInt64 = 0
+
+    public convenience init() {
+        self.init { mode, completion in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let items: DiscoveredItems
+                switch mode {
+                case .windows:
+                    items = .windows(AgentSessionDiscovery.discoverDesktopWindows())
+                case .aiSessions:
+                    items = .sessions(AgentSessionDiscovery.discoverAllAgentSessions())
+                }
+                DispatchQueue.main.async { completion(items) }
+            }
+        }
+    }
+
+    init(discover: @escaping (SwitcherMode, @escaping DiscoveryCompletion) -> Void) {
+        self.discover = discover
+    }
 
     deinit {
         physicsTimer?.invalidate()
@@ -79,15 +105,9 @@ public final class SwitcherViewModel: ObservableObject {
         }
     }
 
-    /// Sorts AI agent sessions with `isRunning == true` pinned to the top,
-    /// followed by remaining sessions in descending `lastModified` order.
+    /// Running sessions precede input requests, then finished sessions. Newest first within each tier.
     nonisolated public static func sortSessions(_ items: [AgentSessionItem]) -> [AgentSessionItem] {
-        items.sorted { lhs, rhs in
-            if lhs.isRunning != rhs.isRunning {
-                return lhs.isRunning && !rhs.isRunning
-            }
-            return lhs.lastModified > rhs.lastModified
-        }
+        items.sorted(by: AgentSessionItem.switcherOrder)
     }
 
     /// Presents the switcher strictly in a single independent mode (`.windows` OR `.aiSessions`).
@@ -101,6 +121,7 @@ public final class SwitcherViewModel: ObservableObject {
         initialSessions: [AgentSessionItem]? = nil,
         animateEntrance: Bool = true
     ) {
+        reloadGeneration &+= 1
         self.mode = mode
         self.openedViaWheelHold = openedViaWheelHold
         self.didScrollWhileHoldingWheel = false
@@ -156,44 +177,31 @@ public final class SwitcherViewModel: ObservableObject {
     }
 
     public func reloadData() {
-        let targetMode = self.mode
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        let targetMode = mode
         isLoading = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            switch targetMode {
-            case .windows:
-                let foundWindows = AgentSessionDiscovery.discoverDesktopWindows()
-                DispatchQueue.main.async {
-                    guard let self, self.mode == .windows else { return }
-                    self.windows = foundWindows
-                    self.isLoading = false
-                    if !self.hasUserMovedSelection {
-                        let initial = Self.defaultInitialIndex(for: .windows, count: foundWindows.count)
-                        self.selectedIndex = initial
-                        self.scrollPosition = Double(initial)
-                    } else {
-                        self.clampSelection()
-                        self.ensurePhysicsRunning()
-                    }
-                }
-            case .aiSessions:
-                let foundSessions = Self.sortSessions(AgentSessionDiscovery.discoverAllAgentSessions())
-                DispatchQueue.main.async {
-                    guard let self, self.mode == .aiSessions else { return }
-                    self.sessions = foundSessions
-                    self.isLoading = false
-                    if !self.hasUserMovedSelection {
-                        self.selectedIndex = 0
-                        self.scrollPosition = 0.0
-                    } else {
-                        self.clampSelection()
-                        self.ensurePhysicsRunning()
-                    }
-                }
+        discover(targetMode) { [weak self] items in
+            guard let self, self.reloadGeneration == generation, self.mode == targetMode else { return }
+            switch items {
+            case .windows(let windows): self.windows = windows
+            case .sessions(let sessions): self.sessions = sessions
+            }
+            self.isLoading = false
+            if self.hasUserMovedSelection {
+                self.clampSelection()
+                self.ensurePhysicsRunning()
+            } else {
+                let initial = Self.defaultInitialIndex(for: targetMode, count: self.currentItemCount)
+                self.selectedIndex = initial
+                self.scrollPosition = Double(initial)
             }
         }
     }
 
     public func dismiss() {
+        reloadGeneration &+= 1
+        isLoading = false
         guard isVisible else { return }
         stopPhysicsTimer()
         isVisible = false

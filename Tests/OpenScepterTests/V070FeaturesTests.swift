@@ -275,20 +275,25 @@ struct V070FeaturesTests {
             ('conv-idle', '修复滚轮切换', '已完成', '2026-12-17 07:30:00+00:00', 'file:///Users/dev/Workspace/DemoApp', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 0),
             ('conv-child', 'Subagent Child Task', 'hidden', '2026-12-17 08:05:00+00:00', '', 'CASCADE_RUN_STATUS_RUNNING', 'conv-running', 1, 1, 0),
             ('conv-killed', 'Killed Task', 'hidden', '2026-12-17 08:06:00+00:00', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 1),
-            ('conv-empty-title', '', 'no title', '2026-12-17 08:07:00+00:00', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 0);
+            ('conv-blank', '', '', '2026-12-17 08:08:00+00:00', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 0),
+            ('conv-empty-title', '', '  no   title  ', '2026-12-17 08:07:00+00:00', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 0);
         """
         #expect(sqlite3_exec(db, schemaSQL, nil, nil, nil) == SQLITE_OK)
 
         let sessions = AgentSessionDiscovery.discoverAntigravitySessions(dbPath: dbURL.path, limit: 24)
-        #expect(sessions.count == 2)
-        #expect(sessions[0].sessionId == "conv-running")
-        #expect(sessions[0].title == "OpenScepter v0.7.0 升级")
-        #expect(sessions[0].isRunning == true)
-        #expect(sessions[0].workspaceName == "OpenScepter")
+        try #require(sessions.count == 3)
+        #expect(!sessions.contains { $0.sessionId == "conv-blank" })
+        #expect(sessions[0].sessionId == "conv-empty-title")
+        #expect(sessions[0].title == "no title")
 
-        #expect(sessions[1].sessionId == "conv-idle")
-        #expect(sessions[1].isRunning == false)
-        #expect(sessions[1].workspaceName == "DemoApp")
+        #expect(sessions[1].sessionId == "conv-running")
+        #expect(sessions[1].title == "OpenScepter v0.7.0 升级")
+        #expect(sessions[1].isRunning == true)
+        #expect(sessions[1].workspaceName == "OpenScepter")
+
+        #expect(sessions[2].sessionId == "conv-idle")
+        #expect(sessions[2].isRunning == false)
+        #expect(sessions[2].workspaceName == "DemoApp")
     }
 
     @Test("AgentSessionDiscovery deduplicates Codex session_index.jsonl keeping latest updated_at in descending order")

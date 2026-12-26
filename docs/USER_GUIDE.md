@@ -24,7 +24,7 @@ brew install --cask devilsparta/tap/open-scepter
 
 **手动安装（DMG）**
 
-1. 打开 [GitHub Releases 最新版页面](https://github.com/Devilsparta/OpenScepter/releases/latest)，在页面下方展开 **Assets**，下载 `OpenScepter-v*-macos-arm64.dmg`。星号代表版本号，例如 `OpenScepter-v1.5.0-macos-arm64.dmg`。
+1. 打开 [GitHub Releases 最新版页面](https://github.com/Devilsparta/OpenScepter/releases/latest)，在页面下方展开 **Assets**，下载 `OpenScepter-v*-macos-arm64.dmg`。星号代表版本号，例如 `OpenScepter-v1.6.2-macos-arm64.dmg`。
 2. 双击下载好的 `.dmg`，把 `OpenScepter.app` 拖进 `Applications`（应用程序）文件夹。再从「应用程序」里双击打开它。
 3. 如果「首页」已经打开，就直接[设置权限](#permissions)。以后点屏幕右上角菜单栏的波形麦克风图标，选 **「打开主控制台…」**。权限没开齐时，图标可能是橙色三角形。
 
@@ -32,22 +32,9 @@ brew install --cask devilsparta/tap/open-scepter
 
 **首次打开提示“无法验证开发者”或“已损坏”怎么办？**
 
-OpenScepter 社区版暂未使用 Apple 开发者 ID 签名和公证。请先确认安装包来自本项目的 [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest)，且未经改动。
+v1.6.2 官方 DMG 和应用均已使用 Developer ID Application（`AK9547694P`）签名，尚未通过 Apple 公证。请从 [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest) 下载同一版本的 DMG 和 `SHA256SUMS.txt`。在「终端」输入 `shasum -a 256`，留一个空格，把 DMG 拖进终端窗口并按回车。对照校验文件里同名 DMG 那一行，检查两串字符是否完全相同。
 
-如果提示“无法验证开发者”，可按 [Apple 官方中文说明](https://support.apple.com/zh-cn/102445) 操作。打开「系统设置」→「隐私与安全性」，滚动到底部，点 **「仍要打开」**，再点「打开」确认。
-
-如果提示“已损坏”，请重新下载并核对文件。打开同一版本的 `SHA256SUMS.txt`，在「终端」输入 `shasum -a 256`，留一个空格，把下载的 `.dmg` 拖进终端窗口并按回车。对照校验文件里 **同名 .dmg 那一行**，检查两串字符是否完全相同。**校验不符或系统明确提示含恶意软件时，请停止安装。**
-
-如果已确认来源可信、文件完好，但仍因下载隔离标记打不开，请先把 OpenScepter 拖入「应用程序」，再按以下三步操作。
-
-1. 按 `⌘ + 空格`，搜索“终端”（Terminal），按回车打开。
-2. 粘贴下面这行命令，按回车清除 OpenScepter 的下载隔离标记等附加信息。
-
-   ```bash
-   xattr -cr /Applications/OpenScepter.app
-   ```
-
-3. 回到「应用程序」，双击打开 OpenScepter。
+如果 Gatekeeper 提示 Apple 无法检查此应用，先确认来源可信、校验一致，再按 [Apple 官方中文说明](https://support.apple.com/zh-cn/102445) 操作。打开「系统设置」→「隐私与安全性」，点 **「仍要打开」** 并确认。**校验不符或系统提示文件损坏、含恶意软件时，请停止安装。**
 
 <a id="permissions"></a>
 
@@ -164,6 +151,14 @@ DeepSeek 按处理的文字量等因素[收费](https://api-docs.deepseek.com/zh
 
 想换键，在「首页」工作台或「按键绑定」点「录制任意键…」更换说话键，或点对应的「录制…」更换组合键。
 
+<a id="agent-alerts"></a>
+
+**v1.6.2 会话状态与提醒**
+
+按 `⌥ + S` 查看会话。OpenScepter 只读本机会话记录。Antigravity 可显示「运行中」「已完成」，Codex 和 Claude Code 还可显示「待输入」「已中断」。即使最新变更还在 SQLite 预写日志（WAL）中，也能读取 Antigravity 会话。没有标题时，列表会显示预览文字。
+
+Agent 完成任务或等待输入时，右下角会出现瓷白色卡片，不抢键盘焦点。悬停可暂停倒计时，点击可返回会话。对应应用在前台时默认静默。在 **「按键绑定」→「Agent 完成提醒弹窗」** 点 **「测试『已完成』弹窗」** 或 **「测试『待输入』弹窗」** 可预览两种卡片。点击测试卡片只会关闭预览。
+
 <a id="hardware"></a>
 
 ### 表 B · 🎙️ 插上 WhisPrompt 接收器时，硬件自动接管
@@ -177,7 +172,7 @@ DeepSeek 按处理的文字量等因素[收费](https://api-docs.deepseek.com/zh
 | **B · 左上肩键** | 单击相当于回车 `Enter`，聊天软件里通常会发送。 | 双击相当于 `⌥ + Enter`，常用于换行，具体看聊天软件的设置。 |
 | **侧边滚轮** | 短按打开「应用窗口切换」轮盘，长按打开「大模型会话切换」轮盘。 | 松开后上下拨动选择，单击滚轮确认，按 C 关闭。长按时边按边拨，松手就跳转。 |
 
-**调滚动方向。** 日常浏览默认开启自然滚动。在「按键绑定」点「滚轮」→「滚轮步进与方向」，可单独开关「自然滚动方向（反转日常上下滚轮）」。轮盘里的方向由「反转切换面板滚轮方向」控制。
+**调滚动方向。** 这个设置只影响 WhisPrompt，其他鼠标和触控板沿用系统设置。在「按键绑定」点「滚轮」→「滚轮步进与方向」，可单独开关「反转 WhisPrompt 日常滚轮方向」。轮盘里的方向由「反转切换面板滚轮方向」控制。
 
 <a id="tips"></a>
 

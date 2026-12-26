@@ -66,11 +66,11 @@ public final class AgentSessionActivator {
 
     /// Cooperative `app.activate()` is silently ignored on macOS 14+ when invoked from a
     /// `.nonactivatingPanel` LSUIElement process. Yield activation explicitly, activate with
-    /// `.activateAllWindows` + `.activateIgnoringOtherApps`, and assert `kAXFrontmostAttribute`.
+    /// `.activateAllWindows`, and assert `kAXFrontmostAttribute`.
     @MainActor
     public func forceActivateApplication(_ app: NSRunningApplication) {
         NSApp.yieldActivation(to: app)
-        app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        app.activate(options: [.activateAllWindows])
         if AXIsProcessTrusted() {
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
             _ = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)

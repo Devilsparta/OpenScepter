@@ -4,6 +4,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import SQLite3
+import os
 
 public enum AgentPlatform: String, Codable, CaseIterable, Identifiable, Sendable {
     case antigravity = "antigravity"
@@ -32,6 +33,22 @@ public enum AgentPlatform: String, Codable, CaseIterable, Identifiable, Sendable
     }
 }
 
+public enum AgentSessionStatus: String, Codable, Equatable, Sendable {
+    case running
+    case waitingForInput
+    case completed
+    case interrupted
+    case idle
+
+    fileprivate var sortTier: Int {
+        switch self {
+        case .running: return 0
+        case .waitingForInput: return 1
+        case .completed, .interrupted, .idle: return 2
+        }
+    }
+}
+
 public struct AgentSessionItem: Identifiable, Equatable, Sendable {
     public let id: String
     public let sessionId: String
@@ -43,7 +60,20 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
     public let source: String
     public let lastModified: Date
     public let isRunning: Bool
+    public let status: AgentSessionStatus
     public let windowPID: pid_t?
+    // Keep the discovery match in memory so a notice never needs another directory scan.
+    fileprivate(set) var transcriptURL: URL?
+
+    public var isFinished: Bool { status == .completed || status == .interrupted || status == .idle }
+    public var isWaitingForInput: Bool { status == .waitingForInput }
+
+    static func switcherOrder(_ lhs: Self, _ rhs: Self) -> Bool {
+        if lhs.status.sortTier != rhs.status.sortTier {
+            return lhs.status.sortTier < rhs.status.sortTier
+        }
+        return lhs.lastModified > rhs.lastModified
+    }
 
     public init(
         sessionId: String,
@@ -55,6 +85,7 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
         source: String = "",
         lastModified: Date = Date(),
         isRunning: Bool = false,
+        status: AgentSessionStatus? = nil,
         windowPID: pid_t? = nil
     ) {
         self.id = "\(platform.rawValue):\(sessionId)"
@@ -66,7 +97,9 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
         self.workspacePath = workspacePath
         self.source = source
         self.lastModified = lastModified
-        self.isRunning = isRunning
+        let resolvedStatus = status ?? (isRunning ? .running : .idle)
+        self.status = resolvedStatus
+        self.isRunning = isRunning || resolvedStatus == .running
         self.windowPID = windowPID
     }
 }
@@ -107,60 +140,162 @@ public enum AgentSessionDiscovery {
         (NSHomeDirectory() as NSString).appendingPathComponent(".codex/sessions")
     public static let defaultClaudeProjectsDir: String =
         (NSHomeDirectory() as NSString).appendingPathComponent(".claude/projects")
+    public static let defaultClaudeSessionsDir = AgentSessionLifecycleEvaluator.defaultClaudeSessionsDir
     public static let cursorBundleIdentifier = "com.todesktop.230313mzl4w4u92"
     public static let openScepterBundleIdentifier = "com.openscepter.app"
 
     // MARK: - 1. Antigravity (Native Read-Only SQLite3)
 
-    /// Queries `~/.gemini/antigravity/conversation_summaries.db` in strict read-only mode
-    /// (`SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX` + `150ms` busy timeout).
+    private enum AntigravityResult {
+        case loaded([AgentSessionItem])
+        case missingDatabase
+        case failed(code: Int32, message: String)
+    }
+
+    private static let antigravityLogger = Logger(subsystem: "com.openscepter.app", category: "AgentSessionDiscovery")
+    private static let antigravityLock = NSLock()
+    private static var antigravityCache: [String: [AgentSessionItem]] = [:]
+
+    public static func resetAntigravityCache() {
+        antigravityLock.withLock { antigravityCache.removeAll() }
+    }
+
+    /// A failed read must not replace the last complete result, including an intentionally empty one.
     public static func discoverAntigravitySessions(
         dbPath: String = defaultAntigravityDBPath,
         limit: Int = 24
     ) -> [AgentSessionItem] {
-        guard FileManager.default.isReadableFile(atPath: dbPath) else {
+        let limit = max(1, limit)
+        switch loadAntigravitySessions(dbPath: dbPath, limit: limit) {
+        case .loaded(let items):
+            antigravityLock.withLock { antigravityCache[dbPath] = items }
+            return items
+        case .missingDatabase:
+            antigravityLock.withLock { antigravityCache[dbPath] = nil }
             return []
+        case .failed(let code, let message):
+            antigravityLogger.warning("Antigravity discovery failed (\(code)): \(message, privacy: .public)")
+            let cached = antigravityLock.withLock { antigravityCache[dbPath] ?? [] }
+            return Array(cached.prefix(limit))
+        }
+    }
+
+    private static func loadAntigravitySessions(dbPath: String, limit: Int) -> AntigravityResult {
+        var info = stat()
+        if stat(dbPath, &info) != 0 {
+            // A permission error must not invalidate the cache.
+            if errno == ENOENT { return .missingDatabase }
+            return .failed(code: SQLITE_CANTOPEN, message: "live: cannot stat database")
+        }
+
+        // READONLY alone can still create or update the WAL index on a writable volume.
+        let uri = URL(fileURLWithPath: dbPath).absoluteString + "?mode=ro&"
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
+        liveRead: for delay in [0.0, 0.025, 0.060] {
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            let result = readAntigravityRows(path: uri + "readonly_shm=1", flags: flags, limit: limit, stage: "live")
+            guard case .failed(let code, _) = result else { return result }
+            switch code {
+            case SQLITE_BUSY, SQLITE_LOCKED: continue
+            case SQLITE_CANTOPEN, SQLITE_READONLY: break liveRead
+            default: return result
+            }
+        }
+
+        // Immutable reads ignore the WAL. Check again after the query in case a writer restarted.
+        func walIsEmpty() -> Bool {
+            var wal = stat()
+            return stat(dbPath + "-wal", &wal) == 0 ? wal.st_size == 0 : errno == ENOENT
+        }
+        if walIsEmpty() {
+            let result = readAntigravityRows(path: uri + "immutable=1", flags: flags, limit: limit, stage: "immutable")
+            if case .loaded = result, walIsEmpty() { return result }
+        }
+        return readAntigravitySnapshot(dbPath: dbPath, limit: limit)
+    }
+
+    private static func readAntigravitySnapshot(dbPath: String, limit: Int) -> AntigravityResult {
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("OpenScepter-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? fm.removeItem(at: directory) }
+            let copy = directory.appendingPathComponent("sessions.db").path
+            for suffix in ["", "-wal", "-shm"] {
+                let source = dbPath + suffix
+                var info = stat()
+                if !suffix.isEmpty, stat(source, &info) != 0, errno == ENOENT { continue }
+                let destination = copy + suffix
+                try fm.copyItem(atPath: source, toPath: destination)
+                // Never let a copied symlink redirect a writable SQLite handle to the original.
+                guard try fm.attributesOfItem(atPath: destination)[.type] as? FileAttributeType == .typeRegular else {
+                    return .failed(code: SQLITE_CANTOPEN, message: "snapshot: expected a regular file")
+                }
+            }
+            return readAntigravityRows(
+                path: copy, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, limit: limit, stage: "snapshot"
+            )
+        } catch {
+            return .failed(code: SQLITE_IOERR, message: "snapshot: copy failed (\((error as NSError).code))")
+        }
+    }
+
+    private static func readAntigravityRows(path: String, flags: Int32, limit: Int, stage: String) -> AntigravityResult {
+        // Use static SQLite descriptions instead of database-provided text or file paths in logs.
+        func failure(_ code: Int32, _ operation: String) -> AntigravityResult {
+            .failed(code: code, message: "\(stage) \(operation): \(String(cString: sqlite3_errstr(code)))")
         }
 
         var db: OpaquePointer?
-        let openFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(dbPath, &db, openFlags, nil) == SQLITE_OK, let db else {
-            if let db { sqlite3_close(db) }
-            return []
-        }
-        defer { sqlite3_close(db) }
-
-        sqlite3_busy_timeout(db, 150)
+        let openRC = sqlite3_open_v2(path, &db, flags, nil)
+        defer { if let db { sqlite3_close(db) } }
+        guard openRC == SQLITE_OK, let db else { return failure(openRC, "open") }
+        sqlite3_busy_timeout(db, 400)
 
         let sql = """
         SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
         FROM conversation_summaries
-        WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0 AND title != ''
+        WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0
+          AND (TRIM(title) != '' OR TRIM(preview) != '')
         ORDER BY last_modified_time DESC
         LIMIT ?;
         """
 
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return []
-        }
+        let prepareRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepareRC == SQLITE_OK, let stmt else { return failure(prepareRC, "prepare") }
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+        let bindRC = sqlite3_bind_int64(stmt, 1, Int64(limit))
+        guard bindRC == SQLITE_OK else { return failure(bindRC, "bind") }
 
         var items: [AgentSessionItem] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let convID = readSQLiteText(stmt, column: 0)
-            let title = readSQLiteText(stmt, column: 1).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !convID.isEmpty, !title.isEmpty else { continue }
+        while true {
+            let stepRC = sqlite3_step(stmt)
+            if stepRC == SQLITE_DONE { return .loaded(items) }
+            guard stepRC == SQLITE_ROW else { return failure(stepRC, "step") }
 
+            let convID = readSQLiteText(stmt, column: 0)
+            var title = readSQLiteText(stmt, column: 1).trimmingCharacters(in: .whitespacesAndNewlines)
             let preview = readSQLiteText(stmt, column: 2).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !convID.isEmpty, !title.isEmpty || !preview.isEmpty else { continue }
+            if title.isEmpty {
+                let summary = collapseWhitespace(preview)
+                title = summary.count > 72
+                    ? String(summary.prefix(71)).trimmingCharacters(in: .whitespaces) + "…"
+                    : summary
+            }
             let lastModified = readSQLiteDate(stmt, column: 3)
             let workspaceURIs = readSQLiteText(stmt, column: 4)
-            let status = readSQLiteText(stmt, column: 5)
+            let rawStatus = readSQLiteText(stmt, column: 5)
             let notFullyIdle = sqlite3_column_int(stmt, 6)
 
-            let isRunning = (notFullyIdle != 0) || (status == "CASCADE_RUN_STATUS_RUNNING")
+            let status: AgentSessionStatus
+            if notFullyIdle != 0 || rawStatus == "CASCADE_RUN_STATUS_RUNNING" {
+                status = .running
+            } else {
+                status = rawStatus == "CASCADE_RUN_STATUS_IDLE" ? .completed : .idle
+            }
             let (wsName, wsPath) = parseWorkspaceInfo(from: workspaceURIs)
 
             items.append(
@@ -172,11 +307,10 @@ public enum AgentSessionDiscovery {
                     workspaceName: wsName,
                     workspacePath: wsPath,
                     lastModified: lastModified,
-                    isRunning: isRunning
+                    status: status
                 )
             )
         }
-        return items
     }
 
     // MARK: - 2. Codex (`~/.codex/session_index.jsonl` + `~/.codex/sessions` `session_meta`)
@@ -231,8 +365,7 @@ public enum AgentSessionDiscovery {
                 workspaceName: wsName,
                 workspacePath: cwd,
                 source: source,
-                lastModified: updatedAt,
-                isRunning: false
+                lastModified: updatedAt
             )
 
             if let existing = dedupedByID[id] {
@@ -244,7 +377,7 @@ public enum AgentSessionDiscovery {
             }
         }
 
-        var topItems = dedupedByID.values
+        let topItems = dedupedByID.values
             .sorted { lhs, rhs in
                 if lhs.item.lastModified != rhs.item.lastModified {
                     return lhs.item.lastModified > rhs.item.lastModified
@@ -254,67 +387,59 @@ public enum AgentSessionDiscovery {
             .prefix(max(1, limit))
             .map(\.item)
 
-        // Enrich missing workspacePath / source from `~/.codex/sessions/**/rollout-*.jsonl` first-line `session_meta`.
-        let neededIDs = Set(topItems.filter { $0.workspacePath.isEmpty || $0.source.isEmpty }.map(\.sessionId))
-        if !neededIDs.isEmpty {
-            let metaMap = loadCodexSessionMetaMap(sessionsDir: sessionsDir, targetIDs: neededIDs)
-            if !metaMap.isEmpty {
-                topItems = topItems.map { item in
-                    guard let meta = metaMap[item.sessionId] else { return item }
-                    let resolvedCWD = item.workspacePath.isEmpty ? meta.cwd : item.workspacePath
-                    let resolvedWS = resolvedCWD.isEmpty ? item.workspaceName : (resolvedCWD as NSString).lastPathComponent
-                    let resolvedSource = item.source.isEmpty ? meta.source : item.source
-                    return AgentSessionItem(
-                        sessionId: item.sessionId,
-                        platform: item.platform,
-                        title: item.title,
-                        preview: item.preview,
-                        workspaceName: resolvedWS,
-                        workspacePath: resolvedCWD,
-                        source: resolvedSource,
-                        lastModified: item.lastModified,
-                        isRunning: item.isRunning,
-                        windowPID: item.windowPID
-                    )
-                }
-            }
+        // One scan supplies both lifecycle files and any missing index metadata.
+        let rollouts = codexRollouts(sessionsDir: sessionsDir, targetIDs: Set(topItems.map(\.sessionId)))
+        return topItems.map { item in
+            guard let rollout = rollouts[item.sessionId] else { return item }
+            let cwd = item.workspacePath.isEmpty ? rollout.meta?.cwd ?? "" : item.workspacePath
+            let tail = AgentSessionLifecycleEvaluator.TranscriptTail(url: rollout.url)
+            var session = AgentSessionItem(
+                sessionId: item.sessionId,
+                platform: item.platform,
+                title: item.title,
+                workspaceName: (cwd as NSString).lastPathComponent,
+                workspacePath: cwd,
+                source: item.source.isEmpty ? rollout.meta?.source ?? "" : item.source,
+                // The index timestamp can stay fixed across multiple turns of a thread.
+                lastModified: tail?.modified ?? item.lastModified,
+                status: tail.map { AgentSessionLifecycleEvaluator.evaluateCodexRollout($0) } ?? .idle
+            )
+            session.transcriptURL = rollout.url
+            return session
         }
-
-        return topItems
     }
 
-    /// Scans recent Codex rollout JSONL files under `sessionsDir` and parses line-1 `session_meta`
-    /// to enrich `cwd` and `source` (`"cli"` / `"vscode"`).
     public static func loadCodexSessionMetaMap(
         sessionsDir: String = defaultCodexSessionsDir,
         targetIDs: Set<String>
     ) -> [String: CodexSessionMeta] {
-        guard !targetIDs.isEmpty else { return [:] }
-        let fm = FileManager.default
-        let rootURL = URL(fileURLWithPath: sessionsDir, isDirectory: true)
-        guard fm.fileExists(atPath: rootURL.path) else { return [:] }
+        codexRollouts(sessionsDir: sessionsDir, targetIDs: targetIDs).compactMapValues(\.meta)
+    }
 
-        var matchedURLs: [URL] = []
-        if let enumerator = fm.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for case let fileURL as URL in enumerator {
-                guard fileURL.pathExtension == "jsonl" else { continue }
-                let name = fileURL.lastPathComponent
-                if targetIDs.contains(where: { name.contains($0) }) {
-                    matchedURLs.append(fileURL)
-                    if matchedURLs.count >= targetIDs.count * 2 { break }
-                }
-            }
-        }
+    private struct CodexRollout {
+        let url: URL
+        let meta: CodexSessionMeta?
+    }
 
-        var result: [String: CodexSessionMeta] = [:]
-        for url in matchedURLs {
-            if let meta = parseCodexSessionMetaFirstLine(from: url) {
-                result[meta.sessionId] = meta
-            }
+    private static func codexRollouts(
+        sessionsDir: String, targetIDs: Set<String>
+    ) -> [String: CodexRollout] {
+        let root = URL(fileURLWithPath: sessionsDir, isDirectory: true)
+        guard !targetIDs.isEmpty, let files = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
+        ) else { return [:] }
+
+        var result: [String: CodexRollout] = [:]
+        for case let url as URL in files where url.pathExtension == "jsonl" {
+            let stem = url.deletingPathExtension().lastPathComponent
+            guard let match = targetIDs.first(where: { stem == $0 || stem.hasSuffix("-" + $0) }),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            // A large session_meta line may exceed the header budget. Its filename still identifies the tail.
+            let meta = parseCodexSessionMetaFirstLine(from: url)
+            let id = meta?.sessionId ?? match
+            guard targetIDs.contains(id) else { continue }
+            result[id] = CodexRollout(url: url, meta: meta)
+            if result.count == targetIDs.count { break }
         }
         return result
     }
@@ -323,15 +448,7 @@ public enum AgentSessionDiscovery {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         guard let data = try? handle.read(upToCount: 16_384),
-              let text = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        guard let firstLineSub = text.split(whereSeparator: \.isNewline).first else {
-            return nil
-        }
-        let line = firstLineSub.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard line.hasPrefix("{"),
-              let lineData = line.data(using: .utf8),
+              let lineData = data.split(separator: 0x0A, maxSplits: 1).first,
               let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
             return nil
         }
@@ -358,6 +475,7 @@ public enum AgentSessionDiscovery {
 
     public static func discoverClaudeCodeSessions(
         projectsDir: String = defaultClaudeProjectsDir,
+        sessionsDir: String = defaultClaudeSessionsDir,
         limit: Int = 12
     ) -> [AgentSessionItem] {
         let fm = FileManager.default
@@ -404,25 +522,28 @@ public enum AgentSessionDiscovery {
         candidates.sort { $0.modDate > $1.modDate }
 
         var results: [AgentSessionItem] = []
+        let registry = AgentSessionLifecycleEvaluator.loadClaudeSessionRegistry(sessionsDir: sessionsDir)
         let scanBudget = max(limit * 3, 24)
         for candidate in candidates.prefix(scanBudget) {
             if results.count >= limit { break }
-            if let item = parseClaudeCodeSessionFile(candidate.fileURL, slug: candidate.slug, modDate: candidate.modDate) {
+            if let item = parseClaudeCodeSessionFile(
+                candidate.fileURL, slug: candidate.slug, modDate: candidate.modDate, registry: registry
+            ) {
                 results.append(item)
             }
         }
         return results
     }
 
-    private static func parseClaudeCodeSessionFile(_ url: URL, slug: String, modDate: Date) -> AgentSessionItem? {
+    private static func parseClaudeCodeSessionFile(
+        _ url: URL, slug: String, modDate: Date, registry: [String: ClaudeRegistryActivity]
+    ) -> AgentSessionItem? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
 
         // Read up to first 128KB (sufficient for summary / initial user message without loading huge transcripts).
-        guard let data = try? handle.read(upToCount: 131_072),
-              let text = String(data: data, encoding: .utf8) else {
-            return nil
-        }
+        guard let data = try? handle.read(upToCount: 131_072) else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
 
         var summaryTitle: String?
         var firstUserMessage: String?
@@ -474,7 +595,7 @@ public enum AgentSessionDiscovery {
             ? slug
             : (workspacePath as NSString).lastPathComponent
 
-        return AgentSessionItem(
+        var session = AgentSessionItem(
             sessionId: sessionId,
             platform: .claudeCode,
             title: title,
@@ -482,8 +603,12 @@ public enum AgentSessionDiscovery {
             workspaceName: workspaceName,
             workspacePath: workspacePath,
             lastModified: modDate,
-            isRunning: false
+            status: AgentSessionLifecycleEvaluator.evaluateClaudeTranscript(
+                at: url, sessionId: sessionId, registryActivity: registry[sessionId]
+            )
         )
+        session.transcriptURL = url
+        return session
     }
 
     private static func extractClaudeUserMessage(from obj: [String: Any]) -> String? {
@@ -521,8 +646,8 @@ public enum AgentSessionDiscovery {
         guard !cursorApps.isEmpty else { return [] }
         let cursorPIDs = Set(cursorApps.map(\.processIdentifier))
 
-        let windows = discoverDesktopWindows(excludingBundleID: nil, excludingPID: -1)
-            .filter { cursorPIDs.contains($0.pid) }
+        // Polling Cursor must not query unrelated apps for Accessibility window metadata.
+        let windows = discoverDesktopWindows(excludingBundleID: nil, excludingPID: -1, includingPIDs: cursorPIDs)
 
         let now = Date()
         return windows.map { win in
@@ -537,7 +662,7 @@ public enum AgentSessionDiscovery {
                 workspaceName: wsName,
                 workspacePath: "",
                 lastModified: now,
-                isRunning: false,
+                status: .idle,
                 windowPID: win.pid
             )
         }
@@ -556,12 +681,7 @@ public enum AgentSessionDiscovery {
         combined.append(contentsOf: discoverClaudeCodeSessions(projectsDir: claudeProjectsDir, limit: 12))
         combined.append(contentsOf: discoverCursorSessions())
 
-        return combined.sorted { lhs, rhs in
-            if lhs.isRunning != rhs.isRunning {
-                return lhs.isRunning && !rhs.isRunning
-            }
-            return lhs.lastModified > rhs.lastModified
-        }
+        return combined.sorted(by: AgentSessionItem.switcherOrder)
     }
 
     // MARK: - 6. Desktop Application Windows
@@ -569,6 +689,12 @@ public enum AgentSessionDiscovery {
     public static func discoverDesktopWindows(
         excludingBundleID: String? = Bundle.main.bundleIdentifier,
         excludingPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> [DesktopWindowItem] {
+        discoverDesktopWindows(excludingBundleID: excludingBundleID, excludingPID: excludingPID, includingPIDs: nil)
+    }
+
+    private static func discoverDesktopWindows(
+        excludingBundleID: String?, excludingPID: pid_t, includingPIDs: Set<pid_t>?
     ) -> [DesktopWindowItem] {
         guard let infoList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
@@ -607,6 +733,7 @@ public enum AgentSessionDiscovery {
 
             let pidNum = (info[kCGWindowOwnerPID as String] as? Int32) ?? 0
             guard pidNum > 0, pidNum != excludingPID else { continue }
+            if let includingPIDs, !includingPIDs.contains(pidNum) { continue }
 
             let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
             guard alpha > 0.01 else { continue }

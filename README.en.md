@@ -46,6 +46,8 @@ brew install --cask devilsparta/tap/open-scepter
 1. Open the [latest GitHub release](https://github.com/Devilsparta/OpenScepter/releases/latest) and download `OpenScepter-v*-macos-arm64.dmg` under **Assets**.
 2. Open the disk image, drag `OpenScepter.app` into Applications, and open it from there. If macOS displays a warning, see [installation and Gatekeeper help](docs/USER_GUIDE.en.md#install).
 
+The official v1.6.2 DMG and app are signed with Developer ID Application (`AK9547694P`). Apple has not yet notarized this release.
+
 ## First-Time Setup
 
 The app's controls are in Chinese. Look for the labels in quotes.
@@ -147,9 +149,15 @@ OpenScepter/
 ## Release Highlights & Architecture Details
 
 <details>
-<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.6.1)</strong></summary>
+<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.6.2)</strong></summary>
 
-These notes describe controls as they worked in each release. For current instructions, see the [v1.6.1 user guide](docs/USER_GUIDE.en.md).
+These notes describe controls as they worked in each release. For current instructions, see the [v1.6.2 user guide](docs/USER_GUIDE.en.md).
+
+- **v1.6.2 (build 34) · Session status and Agent alerts**
+  - Antigravity discovery reads recent changes from SQLite’s write-ahead log (WAL) and uses a preview when a session has no title.
+  - The switcher reads local Antigravity, Codex and Claude Code records without modifying them. Badges show Running, Waiting for input, Completed or Interrupted when available.
+  - A porcelain-style card appears at the bottom right when an Agent finishes or needs input. Hover to pause dismissal or click to return. Alerts stay quiet by default when the host app is frontmost. Try both [test buttons](docs/USER_GUIDE.en.md#agent-alerts).
+  - Everyday wheel reversal applies only to WhisPrompt. Other mice and trackpads keep their system settings.
 
 - **v1.6.1 (build 32) · Preserve the start of speech and speed up local recognition**
   - The gate now votes across short windows and restores earlier audio once it detects speech. The mic stays ready for 25 seconds after pickup or key release. [How standby and pre-roll work](docs/USER_GUIDE.en.md#vad)
@@ -182,8 +190,8 @@ These notes describe controls as they worked in each release. For current instru
   - Hovering over a nearby card brightens and extends its tick without moving the pointer or readout. Click a card to switch. Click the scale or empty space to dismiss the panel.
 
 - **v1.4.4 · Independent scroll directions**
-  - Key Bindings → Wheel → Wheel Steps & Direction gained a Natural Scrolling toggle. The 3D annotation reflects changes immediately. New installs and upgrades enable it by default and preserve an explicit opt-out.
-  - Only vertical components of discrete wheel events are inverted. This includes other discrete-wheel mice. Horizontal movement, continuous trackpad and Magic Mouse scrolling, gestures, and momentum pass through unchanged. Pausing the app or using keyboard mode stops inversion.
+  - Key Bindings → Wheel → Wheel Steps & Direction includes a toggle for reversing the WhisPrompt wheel. The 3D annotation reflects changes immediately. New installs and upgrades enable it by default and preserve an explicit opt-out.
+  - Version 1.4.4 initially inverted all discrete wheels. This fix limits inversion to vertical wheel events from an identified WhisPrompt receiver. Other mice and unknown devices keep their system behavior. Horizontal movement, continuous trackpad and Magic Mouse scrolling, gestures, and momentum pass through unchanged. Pausing the app or using keyboard mode stops inversion.
   - While the switcher is open, only its own direction setting applies. Neither toggle changes the macOS system setting.
 
 - **v1.4.3 · Window and AI session switcher glow**

@@ -88,6 +88,7 @@ struct V144NormalWheelNaturalDirectionTests {
     func switcherConsumesOriginalDeltaAndAppliesOnlyItsOwnPreference(normal: Bool, switcher: Bool) throws {
         let config = AppConfig(reverseSwitcherWheelDirection: switcher, reverseNormalWheelDirection: normal)
         let interceptor = HotkeyInterceptor()
+        interceptor.normalWheelSource = WhisPromptWheelSource { $0 == 0x1_0000_0010 }
         var normalChecks = 0
         interceptor.isReverseNormalWheelEnabled = {
             normalChecks += 1
@@ -103,6 +104,7 @@ struct V144NormalWheelNaturalDirectionTests {
         }
         interceptor.isSwitcherActive = { true }
         let event = try wheel()
+        event.setIntegerValueField(try #require(WhisPromptWheelSource.senderField), value: 0x1_0000_0010)
         let before = try #require(event.data as Data?)
         #expect(interceptor.handleCGEvent(type: .scrollWheel, event: event) == nil)
         #expect(normalChecks == 0)
@@ -115,6 +117,33 @@ struct V144NormalWheelNaturalDirectionTests {
         #expect(event.getIntegerValueField(.scrollWheelEventDeltaAxis1) == (normal ? 3 : -3))
         #expect(normalChecks == 1)
         #expect(steps.count == 1)
+    }
+
+    @Test func onlyTheReceiverWheelIsReversedAcrossDeviceChanges() throws {
+        let interceptor = HotkeyInterceptor()
+        interceptor.isReverseNormalWheelEnabled = { true }
+        let field = try #require(WhisPromptWheelSource.senderField)
+        var lookups: [UInt64] = []
+        interceptor.normalWheelSource = WhisPromptWheelSource { id in
+            lookups.append(id)
+            switch id {
+            case 0x1_0000_0001, 0x3_0000_0001: return true
+            case 0x2_0000_0001: return false
+            default: return nil
+            }
+        }
+        for (sender, reverse) in [(Int64(0x1_0000_0001), true), (0x1_0000_0001, true),
+                                  (0x2_0000_0001, false), (0, false), (99, false),
+                                  (99, false), (0x3_0000_0001, true)] {
+            let event = try wheel(horizontal: 2)
+            event.setIntegerValueField(field, value: sender)
+            let before = event.data as Data?
+            _ = interceptor.handleCGEvent(type: .scrollWheel, event: event)
+            #expect(event.getIntegerValueField(.scrollWheelEventDeltaAxis1) == (reverse ? 3 : -3))
+            #expect(event.getIntegerValueField(.scrollWheelEventDeltaAxis2) == 2)
+            if !reverse { #expect(event.data as Data? == before) }
+        }
+        #expect(lookups == [0x1_0000_0001, 0x2_0000_0001, 99, 99, 0x3_0000_0001])
     }
 
     @Test func pausedAndKeyboardOnlyModesPassThrough() throws {

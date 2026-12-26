@@ -468,8 +468,17 @@ struct ArcWheelCarouselView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                if session.isRunning {
+                switch session.status {
+                case .running:
                     runningWorkBadge
+                case .waitingForInput:
+                    statusBadge("待输入", tint: Color(red: 1, green: 0.79, blue: 0.43))
+                case .completed:
+                    statusBadge("已完成", tint: Color(red: 0.63, green: 0.81, blue: 0.77))
+                case .interrupted:
+                    statusBadge("已中断", tint: Color.white.opacity(0.65))
+                case .idle:
+                    EmptyView()
                 }
             }
         }
@@ -483,7 +492,7 @@ struct ArcWheelCarouselView: View {
                 .shadow(color: Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255).opacity(0.9), radius: pulseRunningGlow ? 5 : 2)
                 .scaleEffect(pulseRunningGlow ? 1.22 : 0.86)
 
-            Text("工作中")
+            Text("运行中")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(Color(red: 110 / 255, green: 231 / 255, blue: 183 / 255))
         }
@@ -498,6 +507,17 @@ struct ArcWheelCarouselView: View {
                 .strokeBorder(Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255).opacity(0.50), lineWidth: 1)
         )
         .fixedSize()
+    }
+
+    private func statusBadge(_ label: String, tint: Color) -> some View {
+        Text(label)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background(tint.opacity(0.10), in: Capsule(style: .continuous))
+            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.24), lineWidth: 1))
+            .fixedSize()
     }
 
     @ViewBuilder
