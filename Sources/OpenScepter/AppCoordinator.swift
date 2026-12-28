@@ -69,6 +69,13 @@ public final class AppCoordinator: ObservableObject {
     private var switcherPanel: SwitcherPanel!
     private let completionPanel = CompletionToastPanel()
     private var completionPolling: Task<Void, Never>?
+    private var nativePolling: Task<Void, Never>?
+    private let nativePromptMonitor = NativeAgentPromptMonitor()
+    private var dismissedNativePromptIDs = Set<String>()
+    private var pendingLookups = [String: AgentHookRequest]()
+    private var terminalObserver: NSObjectProtocol?
+    private var toastWheel = ToastWheelStepGate()
+    private var lastToastHID: TimeInterval?
     private var deferredNotices: [AgentCompletionNotice] = []
     private var knownSessions: [String: AgentSessionItem] = [:]
     private var toastPress: [ScepterHardwareButton: String] = [:]
@@ -82,7 +89,7 @@ public final class AppCoordinator: ObservableObject {
         receive: { [weak self] request in
             DispatchQueue.main.async { self?.receiveHook(request) }
         }, cancel: { [weak self] id in
-            DispatchQueue.main.async { self?.completionPanel.model.remove(id: id) }
+            DispatchQueue.main.async { self?.removeHook(id) }
         })
     private var sessionActivator: AgentSessionActivator!
     private var statusBarController: StatusBarController!
@@ -163,6 +170,8 @@ public final class AppCoordinator: ObservableObject {
     }
 
     deinit {
+        nativePolling?.cancel()
+        if let terminalObserver { NSWorkspace.shared.notificationCenter.removeObserver(terminalObserver) }
         completionPolling?.cancel()
         preRollTimeoutTimer?.invalidate()
         skillPreselectDismissTimer?.invalidate()
@@ -176,6 +185,8 @@ public final class AppCoordinator: ObservableObject {
     }
 
     @MainActor public func prepareForTermination() {
+        stopNativePolling()
+        pendingLookups.removeAll()
         completionPolling?.cancel()
         completionPolling = nil
         deferredNotices.removeAll()
@@ -197,6 +208,13 @@ public final class AppCoordinator: ObservableObject {
         focusBridge.startForegroundPrewarm()
 
         installAppActivationObserver()
+        terminalObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  AgentCompletionNotice.isTerminal(app.bundleIdentifier) else { return }
+            MainActor.assumeIsolated { self?.releaseTerminalHooks() }
+        }
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -280,13 +298,55 @@ public final class AppCoordinator: ObservableObject {
             switcher: switcherViewModel.isVisible, voice: voiceActive, preRoll: preRollActive)
     }
 
+    private func removeHook(_ id: String) {
+        pendingLookups.removeValue(forKey: id)
+        deferredNotices.removeAll { $0.id == id }
+        completionPanel.model.remove(id: id)
+    }
+
+    private func releaseTerminalHooks() {
+        let ids = (completionPanel.model.queue + deferredNotices).filter(\.isCLIPermission).map(\.id)
+            + pendingLookups.values.filter { !$0.isStop }.map(\.id)
+        for id in ids {
+            hookServer.resolve(id, decision: .jump)
+            removeHook(id)
+        }
+    }
+
     private func receiveHook(_ request: AgentHookRequest) {
         guard hasStarted, installedHooks.contains(request.platform) else {
             hookServer.resolve(request.id, decision: .jump)
             return
         }
         let key = "\(request.platform.rawValue):\(request.sessionID)"
-        let notice = request.notice(matching: knownSessions[key])
+        if let session = knownSessions[key] {
+            presentHook(request, matching: session)
+            return
+        }
+        pendingLookups[request.id] = request
+        Task { [weak self] in
+            let match = await Task.detached(priority: .userInitiated) {
+                let sessions: [AgentSessionItem]
+                switch request.platform {
+                case .antigravity: sessions = AgentSessionDiscovery.discoverAntigravitySessions(limit: 64)
+                case .codex: sessions = AgentSessionDiscovery.discoverCodexSessions(limit: 32)
+                case .claudeCode: sessions = AgentSessionDiscovery.discoverClaudeCodeSessions(limit: 32)
+                case .cursor: sessions = AgentSessionDiscovery.discoverCursorSessions()
+                }
+                return sessions.first { $0.id == key }
+            }.value
+            guard let self, pendingLookups.removeValue(forKey: request.id) != nil else { return }
+            presentHook(request, matching: knownSessions[key] ?? match)
+        }
+    }
+
+    private func presentHook(_ request: AgentHookRequest, matching session: AgentSessionItem?) {
+        guard hasStarted, installedHooks.contains(request.platform) else {
+            hookServer.resolve(request.id, decision: .jump)
+            return
+        }
+        let notice = request.notice(matching: session)
+        let key = notice.session.id
         deferredNotices.removeAll { $0.kind == .waitingForInput && $0.session.id == key }
         for old in completionPanel.model.queue where old.kind == .waitingForInput && old.session.id == key {
             completionPanel.model.remove(id: old.id)
@@ -298,10 +358,13 @@ public final class AppCoordinator: ObservableObject {
         hookError = nil
         do { try change() } catch { hookError = "部分配置无法更新，请检查文件格式与权限。" }
         installedHooks = hookManager.installed
-        for item in completionPanel.model.queue where item.kind == .directApproval &&
-            !installedHooks.contains(item.session.platform) && !item.isTestNotice {
+        for item in completionPanel.model.queue where item.isCLIPermission && !installedHooks.contains(item.session.platform) {
             hookServer.resolve(item.id, decision: .jump)
-            completionPanel.model.remove(id: item.id)
+            removeHook(item.id)
+        }
+        for item in Array(pendingLookups.values) where !installedHooks.contains(item.platform) {
+            hookServer.resolve(item.id, decision: .jump)
+            removeHook(item.id)
         }
         if installedHooks.isEmpty {
             hookServer.stop()
@@ -315,7 +378,7 @@ public final class AppCoordinator: ObservableObject {
                 installedHooks.removeAll()
             }
         }
-        completionPanel.model.hooksEnabled = !installedHooks.isEmpty
+        completionPanel.model.hooksEnabled = !installedHooks.isDisjoint(with: [.claudeCode, .codex])
     }
 
     /// Let macOS perform first-launch checks on a newly installed helper during
@@ -378,15 +441,66 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
+    private func stopNativePolling() {
+        nativePolling?.cancel()
+        nativePolling = nil
+        nativePromptMonitor.clear()
+        dismissedNativePromptIDs.removeAll()
+        deferredNotices.removeAll { $0.id.hasPrefix("native:") }
+        for item in completionPanel.model.queue where item.id.hasPrefix("native:") {
+            completionPanel.model.remove(id: item.id)
+        }
+        completionPanel.avoidNativePrompts([])
+    }
+
+    private func startNativePolling() {
+        guard nativePolling == nil else { return }
+        nativePolling = Task.detached(priority: .utility) { [weak self, nativePromptMonitor] in
+            while !Task.isCancelled {
+                let next = ContinuousClock.now + .milliseconds(1100)
+                guard let sessions = await self?.knownSessions else { return }
+                let snapshot = autoreleasepool { nativePromptMonitor.scan(knownSessions: Array(sessions.values)) }
+                await self?.reconcileNative(snapshot)
+                do { try await Task.sleep(until: max(next, .now + .milliseconds(100)), clock: .continuous) }
+                catch { return }
+            }
+        }
+    }
+
+    private func reconcileNative(_ snapshot: NativeAgentPromptMonitor.Snapshot) {
+        guard !Task.isCancelled, configStore.config.completionPopupEnabled else { return }
+        completionPanel.avoidNativePrompts(snapshot.protectedFrames)
+        let changes = snapshot.changes(queued: completionPanel.model.queue + deferredNotices,
+                                       dismissed: &dismissedNativePromptIDs)
+        deferredNotices.removeAll { changes.remove.contains($0.id) }
+        for id in changes.remove { completionPanel.model.remove(id: id) }
+        deliverCompletionNotices(changes.add)
+    }
+
+    private func decide(_ id: String, _ decision: HookDecision) {
+        guard id.hasPrefix("native:") else {
+            hookServer.resolve(id, decision: decision)
+            return
+        }
+        dismissedNativePromptIDs.insert(id)
+        guard decision != .jump else { return }
+        Task { [weak self, nativePromptMonitor] in
+            let success = await Task.detached(priority: .userInitiated) {
+                nativePromptMonitor.actuate(id: id, approve: decision == .allow)
+            }.value
+            if !success { self?.dismissedNativePromptIDs.remove(id) }
+        }
+    }
+
     // One cancellable clock owns the tracker. Slow scans never overlap or run on the main actor.
     private func configureCompletionPopups(_ config: AppConfig) {
         completionPanel.soundEnabled = config.completionPopupSoundEnabled
         completionPanel.model.hardwareEnabled = config.isEnabled && config.completionPopupHardwareControlEnabled
             && !config.isKeyboardFirstMode(isHardwareConnected: isWhisPromptHardwareConnected)
         telemetryMonitor.hapticsEnabled = config.isEnabled && config.completionPopupHapticEnabled
-        hookServer.setMode(config.antigravityHookGateMode)
         completionPanel.model.configure(duration: config.completionPopupDurationSeconds)
         guard config.completionPopupEnabled else {
+            stopNativePolling()
             if completionPolling != nil {
                 completionPolling?.cancel()
                 completionPolling = nil
@@ -397,6 +511,7 @@ public final class AppCoordinator: ObservableObject {
             }
             return
         }
+        startNativePolling()
         guard completionPolling == nil else { return }
         completionPolling = Task.detached(priority: .utility) { [weak self] in
             var tracker = AgentSessionCompletionTracker()
@@ -418,7 +533,7 @@ public final class AppCoordinator: ObservableObject {
         guard !Task.isCancelled else { return }
         knownSessions = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let waiting = Set(sessions.filter { includeWaitingNotices && $0.isWaitingForInput }.map(\.id))
-        deferredNotices.removeAll { $0.kind == .waitingForInput && !waiting.contains($0.session.id) }
+        deferredNotices.removeAll { $0.kind == .waitingForInput && !$0.id.hasPrefix("native:") && !waiting.contains($0.session.id) }
         completionPanel.model.reconcileWaiting(waiting)
         deliverCompletionNotices(notices)
     }
@@ -443,7 +558,7 @@ public final class AppCoordinator: ObservableObject {
             case .suppress: continue
             case .deferUntilClear: deferredNotices.append(notice)
             case .showNow:
-                if draining && completionPanel.model.isFull {
+                if (draining || notice.id.hasPrefix("native:")) && completionPanel.model.isFull {
                     deferredNotices.append(notice)
                 } else {
                     completionPanel.model.enqueue(notice)
@@ -463,13 +578,13 @@ public final class AppCoordinator: ObservableObject {
         let done = kind == .completed
         let session = AgentSessionItem(
             sessionId: UUID().uuidString, platform: done ? .codex : .claudeCode,
-            title: done ? "优化会话切换体验" : "整理项目文档",
+            title: kind == .directApproval ? "示例会话（仅测试滚轮手感）" : (done ? "优化会话切换体验" : "整理项目文档"),
             status: done ? .completed : .waitingForInput
         )
         let preview = done
             ? "已优化会话列表的加载速度，并补充了滚轮切换的回归测试。所有测试均已通过。"
             : "中文使用指南已经整理完成。需要我同时更新英文版中的快捷键说明吗？"
-        deliverCompletionNotices([AgentCompletionNotice(session: session, kind: kind, preview: kind == .directApproval ? "git status --short" : preview, isTestNotice: true, tool: "Shell")])
+        deliverCompletionNotices([AgentCompletionNotice(session: session, kind: kind, preview: kind == .directApproval ? "sudo pmset -g  # 示例预览，不会执行真实命令" : preview, isTestNotice: true, tool: "Shell")])
     }
 
     public func setMainConsoleVisible(_ visible: Bool) {
@@ -949,16 +1064,22 @@ public final class AppCoordinator: ObservableObject {
             guard let self else { return false }
             return getSwitcherActiveFlag() || toastGate.captures
         }
-        hotkeyInterceptor.isToastWheelActive = { [weak self] in
-            guard let self else { return false }
-            return telemetryMonitor.isHIDTelemetryConnected && toastGate.captures
+        hotkeyInterceptor.isToastWheelActive = { [weak self] in self?.toastGate.captures ?? false }
+        hotkeyInterceptor.onToastWheelDelta = { [weak self] delta in
+            guard let self, toastGate.captures else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            // A detent may change cards before its event-tap echo arrives.
+            if let lastToastHID, now < lastToastHID + ToastWheelStepGate.hidEchoSuppressionWindow { return }
+            let step = toastWheel.acceptCGWheelDelta(delta, now: now)
+            applyToastStep(step)
         }
+        completionPanel.model.onSelectionChanged = { [weak self] in self?.toastWheel.reset() }
         telemetryMonitor.isMicrophoneBusy = { [weak self] in
             guard let self else { return true }
             return voiceActive || preRollActive || micPreview.isRunning || audioCapture.isCaptureActive
         }
         completionPanel.model.onDecision = { [weak self] id, decision in
-            self?.hookServer.resolve(id, decision: decision)
+            self?.decide(id, decision)
         }
         completionPanel.model.onSetup = { [weak self] in self?.showHookWindow() }
         completionPanel.model.onPresent = { [weak self] item in
@@ -970,6 +1091,10 @@ public final class AppCoordinator: ObservableObject {
         }
 
         completionPanel.model.onActivate = { [weak self] notice in
+            if notice.id.hasPrefix("native:") {
+                _ = self?.nativePromptMonitor.focus(id: notice.id)
+                return
+            }
             self?.activateSession(notice.session)
         }
         completionPanel.model.onSpaceAvailable = { [weak self] in self?.flushDeferredNotices() }
@@ -1136,11 +1261,18 @@ public final class AppCoordinator: ObservableObject {
         switcherViewModel.present(mode: mode, openedViaWheelHold: openedViaWheelHold)
     }
 
-    /// Processes a hardware Protocol v2 `Report ID 0x02` wheel detent on the MainActor with zero throttling.
+    private func applyToastStep(_ step: Int) {
+        guard step != 0 else { return }
+        completionPanel.model.wheel(configStore.config.reverseSwitcherWheelDirection ? -step : step)
+    }
+
     private func handleHardwareHIDWheelStep(_ rawStep: Int) {
         guard !isKeyboardFirstMode else { return }
         if toastGate.captures {
-            completionPanel.model.wheel(configStore.config.reverseSwitcherWheelDirection ? -rawStep : rawStep)
+            let now = ProcessInfo.processInfo.systemUptime
+            if rawStep != 0 { lastToastHID = now }
+            let step = toastWheel.acceptHIDStep(rawStep, now: now)
+            applyToastStep(step)
             return
         }
         guard switcherViewModel.isVisible else { return }

@@ -252,8 +252,11 @@ public enum AgentSessionDiscovery {
         guard openRC == SQLITE_OK, let db else { return failure(openRC, "open") }
         sqlite3_busy_timeout(db, 400)
 
+        // Older databases do not expose app_data_dir.
+        let hasDirectory = sqlite3_table_column_metadata(db, nil, "conversation_summaries", "app_data_dir",
+                                                        nil, nil, nil, nil, nil) == SQLITE_OK
         let sql = """
-        SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
+        SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle, \(hasDirectory ? "app_data_dir" : "''")
         FROM conversation_summaries
         WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0
           AND (TRIM(title) != '' OR TRIM(preview) != '')
@@ -277,7 +280,7 @@ public enum AgentSessionDiscovery {
 
             let convID = readSQLiteText(stmt, column: 0)
             var title = readSQLiteText(stmt, column: 1).trimmingCharacters(in: .whitespacesAndNewlines)
-            let preview = readSQLiteText(stmt, column: 2).trimmingCharacters(in: .whitespacesAndNewlines)
+            var preview = readSQLiteText(stmt, column: 2).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !convID.isEmpty, !title.isEmpty || !preview.isEmpty else { continue }
             if title.isEmpty {
                 let summary = collapseWhitespace(preview)
@@ -285,14 +288,21 @@ public enum AgentSessionDiscovery {
                     ? String(summary.prefix(71)).trimmingCharacters(in: .whitespaces) + "…"
                     : summary
             }
-            let lastModified = readSQLiteDate(stmt, column: 3)
+            var lastModified = readSQLiteDate(stmt, column: 3)
             let workspaceURIs = readSQLiteText(stmt, column: 4)
             let rawStatus = readSQLiteText(stmt, column: 5)
             let notFullyIdle = sqlite3_column_int(stmt, 6)
 
             let status: AgentSessionStatus
             if notFullyIdle != 0 || rawStatus == "CASCADE_RUN_STATUS_RUNNING" {
-                status = .running
+                let directory = readSQLiteText(stmt, column: 7)
+                if let question = pendingAntigravityQuestion(directory: directory, conversation: convID) {
+                    status = .waitingForInput
+                    preview = question.text
+                    lastModified = max(lastModified, question.modified)
+                } else {
+                    status = .running
+                }
             } else {
                 status = rawStatus == "CASCADE_RUN_STATUS_IDLE" ? .completed : .idle
             }
@@ -311,6 +321,38 @@ public enum AgentSessionDiscovery {
                 )
             )
         }
+    }
+
+    static func pendingAntigravityQuestion(directory: String, conversation: String) -> (text: String, modified: Date)? {
+        typealias Record = [String: Any]
+        guard !conversation.isEmpty, ![".", ".."].contains(conversation), !conversation.contains("/") else { return nil }
+        let root = directory.isEmpty ? (defaultAntigravityDBPath as NSString).deletingLastPathComponent
+            : (directory as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: root).appendingPathComponent("brain/\(conversation)/.system_generated/logs/transcript.jsonl")
+        guard let tail = AgentSessionLifecycleEvaluator.TranscriptTail(url: url) else { return nil }
+        var pending: (index: Int, text: String)?
+        var results = 0
+        tail.forEachRecord { row in
+            switch row["type"] as? String {
+            case "USER_INPUT", "ERROR_MESSAGE": pending = nil
+            case "GENERIC": results += 1
+            case "PLANNER_RESPONSE":
+                pending = nil
+                results = 0
+                guard let tools = row["tool_calls"] as? [Record],
+                      let k = tools.firstIndex(where: { $0["name"] as? String == "ask_question" }) else { return }
+                let args = tools[k]["args"] as? Record
+                var questions = args?["questions"] as? [Record]
+                if let encoded = args?["questions"] as? String {
+                    questions = try? JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [Record]
+                }
+                let text = AgentHookRequest.sanitize(questions?.first?["question"] as? String ?? "")
+                pending = (k, text.isEmpty ? "当前需要你的输入或确认，点击卡片即可回到该会话。" : text)
+            default: break
+            }
+        }
+        guard let pending, results <= pending.index else { return nil }
+        return (pending.text, tail.modified)
     }
 
     // MARK: - 2. Codex (`~/.codex/session_index.jsonl` + `~/.codex/sessions` `session_meta`)

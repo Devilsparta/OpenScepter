@@ -21,7 +21,7 @@ public enum HookDecision: Int, CaseIterable, Sendable {
             switch self {
             case .allow: return #"{"decision":"allow"}"#
             case .deny: return #"{"decision":"deny","reason":"Denied via OpenScepter"}"#
-            case .jump: return #"{"decision":"ask"}"#
+            case .jump: return #"{"decision":"force_ask"}"#
             }
         case .cursor:
             switch self {
@@ -34,6 +34,7 @@ public enum HookDecision: Int, CaseIterable, Sendable {
 }
 
 extension AgentPlatform {
+    var supportsPermissionRequest: Bool { self == .claudeCode || self == .codex }
     var hookName: String { self == .claudeCode ? "claude" : rawValue }
     var approvalEvent: String {
         switch self {
@@ -54,23 +55,7 @@ public struct AgentHookRequest: Sendable {
     public let tool: String
     public let preview: String
     public let isStop: Bool
-    public let needsApproval: Bool
-
-    // A convenience filter, never a substitute for the host's own permissions policy.
-    private static let risk = try! NSRegularExpression(pattern: [
-        #"\b(?:sudo|launchctl|pmset|tccutil|diskutil|dd|mkfs(?:\.\w+)?)(?=\s|$|[;|&])"#,
-        #"\bp?kill\s+-(?:9|KILL)\b"#,
-        #"\brm\s+(?=[^;&|\n]*-[a-z-]*r)(?=[^;&|\n]*-[a-z-]*f)"#,
-        #"\bgit\s+push\b[^;&|\n]*\s(?:--force(?:-with-lease)?|-[a-z]*f)\b"#,
-        #"\bgit\s+reset\b[^;&|\n]*--hard\b"#,
-        #"\bgit\s+clean\b(?=[^;&|\n]*-[a-z]*f)(?=[^;&|\n]*-[a-z]*d)"#,
-        #"\bchmod\s+-(?:R|-recursive)\s+0?777\b"#,
-        #"\bchown\s+-(?:R|-recursive)\b"#
-    ].joined(separator: "|"), options: .caseInsensitive)
-
-    public static func highRisk(_ command: String) -> Bool {
-        risk.firstMatch(in: command, range: NSRange(command.startIndex..., in: command)) != nil
-    }
+    public let lastUserInput: String
 
     private static let secrets = [
         #"(?i)\bBearer\s+[^\s"']+"#,
@@ -90,13 +75,13 @@ public struct AgentHookRequest: Sendable {
         return text.count > 160 ? String(text.prefix(159)) + "…" : text
     }
 
-    init?(packet: Data, mode: AntigravityHookGateMode) {
+    init?(packet: Data) {
         typealias Object = [String: Any]
         let parts = packet.split(separator: 10, maxSplits: 2, omittingEmptySubsequences: false)
         guard parts.count == 3,
               let agent = AgentPlatform.allCases.first(where: { $0.hookName.utf8.elementsEqual(parts[0]) }),
               let event = String(data: parts[1], encoding: .utf8),
-              event == agent.approvalEvent || event == agent.stopEvent,
+              event == agent.stopEvent || (agent.supportsPermissionRequest && event == agent.approvalEvent),
               let body = try? JSONSerialization.jsonObject(with: parts[2]) as? Object else { return nil }
         platform = agent
         isStop = event == agent.stopEvent
@@ -112,15 +97,15 @@ public struct AgentHookRequest: Sendable {
         else if !args.isEmpty, let data = try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys, .withoutEscapingSlashes]) {
             preview = Self.sanitize(String(decoding: data, as: UTF8.self))
         } else { preview = tool }
-        // Missing/unknown command fields must never become an automatic approval.
-        needsApproval = !isStop && (agent != .antigravity || mode == .allCommands ||
-            command.map { $0.isEmpty || Self.highRisk($0) } ?? true)
+        lastUserInput = Self.sanitize((body["lastUserInput"] ?? body["last_user_input"]) as? String ?? "")
     }
 
     public func notice(matching known: AgentSessionItem?) -> AgentCompletionNotice {
-        let workspace = (cwd as NSString).lastPathComponent
-        let item = known ?? AgentSessionItem(
-            sessionId: sessionID, platform: platform, title: workspace.isEmpty ? platform.displayName : Self.sanitize(workspace),
+        let workspace = Self.sanitize((cwd as NSString).lastPathComponent)
+        let title = [lastUserInput, workspace].first { !$0.isEmpty && $0.lowercased() != "scratch" } ?? platform.displayName
+        let matched = known.flatMap { $0.title.lowercased() == "scratch" || $0.title.isEmpty ? nil : $0 }
+        let item = matched ?? AgentSessionItem(
+            sessionId: sessionID, platform: platform, title: title,
             workspaceName: workspace, workspacePath: cwd, status: isStop ? .completed : .waitingForInput)
         return AgentCompletionNotice(session: item, kind: isStop ? .completed : .directApproval,
             preview: isStop ? "本轮执行已完成，点击卡片即可回到该会话。" : preview, requestID: id, tool: tool)

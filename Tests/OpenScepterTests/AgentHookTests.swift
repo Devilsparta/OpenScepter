@@ -93,9 +93,9 @@ struct AgentHookTests {
             try manager.setEnabled(true, for: agent)
             #expect(try Data(contentsOf: url) == first)
             let json = String(decoding: first, as: UTF8.self)
-            #expect(json.contains("WhisPrompt") && json.contains(agent.approvalEvent) && json.contains(agent.stopEvent))
+            #expect(json.contains("WhisPrompt") && json.contains(agent.stopEvent) && json.contains(agent.approvalEvent) == agent.supportsPermissionRequest)
             #expect(json.contains("openscepter-hook") && json.contains("App'"))
-            if agent == .antigravity { #expect(json.contains("run_command")) }
+            if agent == .antigravity { #expect(!json.contains("run_command")) }
         }
         try manager.setEnabled(false, for: .cursor)
         #expect(!manager.installed.contains(.cursor))
@@ -135,16 +135,7 @@ struct AgentHookTests {
         }
     }
 
-    @Test func riskFilterAndPreview() {
-        for command in ["sudo ls", "rm -rf dir", "rm -fr dir", "git push origin --force", "git push -f",
-                        "git reset --hard", "git clean -fd", "launchctl list", "pmset -g", "tccutil reset",
-                        "diskutil list", "kill -9 123", "pkill -9 x", "dd if=test", "mkfs disk",
-                        "chmod -R 777 folder", "chown -R me folder", "ls && /bin/rm -r -f folder"] {
-            #expect(AgentHookRequest.highRisk(command), "\(command)")
-        }
-        for command in ["swift test", "git status", "git push", "ls -la", "git add .", "echo ok"] {
-            #expect(!AgentHookRequest.highRisk(command))
-        }
+    @Test func sanitizedPreview() {
         let input = "Bearer private sk-private ghp_private AKIAprivate --password 'private value' \n" +
             #"{"password":"private"}"# + String(repeating: "x", count: 500)
         let clean = AgentHookRequest.sanitize(input)
@@ -242,7 +233,7 @@ struct AgentHookTests {
             #expect(attrs[.posixPermissions] as? Int == mode)
         }
         for agent in AgentPlatform.allCases {
-            for decision in HookDecision.allCases {
+            for decision in HookDecision.allCases where agent.supportsPermissionRequest {
                 let process = try fixture.launch(agent)
                 let request = try inbox.next("\(agent) \(decision)")
                 #expect(request.platform == agent && request.sessionID == "turn42")
@@ -255,12 +246,15 @@ struct AgentHookTests {
             #expect(try inbox.next("\(agent) stop").isStop)
             #expect(try fixture.result(stop) == (agent == .cursor || agent == .antigravity ? "{}" : ""))
         }
-        let safe = #"{"toolCall":{"name":"run_command","args":{"CommandLine":"swift test"}}}"#
-        let fast = try fixture.launch(.antigravity, input: safe)
-        #expect(try fixture.result(fast) == #"{"decision":"allow"}"#)
-        server.setMode(.allCommands)
-        let process = try fixture.launch(.antigravity, input: safe)
-        let pending = try inbox.next("all commands")
+        for gui in [AgentPlatform.antigravity, .cursor] {
+            for input in [#"{"command":"echo ok"}"#, #"{"command":"sudo cmd"}"#] {
+                let stale = try fixture.launch(gui, input: input)
+                #expect(try fixture.result(stale).isEmpty)
+                #expect(AgentHookRequest(packet: Data("\(gui.hookName)\n\(gui.approvalEvent)\n\(input)".utf8)) == nil)
+            }
+        }
+        let process = try fixture.launch(.codex)
+        let pending = try inbox.next("CLI cancellation")
         process.terminate()
         process.waitUntilExit()
         #expect(inbox.cancelled.wait(timeout: .now() + 2) == .success)
@@ -289,5 +283,79 @@ private final class HookInbox: @unchecked Sendable {
     func cancel(_ id: String) {
         lock.withLock { self.id = id }
         cancelled.signal()
+    }
+}
+
+extension AgentHookTests {
+    @Test func migratesLegacyPluginAndPreservesOtherAgents() throws {
+        let f = try HookFixture()
+        let manager = f.manager
+        let legacy = f.home.appendingPathComponent(".gemini/config/hooks.json")
+        let plugin = f.home.appendingPathComponent(".gemini/config/plugins/openscepter-hook")
+        let hooks = plugin.appendingPathComponent("hooks.json")
+        let manifest = plugin.appendingPathComponent("plugin.json")
+        let fm = FileManager.default
+        try f.put(#"{"WhisPrompt":{"Stop":[]},"openscepter-hook":{"PreToolUse":[],"Stop":[]}}"#, at: legacy)
+        #expect(manager.installed.contains(.antigravity))
+        try manager.refreshExistingPaths()
+        #expect(manager.file(for: .antigravity).path == hooks.path)
+        let json = try String(contentsOf: hooks, encoding: .utf8)
+        #expect(json.contains("antigravity Stop") && !json.contains("PreToolUse"))
+        let old = try String(contentsOf: legacy, encoding: .utf8)
+        #expect(old.contains("WhisPrompt") && !old.contains("openscepter-hook"))
+        let metadata = try JSONDecoder().decode([String:String].self, from: Data(contentsOf: manifest))
+        #expect(metadata["name"] == "OpenScepter Hook" && metadata["version"] == "1.6.3")
+        #expect(metadata["description"] == "OpenScepter 权杖提醒与完成通知（可随时一键卸载还原）。")
+        try f.put(#"{"openscepter-hook":{"Stop":[]}}"#, at: legacy)
+        try manager.disableAllAndRestore()
+        #expect(!fm.fileExists(atPath: legacy.path) && !fm.fileExists(atPath: plugin.path))
+        try manager.refreshExistingPaths()
+        #expect(!fm.fileExists(atPath: plugin.path))
+    }
+
+    @Test(arguments: [false, true])
+    func retiredEventsAreRemovedWithoutPathChanges(refresh: Bool) throws {
+        let f = try HookFixture()
+        for agent in [AgentPlatform.antigravity, .cursor] {
+            try f.manager.setEnabled(true, for: agent)
+            let file = f.manager.file(for: agent)
+            typealias Object = [String: Any]
+            var root = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? Object)
+            let key = agent == .cursor ? "hooks" : "openscepter-hook"
+            var events = try #require(root[key] as? Object)
+            let handlers = [["command": "old/openscepter-hook \(agent.approvalEvent)"], ["command": "WhisPrompt"]]
+            if agent == .cursor { events[agent.approvalEvent] = handlers }
+            else { events[agent.approvalEvent] = [["matcher": "run_command", "hooks": handlers] as Object] }
+            root[key] = events
+            try JSONSerialization.data(withJSONObject: root).write(to: file)
+            if refresh { try f.manager.refreshExistingPaths() }
+            else { try f.manager.setEnabled(true, for: agent) }
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(text.contains("WhisPrompt") && !text.contains("old/openscepter-hook"))
+            #expect(text.contains("\(agent.hookName) \(agent.stopEvent)"))
+            try f.manager.setEnabled(false, for: agent)
+            #expect(try String(contentsOf: file, encoding: .utf8).contains("WhisPrompt"))
+            #expect(!f.manager.installed.contains(agent))
+        }
+    }
+
+    @Test func hookAttributionAndPassthrough() throws {
+        let packet = "codex\nPermissionRequest\n" + #"{"session_id":"s","cwd":"/tmp/scratch","lastUserInput":"Fix sk-private"}"#
+        let req = try #require(AgentHookRequest(packet: Data(packet.utf8)))
+        let notice = req.notice(matching: nil)
+        #expect(notice.attribution == "· Codex · Fix •••")
+        #expect(notice.isCLIPermission)
+        let known = AgentSessionItem(sessionId: "s", platform: .codex, title: "Real conversation")
+        #expect(req.notice(matching: known).attribution == "· Codex · Real conversation")
+        let bare = try #require(AgentHookRequest(packet: Data("claude\nPermissionRequest\n{\"cwd\":\"/tmp/scratch\"}".utf8)))
+        #expect(bare.notice(matching: nil).session.title == "Claude Code")
+        #expect(HookDecision.jump.response(for: .antigravity) == #"{"decision":"force_ask"}"#)
+        #expect(HookDecision.jump.response(for: .claudeCode).isEmpty)
+        #expect(HookDecision.jump.response(for: .codex).isEmpty)
+        for name in ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
+                     "com.github.wez.wezterm", "net.kovidgoyal.kitty", "org.alacritty"] {
+            #expect(AgentCompletionNotice.isTerminal(name))
+        }
+        #expect(!AgentCompletionNotice.isTerminal("com.openai.codex"))
     }
 }

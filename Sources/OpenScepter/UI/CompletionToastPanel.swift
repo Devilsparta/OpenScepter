@@ -16,6 +16,7 @@ final class CompletionToastViewModel: ObservableObject {
     @Published var hooksEnabled = false
     @Published private(set) var suspended = false
     var onDecision: ((String, HookDecision) -> Void)?
+    var onSelectionChanged: (() -> Void)?
     var onSetup: (() -> Void)?
     var onPresent: ((AgentCompletionNotice) -> Void)?
     var onSuspended: (() -> Void)?
@@ -75,7 +76,9 @@ final class CompletionToastViewModel: ObservableObject {
 
     func wheel(_ step: Int) {
         if current?.kind == .directApproval {
-            focusedActionIndex = (focusedActionIndex + step % 3 + 3) % 3
+            guard !suspended else { return }
+            let end = HookDecision.allCases.count - 1
+            focusedActionIndex = max(0, min(end, focusedActionIndex + max(-end, min(end, step))))
         } else { move(by: step) }
     }
 
@@ -97,7 +100,7 @@ final class CompletionToastViewModel: ObservableObject {
 
     func reconcileWaiting(_ waiting: Set<String>) {
         for notice in queue where notice.kind == .waitingForInput && !notice.isTestNotice &&
-            !waiting.contains(notice.session.id) { remove(id: notice.id) }
+            !notice.id.hasPrefix("native:") && !waiting.contains(notice.session.id) { remove(id: notice.id) }
     }
 
     func setSuspended(_ value: Bool) {
@@ -121,7 +124,9 @@ final class CompletionToastViewModel: ObservableObject {
     func dismiss() {
         guard let current else { return }
         remove(id: current.id)
-        if current.kind == .directApproval && !current.isTestNotice { onDecision?(current.id, .jump) }
+        if !current.isTestNotice && (current.kind == .directApproval || current.id.hasPrefix("native:")) {
+            onDecision?(current.id, .jump)
+        }
     }
 
     func remove(id: String) {
@@ -146,6 +151,7 @@ final class CompletionToastViewModel: ObservableObject {
     }
 
     private func selectionChanged() {
+        onSelectionChanged?()
         if current == nil { isHovered = false }
         resetCountdown()
         focusedActionIndex = 0
@@ -210,6 +216,13 @@ final class CompletionToastPanel: NSPanel {
     var soundEnabled = true
     private var hideTask: Task<Void, Never>?
     private var sound: NSSound?
+    private var protectedFrames = [CGRect]()
+
+    func avoidNativePrompts(_ frames: [CGRect]) {
+        guard frames != protectedFrames else { return }
+        protectedFrames = frames
+        if let notice = model.current, !model.suspended { display(notice, playSound: false) }
+    }
 
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -241,6 +254,20 @@ final class CompletionToastPanel: NSPanel {
                y: visibleFrame.minY + 16 - inset, width: size.width, height: size.height)
     }
 
+    nonisolated static func placement(size: CGSize, visibleFrame: CGRect, avoiding frames: [CGRect]) -> CGRect? {
+        let base = placement(size: size, visibleFrame: visibleFrame)
+        let bounds = visibleFrame.insetBy(dx: -inset, dy: -inset)
+        let xs = [base.minX, visibleFrame.minX + 16 - inset] + frames.flatMap { [$0.minX - size.width - 4, $0.maxX + 4] }
+        let ys = [base.minY, visibleFrame.maxY - size.height - 16 + inset] + frames.flatMap { [$0.maxY + 4, $0.minY - size.height - 4] }
+        for x in xs {
+            for y in ys {
+                let candidate = CGRect(origin: CGPoint(x: x, y: y), size: size)
+                if bounds.contains(candidate) && !frames.contains(where: { $0.intersects(candidate) }) { return candidate }
+            }
+        }
+        return nil
+    }
+
     private func display(_ notice: AgentCompletionNotice, playSound: Bool) {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
                 ?? NSScreen.main else { return }
@@ -257,7 +284,13 @@ final class CompletionToastPanel: NSPanel {
             host.sizingOptions = [.intrinsicContentSize]
             contentView = host
         }
-        let frame = Self.placement(size: host.fittingSize, visibleFrame: screen.visibleFrame)
+        let top = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
+        let avoid = protectedFrames.map { CGRect(x: $0.minX, y: top - $0.maxY, width: $0.width, height: $0.height) }
+        guard let frame = Self.placement(size: host.fittingSize, visibleFrame: screen.visibleFrame, avoiding: avoid) else {
+            model.presented = false
+            orderOut(nil)
+            return
+        }
         setFrame(frame, display: true)
         orderFrontRegardless()
         if !model.presented {
@@ -327,11 +360,11 @@ struct CompletionToastView: View {
             .frame(minHeight: 34).allowsHitTesting(false)
             if notice.kind == .directApproval {
                 HStack(spacing: 8) {
-                    action(.allow, "允许", OSTheme.statusGreenText)
-                    action(.deny, "拒绝", .red)
+                    action(.allow, notice.isNativeQuestion ? "提交" : "允许执行", OSTheme.statusGreenText)
+                    action(.deny, notice.isNativeQuestion ? "跳过" : "拒绝", .red)
                     action(.jump, "切回会话", OSTheme.inkSecondary)
                 }
-            } else if notice.kind == .waitingForInput && !model.hooksEnabled {
+            } else if notice.kind == .waitingForInput && !notice.isNativeQuestion && !model.hooksEnabled && (notice.session.platform == .codex || notice.session.platform == .claudeCode) {
                 Button("⚡ 开启 Hook 可直接滚轮批准") { model.onSetup?() }
                     .buttonStyle(.plain).font(.system(size: 11, weight: .medium))
                     .foregroundStyle(OSTheme.brandOrangeDeep)
@@ -423,11 +456,12 @@ struct CompletionToastView: View {
                     .foregroundStyle(OSTheme.inkPrimary)
                     .lineLimit(1)
                 HStack(spacing: 5) {
-                    Text(notice.kind == .completed ? "已完成" : (notice.kind == .directApproval ? "待审批" : "待输入"))
+                    Text(notice.kind == .completed ? "已完成" : (notice.kind == .waitingForInput || notice.isNativeQuestion ? "待输入" : "待审批"))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(accent.opacity(0.09), in: Capsule())
-                    Text("· \(notice.session.platform.displayName)").foregroundStyle(OSTheme.inkSecondary)
+                    Text(notice.attribution)
+                        .foregroundStyle(OSTheme.inkSecondary).lineLimit(1).truncationMode(.tail)
                 }
                 .font(.system(size: 11, weight: .medium))
             }

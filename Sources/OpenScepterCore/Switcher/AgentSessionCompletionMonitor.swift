@@ -13,6 +13,24 @@ public struct AgentCompletionNotice: Identifiable, Equatable, Sendable {
     public let detectedAt: Date
     public let isTestNotice: Bool
 
+    public var isNativeQuestion: Bool { id.hasPrefix("native:question:") }
+
+    public var attribution: String {
+        let app = session.platform.displayName
+        let title = AgentHookRequest.sanitize(session.title)
+        return kind == .directApproval && !title.isEmpty && title != app ? "· \(app) · \(title)" : "· \(app)"
+    }
+
+    public var isCLIPermission: Bool {
+        kind == .directApproval && !isTestNotice && !id.hasPrefix("native:") && session.platform.supportsPermissionRequest
+    }
+
+    public static func isTerminal(_ bundle: String?) -> Bool {
+        guard let bundle else { return false }
+        return ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
+                "com.github.wez.wezterm", "net.kovidgoyal.kitty", "org.alacritty"].contains(bundle)
+    }
+
     static func key(_ session: AgentSessionItem, _ kind: Kind) -> String {
         "\(session.id):\(kind.rawValue):\(Int(session.lastModified.timeIntervalSince1970))"
     }
@@ -22,7 +40,7 @@ public struct AgentCompletionNotice: Identifiable, Equatable, Sendable {
         id = requestID ?? Self.key(session, kind)
         self.session = session
         self.kind = kind
-        title = kind == .directApproval ? "\(tool ?? "工具") 请求权限" : (session.title.isEmpty ? session.platform.displayName : session.title)
+        title = id.hasPrefix("native:question:") ? "等待回答" : kind == .directApproval ? "\(tool ?? "工具") 请求权限" : (session.title.isEmpty ? session.platform.displayName : session.title)
         self.preview = kind == .directApproval ? AgentHookRequest.sanitize(preview) : preview
         self.detectedAt = detectedAt
         self.isTestNotice = isTestNotice
@@ -247,7 +265,7 @@ public enum CompletionPopupGate {
         if notice.isTestNotice || notice.kind == .directApproval { return .showNow }
         guard enabled else { return .suppress }
         if isSwitcherVisible || isVoiceHUDActive { return .deferUntilClear }
-        guard suppressWhenHostFrontmost else { return .showNow }
+        guard notice.kind == .completed, suppressWhenHostFrontmost else { return .showNow }
         if let pid = notice.session.windowPID, pid == frontmostPID { return .suppress }
 
         let bundle = frontmostBundleID?.lowercased() ?? ""

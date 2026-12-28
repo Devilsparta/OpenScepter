@@ -235,3 +235,34 @@ struct V162AntigravityDiscoveryReliabilityTests {
         model.dismiss()
     }
 }
+
+extension V162AntigravityDiscoveryReliabilityTests {
+    @Test(arguments: [false, true])
+    func passiveQuestionFollowsToolIndex(encoded: Bool) throws {
+        try withFixture { path in
+            let root = URL(fileURLWithPath: path).deletingLastPathComponent()
+            let log = root.appendingPathComponent("brain/a/.system_generated/logs/transcript.jsonl")
+            try fm.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try execute(path, schema + """
+                ALTER TABLE conversation_summaries ADD COLUMN app_data_dir TEXT DEFAULT '';
+                UPDATE conversation_summaries SET app_data_dir='\(root.path)', not_fully_idle=1 WHERE conversation_id='a';
+                """)
+            let plain = #"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"other"},{"name":"ask_question","args":{"questions":[{"question":"Which branch?"}]}}]}"#
+            let string = #"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"other"},{"name":"ask_question","args":{"questions":"[{\"question\":\"Which branch?\"}]"}}]}"#
+            let start = (encoded ? string : plain) + "\n" + #"{"type":"GENERIC"}"#
+            try Data(start.utf8).write(to: log)
+            let session = try #require(discover(path).first(where: { $0.sessionId == "a" }))
+            #expect(session.status == .waitingForInput && session.preview == "Which branch?")
+            #expect(abs(session.lastModified.timeIntervalSinceNow) < 10)
+            for type in ["GENERIC", "USER_INPUT", "ERROR_MESSAGE", "PLANNER_RESPONSE"] {
+                try Data((start + "\n" + #"{"type":"\#(type)"}"#).utf8).write(to: log)
+                #expect(discover(path).first(where: { $0.sessionId == "a" })?.status == .running)
+            }
+            try Data(start.utf8).write(to: log)
+            try execute(path, "UPDATE conversation_summaries SET not_fully_idle=0, status='CASCADE_RUN_STATUS_IDLE';")
+            #expect(discover(path).first(where: { $0.sessionId == "a" })?.status == .completed)
+            try execute(path, "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id='a';")
+            #expect(discover(path).first(where: { $0.sessionId == "a" })?.status == .waitingForInput)
+        }
+    }
+}

@@ -4,7 +4,6 @@ import Foundation
 
 public enum SessionActivationResult: Equatable, Sendable {
     case activatedViaAXSidebar
-    case activatedViaCommandKFallback
     case activatedViaDeepLink
     case activatedWindow
     case appNotFound
@@ -94,82 +93,44 @@ public final class AgentSessionActivator {
         }
     }
 
-    // MARK: - Antigravity Multi-Window Direct Jump + Spatial-Pruned Left-Sidebar AX Click (< 15ms)
+    public static func matchesAntigravityConversationURL(_ rawURLString: String, sessionID: String) -> Bool {
+        guard !sessionID.isEmpty, !sessionID.contains("/"),
+              let path = URLComponents(string: rawURLString)?.path else { return false }
+        return path.split(separator: "/").suffix(2).map(String.init) == ["c", sessionID]
+    }
+
+    public static func windowDisplaysAntigravityConversation(windowTitle: String, targetTitle: String) -> Bool {
+        let target = targetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let window = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return false }
+        if window == target || window.hasPrefix(target + " - ") { return true }
+        for marker in ["... - ", "… - ", "...", "…"] {
+            guard let range = window.range(of: marker, options: .backwards),
+                  range.upperBound == window.endIndex || marker.contains(" - ") else { continue }
+            let prefix = window[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            if !prefix.isEmpty && target.hasPrefix(prefix) && target != prefix { return true }
+        }
+        return false
+    }
 
     @MainActor
     private func activateAntigravitySession(_ session: AgentSessionItem) async -> SessionActivationResult {
         guard let app = NSWorkspace.shared.runningApplications.first(where: {
             !$0.isTerminated && $0.bundleIdentifier == Self.antigravityBundleID
-        }) else {
-            return .appNotFound
-        }
-
-        let wasFrontmost = (NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier)
+        }) else { return .appNotFound }
         forceActivateApplication(app)
+        guard AXIsProcessTrusted() else { return .activatedWindow }
         _ = focusBridge.prewarmAccessibility(for: app.processIdentifier)
-
-        // Step 1: Check all AXWindows of Antigravity.app — if any window title directly contains
-        // `session.title` (supports multi-window & fullscreen Spaces), jump directly to it and send ⌘L.
-        if AXIsProcessTrusted(),
-           let directWindow = findAXWindow(for: app.processIdentifier, matchingTitle: session.title) {
-            focusAXWindow(directWindow)
-            if !wasFrontmost {
-                try? await Task.sleep(nanoseconds: 45_000_000)
-            }
-            _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.keyL, flags: .maskCommand)
-            return .activatedViaAXSidebar
-        }
-
-        // Otherwise raise main window (preferring workspace window if workspaceName is known)
-        let targetWindow = raiseMainWindow(
-            for: app.processIdentifier,
-            preferredWindowID: nil,
-            preferredTitle: session.workspaceName.isEmpty ? nil : session.workspaceName
-        )
-
-        if !wasFrontmost {
-            try? await Task.sleep(nanoseconds: 45_000_000)
-        }
-
-        // Step 2: Spatial-pruned left-sidebar deep search (maxDepth = 28, maxNodes = 6000;
-        // prunes right-side main editor / conversation stream subtrees where width > 100 && x > winX + 440).
-        if AXIsProcessTrusted(),
-           clickSidebarItemByTitle(
-               pid: app.processIdentifier,
-               rootWindow: targetWindow,
-               targetTitle: session.title,
-               maxDepth: 28,
-               maxNodes: 6000,
-               pruneRightOfOffsetX: 440
-           ) {
-            try? await Task.sleep(nanoseconds: 55_000_000)
-            _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.keyL, flags: .maskCommand)
-            return .activatedViaAXSidebar
-        }
-
-        // Channel B (⌘K quick-open search fallback for older sessions outside visible sidebar viewport)
-        guard AXIsProcessTrusted() else {
+        if let window = findAXWindow(for: app.processIdentifier, matchingTitle: session.title) {
+            focusAXWindow(window)
             return .activatedWindow
         }
-
-        _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.keyK, flags: .maskCommand)
-        try? await Task.sleep(nanoseconds: 95_000_000)
-
-        let pasteboard = NSPasteboard.general
-        let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
-        pasteboard.clearContents()
-        pasteboard.setString(session.title, forType: .string)
-
-        _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.keyV, flags: .maskCommand)
-        try? await Task.sleep(nanoseconds: 95_000_000)
-
-        _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.returnKey, flags: [])
-        try? await Task.sleep(nanoseconds: 110_000_000)
-
-        _ = focusBridge.postKeyPress(keyCode: KeyCodeNames.keyL, flags: .maskCommand)
-        try? await Task.sleep(nanoseconds: 250_000_000)
-        snapshot.restore(to: pasteboard)
-        return .activatedViaCommandKFallback
+        guard let window = raiseMainWindow(for: app.processIdentifier, preferredWindowID: nil,
+                                            preferredTitle: session.workspaceName.isEmpty ? nil : session.workspaceName)
+        else { return .activatedWindow }
+        return clickSidebarItemByTitle(pid: app.processIdentifier, rootWindow: window,
+            targetTitle: session.title, conversationID: session.sessionId,
+            maxDepth: 30, maxNodes: 6000, pruneRightOfOffsetX: 460) ? .activatedViaAXSidebar : .activatedWindow
     }
 
     // MARK: - Codex Switching (Terminal/IDE Window First; NEVER Cold-Launch ChatGPT.app / WhisPrompt.app)
@@ -309,6 +270,7 @@ public final class AgentSessionActivator {
         pid: pid_t,
         rootWindow: AXUIElement? = nil,
         targetTitle: String,
+        conversationID: String? = nil,
         maxDepth: Int = 28,
         maxNodes: Int = 6000,
         pruneRightOfOffsetX: CGFloat? = 440
@@ -327,24 +289,39 @@ public final class AgentSessionActivator {
 
         // DFS/BFS bounded traversal with spatial pruning of the right-hand editor/conversation pane
         var stack: [(element: AXUIElement, depth: Int)] = [(startRoot, 0)]
+        var titleFallback: AXUIElement?
+        func press(_ node: AXUIElement) -> Bool {
+            _ = AXUIElementPerformAction(node, "AXScrollToVisible" as CFString)
+            return performPressOnSelfOrAncestor(node, maxUpwardSteps: 4)
+        }
         var visitedCount = 0
 
         while let (node, depth) = stack.popLast(), visitedCount < maxNodes {
             visitedCount += 1
 
             if depth > 0 {
-                // Prune large right-side main editor / conversation stream subtrees (width > 100 && x > winX + 440)
-                if let winX = windowOriginX, let maxSidebarWidth = pruneRightOfOffsetX,
-                   let pos = copyAXPosition(node), let size = copyAXSize(node),
-                   size.width > 100 && pos.x > winX + maxSidebarWidth {
-                    continue
-                }
-
-                if elementMatchesTitle(node, targetTitle: targetTitle) {
-                    if performPressOnSelfOrAncestor(node, maxUpwardSteps: 4) {
-                        return true
+                _ = AXUIElementSetMessagingTimeout(node, 0.015)
+                if let winX = windowOriginX, let width = pruneRightOfOffsetX,
+                   let pos = copyAXPosition(node), pos.x > winX + width,
+                   conversationID != nil || (copyAXSize(node)?.width ?? 0) > 100 { continue }
+                if let conversationID {
+                    var role: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &role)
+                    guard let role = role as? String else { continue }
+                    if ["AXDialog", "AXSheet", "AXButton", "AXTextArea", "AXTextField"].contains(role) { continue }
+                    if role == "AXLink" {
+                        var value: CFTypeRef?
+                        _ = AXUIElementCopyAttributeValue(node, kAXURLAttribute as CFString, &value)
+                        let url = (value as? URL)?.absoluteString ?? (value as? String) ?? ""
+                        if Self.matchesAntigravityConversationURL(url, sessionID: conversationID) { return press(node) }
+                        if url.contains("/c/") { continue }
                     }
-                }
+                    if titleFallback == nil, ["AXLink", "AXStaticText", "AXRow"].contains(role),
+                       elementMatchesTitle(node, targetTitle: targetTitle) {
+                        titleFallback = node
+                    }
+                } else if elementMatchesTitle(node, targetTitle: targetTitle),
+                          performPressOnSelfOrAncestor(node, maxUpwardSteps: 4) { return true }
             }
 
             guard depth < maxDepth else { continue }
@@ -359,7 +336,7 @@ public final class AgentSessionActivator {
             }
         }
 
-        return false
+        return titleFallback.map(press) ?? false
     }
 
     private func elementMatchesTitle(_ element: AXUIElement, targetTitle: String) -> Bool {
@@ -444,7 +421,7 @@ public final class AgentSessionActivator {
             var titleRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success,
                let title = titleRef as? String,
-               title == needle || title.localizedCaseInsensitiveContains(needle) {
+               Self.windowDisplaysAntigravityConversation(windowTitle: title, targetTitle: needle) {
                 return win
             }
         }

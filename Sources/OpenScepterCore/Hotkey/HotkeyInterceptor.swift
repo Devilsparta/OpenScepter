@@ -75,6 +75,7 @@ public final class HotkeyInterceptor: ObservableObject {
     public let stateMachine: HotkeyStateMachine
 
     public var isToastWheelActive: (() -> Bool)?
+    public var onToastWheelDelta: ((Int64) -> Void)?
     var normalWheelSource = WhisPromptWheelSource()
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -688,7 +689,17 @@ public final class HotkeyInterceptor: ObservableObject {
         // The switcher must receive the original deltas and apply its own direction exactly once.
         if type == .scrollWheel {
             guard isSwitcherActive?() == true else {
-                if isEnabled, isToastWheelActive?() == true, normalWheelSource.matches(event) { return nil }
+                if isEnabled, isToastWheelActive?() == true,
+                   event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0,
+                   event.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0,
+                   event.getIntegerValueField(.scrollWheelEventScrollPhase) == 0,
+                   normalWheelSource.matches(event) {
+                    let delta = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+                    if delta != 0 {
+                        onToastWheelDelta?(delta)
+                        return nil
+                    }
+                }
                 if isEnabled, isReverseNormalWheelEnabled?() == true,
                    event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0,
                    normalWheelSource.matches(event) {

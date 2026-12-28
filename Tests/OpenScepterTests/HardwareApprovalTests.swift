@@ -68,8 +68,11 @@ struct HardwareApprovalTests {
             model.enqueue(card(.directApproval))
             #expect(model.focusedActionIndex == 0)
             model.wheel(-1)
-            #expect(model.focusedActionIndex == 2)
+            #expect(model.focusedActionIndex == 0)
+            model.wheel(3)
             model.wheel(1)
+            #expect(model.focusedActionIndex == 2)
+            model.wheel(-3)
             for _ in 0..<choice.rawValue { model.wheel(1) }
             #expect(model.focusedActionIndex == choice.rawValue)
             model.confirm()
@@ -122,6 +125,8 @@ struct HardwareApprovalTests {
     @Test @MainActor func isolatedWhisPromptWheelAndF20() throws {
         let interceptor = HotkeyInterceptor()
         interceptor.isToastWheelActive = { true }
+        var deltas = [Int64]()
+        interceptor.onToastWheelDelta = { deltas.append($0) }
         interceptor.isHIDTelemetryActive = { true }
         interceptor.normalWheelSource = WhisPromptWheelSource { $0 == 17 }
         let sender = try #require(WhisPromptWheelSource.senderField)
@@ -132,6 +137,7 @@ struct HardwareApprovalTests {
         #expect(event.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 3)
         event.setIntegerValueField(sender, value: 17)
         #expect(interceptor.handleCGEvent(type: .scrollWheel, event: event) == nil)
+        #expect(deltas == [3])
         for down in [true, false] {
             #expect(interceptor.processKeyEvent(keyCode: KeyCodeNames.f20, isKeyDown: down, isAutorepeat: false, flags: []))
         }
@@ -161,5 +167,145 @@ struct HardwareApprovalTests {
                                                        detectedAt: first.detectedAt + 2.5)) == false)
         #expect(tracker.accept(card(.waitingForInput)) == true)
         #expect(tracker.accept(card(.completed, "other")) == true)
+    }
+}
+
+extension HardwareApprovalTests {
+    @Test func wheelPacingAndReversal() {
+        var gate = ToastWheelStepGate()
+        #expect(gate.acceptHIDStep(3, now: 0) == 1)
+        #expect(gate.acceptHIDStep(1, now: 0.179) == 0)
+        #expect(gate.acceptHIDStep(1, now: 0.18) == 1)
+        #expect(gate.acceptHIDStep(-1, now: 0.181) == -1)
+        #expect(gate.acceptCGWheelDelta(-3, now: 0.34) == 0)
+        #expect(gate.acceptCGWheelDelta(-3, now: 0.342) == 1)
+        #expect(gate.acceptCGWheelDelta(-1, now: 0.45) == 0)
+        #expect(gate.acceptCGWheelDelta(1, now: 0.451) == -1)
+        gate.reset()
+        #expect(gate.acceptCGWheelDelta(5, now: 0.452) == -1)
+        #expect(gate.acceptCGWheelDelta(0, now: 1) == 0)
+        #expect(gate.acceptHIDStep(0, now: 1) == 0)
+    }
+
+    @Test func frontmostDoesNotSuppressQuestions() {
+        func gate(_ kind: AgentCompletionNotice.Kind, voice: Bool = false, switcher: Bool = false) -> CompletionPopupGate.Decision {
+            CompletionPopupGate.decision(notice: card(kind), enabled: true, suppressWhenHostFrontmost: true,
+                isSwitcherVisible: switcher, isVoiceHUDActive: voice, frontmostBundleID: "com.openai.codex",
+                frontmostAppName: "Codex", frontmostPID: nil)
+        }
+        #expect(gate(.completed) == .suppress)
+        #expect(gate(.waitingForInput) == .showNow)
+        #expect(gate(.waitingForInput, voice: true) == .deferUntilClear)
+        #expect(gate(.waitingForInput, switcher: true) == .deferUntilClear)
+        #expect(!card(.directApproval, "native:123").isCLIPermission)
+        #expect(!card(.waitingForInput).isCLIPermission)
+        #expect(card(.directApproval, "native:question:1").isNativeQuestion)
+    }
+
+    @Test func nativePairLocalityAndPreference() throws {
+        typealias Monitor = NativeAgentPromptMonitor
+        typealias Node = Monitor.Node
+        let rect = CGRect(x: 80, y: 50, width: 440, height: 200)
+        var tree = [
+            Node(role: "AXWindow"), Node(role: "AXSection", parent: 0, frame: rect),
+            Node(role: "AXStaticText", parent: 1, label: "Review sk-secret"),
+            Node(role: "AXToolbar", parent: 1, frame: rect),
+            Node(role: "AXGenericElement", parent: 3, frame: rect),
+            Node(role: "AXButton", parent: 3, label: "Always allow", enabled: true),
+            Node(role: "AXButton", parent: 4, label: "Allow (Enter)", enabled: true),
+            Node(role: "AXButton", parent: 3, label: "Reject (Esc)", enabled: true)
+        ]
+        for label in ["Run ⌘⏎", "Allow (Enter)", "允许执行", "执行", "允许一次", "Allow once", "运行命令"] {
+            tree[6].label = label
+            let results = Monitor.pairs(in: tree)
+            #expect(results.count == 1)
+            let pair = try #require(results.first)
+            #expect(pair.approve == 6 && pair.deny == 7 && !pair.question)
+            #expect(pair.container == 1 && AgentHookRequest.sanitize(pair.text) == "Review •••")
+        }
+        tree[5].enabled = false
+        tree[6].label = "提交"
+        tree[7].label = "跳过"
+        #expect(Monitor.pairs(in: tree).first?.question == true)
+        tree[6].enabled = false
+        #expect(Monitor.pairs(in: tree).first?.actionable == false)
+        tree[6].enabled = true
+        tree[7].enabled = false
+        #expect(Monitor.pairs(in: tree).isEmpty)
+        tree[7].enabled = true
+        tree[7].parent = 0
+        #expect(Monitor.pairs(in: tree).isEmpty)
+        tree[7].parent = 3
+        tree[3].frame.size.height = 521
+        #expect(Monitor.pairs(in: tree).isEmpty)
+    }
+
+    @Test func conversationIdentity() {
+        typealias A = AgentSessionActivator
+        #expect(A.matchesAntigravityConversationURL("https://example.com/c/xyz?x=1", sessionID: "xyz"))
+        #expect(A.matchesAntigravityConversationURL("/c/xyz/", sessionID: "xyz"))
+        for wrong in ["/c/xyza", "/c/xyz/other", "/foo?url=/c/xyz", "/chat/xyz"] {
+            #expect(!A.matchesAntigravityConversationURL(wrong, sessionID: "xyz"))
+        }
+        let name = "Improve Swift tests"
+        let short = "Improve Sw... - Project"
+        #expect(A.windowDisplaysAntigravityConversation(windowTitle: short, targetTitle: name))
+        #expect(A.windowDisplaysAntigravityConversation(windowTitle: name, targetTitle: name))
+        #expect(!A.windowDisplaysAntigravityConversation(windowTitle: "Other - Project", targetTitle: "Project"))
+        let a = AgentSessionItem(sessionId: "1", platform: .antigravity, title: name)
+        let b = AgentSessionItem(sessionId: "2", platform: .codex, title: "Second", workspaceName: "Project")
+        #expect(NativeAgentPromptMonitor.match(platform: .antigravity, title: short, sessions: [b,a]) == a)
+        #expect(NativeAgentPromptMonitor.match(platform: .codex, title: "Codex - Project", sessions: [a,b]) == b)
+    }
+
+    @Test func unobstructedNativeDialog() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = CGSize(width: 400, height: 292)
+        let base = CompletionToastPanel.placement(size: size, visibleFrame: screen)
+        let other = try #require(CompletionToastPanel.placement(size: size, visibleFrame: screen, avoiding: [base]))
+        #expect(!other.intersects(base))
+        #expect(CompletionToastPanel.placement(size: size, visibleFrame: screen, avoiding: [screen]) == nil)
+    }
+}
+
+extension HardwareApprovalTests {
+    @Test @MainActor func nativeDismissalAndRemoteAnswer() {
+        let native = card(.directApproval, "native:approval:1")
+        let cli = card(.directApproval, "cli")
+        let waiting = AgentCompletionNotice(session: native.session, kind: .waitingForInput, preview: "Question")
+        let open = NativeAgentPromptMonitor.Snapshot(notices: [native], protectedFrames: [])
+        let closed = NativeAgentPromptMonitor.Snapshot(notices: [], protectedFrames: [])
+        var dismissed = Set<String>()
+        let changes = open.changes(queued: [cli, waiting], dismissed: &dismissed)
+        #expect(changes.add == [native] && changes.remove == [waiting.id])
+        let model = CompletionToastViewModel()
+        let question = card(.waitingForInput, "native:question:2")
+        model.enqueue(question)
+        model.reconcileWaiting([])
+        #expect(model.current == question)
+        let ready = card(.directApproval, question.id)
+        let enabled = NativeAgentPromptMonitor.Snapshot(notices: [ready], protectedFrames: [])
+        let updated = enabled.changes(queued: model.queue, dismissed: &dismissed)
+        #expect(updated.remove == [question.id] && updated.add == [ready])
+        model.remove(id: question.id)
+        var jumps = 0
+        model.onActivate = { _ in jumps += 1 }
+        model.onDecision = { id, decision in
+            if decision == .jump { dismissed.insert(id) }
+        }
+        for jump in [true, false] {
+            model.enqueue(native)
+            if jump { model.choose(.jump) } else { model.dismiss() }
+            #expect(model.current == nil && dismissed.contains(native.id))
+            #expect(open.changes(queued: [], dismissed: &dismissed).add.isEmpty)
+            _ = closed.changes(queued: [], dismissed: &dismissed)
+            #expect(dismissed.isEmpty)
+        }
+        #expect(jumps == 1)
+        model.enqueue(native)
+        model.enqueue(cli)
+        let expired = closed.changes(queued: model.queue, dismissed: &dismissed)
+        for id in expired.remove { model.remove(id: id) }
+        #expect(model.queue == [cli] && dismissed.isEmpty)
     }
 }

@@ -81,7 +81,7 @@ struct HookSettingsView: View {
     private var introduction: some View {
         Group {
             point("bell.badge", "后台任务完成或等待输入时，权杖会轻震。待输入提醒常驻右下角，按下滚轮即可切回会话。")
-            point("checkmark.circle", "开启 Hook 后，Claude Code、Codex、Antigravity、Cursor 请求权限时，拨滚轮选「允许 / 拒绝」，按下滚轮确认，无需切换窗口。")
+            point("checkmark.circle", "原生确认框可用滚轮选择「允许执行 / 拒绝」，按下确认。Hook 为 Claude Code、Codex 提供终端审批，为 Antigravity、Cursor 仅提供完成通知。")
             point("arrow.uturn.backward", "退出 OpenScepter 时自动直通。仅在开启后写入已检测到的 Agent 配置，可随时一键还原。")
             Button("⚡ 一键开启 Hook 滚轮直批（推荐）") {
                 close()
@@ -108,14 +108,8 @@ struct HookSettingsView: View {
                         Text(agent.displayName).frame(maxWidth: .infinity, alignment: .leading)
                     }.toggleStyle(.switch).controlSize(.small)
                 }
-                Divider()
-                Picker("Antigravity", selection: Binding(get: { store.config.antigravityHookGateMode },
-                    set: { mode in store.update { $0.antigravityHookGateMode = mode } })) {
-                    Text("仅高危命令弹审批").tag(AntigravityHookGateMode.highRiskOnly)
-                    Text("全部命令").tag(AntigravityHookGateMode.allCommands)
-                }.pickerStyle(.segmented)
             }.padding(16).background(OSTheme.windowBg, in: RoundedRectangle(cornerRadius: 16))
-            Text(coordinator.hookError ?? "配置后请在对应 Agent 中确认信任或重启会话。命令预览可能被截断，不确定时请切回会话核对。")
+            Text(coordinator.hookError ?? "顺流而下，绝不改变各 Agent 原有的自动通过或审批策略：当应用弹出原生确认框或提问卡时，右下角卡片自动伴随遥控，你仍可随时直接在原应用内点击操作。")
                 .font(.caption).foregroundStyle(coordinator.hookError == nil ? OSTheme.inkSecondary : .red)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {

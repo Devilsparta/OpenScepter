@@ -15,7 +15,6 @@ public final class AgentHookServer: @unchecked Sendable {
     private let path: String
     private var listener: DispatchSourceRead?
     private var peers: [Int32: Peer] = [:]
-    private var mode = AntigravityHookGateMode.highRiskOnly
     private let receive: @Sendable (AgentHookRequest) -> Void
     private let cancel: @Sendable (String) -> Void
 
@@ -26,8 +25,6 @@ public final class AgentHookServer: @unchecked Sendable {
         self.receive = receive
         self.cancel = cancel
     }
-
-    public func setMode(_ value: AntigravityHookGateMode) { queue.async { self.mode = value } }
 
     public func start() throws {
         try queue.sync {
@@ -103,15 +100,14 @@ public final class AgentHookServer: @unchecked Sendable {
         peer.bytes.append(contentsOf: bytes.prefix(n))
         guard peer.bytes.last == 0 else { return }
         peer.bytes.removeLast()
-        guard let request = AgentHookRequest(packet: peer.bytes, mode: mode) else { finish(fd); return }
+        guard let request = AgentHookRequest(packet: peer.bytes) else { finish(fd); return }
         peer.bytes = Data()
         if request.isStop {
             receive(request)
             finish(fd)
         } else {
             peer.request = request
-            if request.needsApproval { receive(request) }
-            else { finish(fd, decision: .allow) }
+            receive(request)
         }
     }
 

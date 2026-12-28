@@ -23,7 +23,7 @@ public struct AgentHookSetupManager {
         case .claudeCode: home.appendingPathComponent(".claude/settings.json")
         case .codex: home.appendingPathComponent(".codex/hooks.json")
         case .cursor: home.appendingPathComponent(".cursor/hooks.json")
-        case .antigravity: home.appendingPathComponent(".gemini/config/hooks.json")
+        case .antigravity: home.appendingPathComponent(".gemini/config/plugins/openscepter-hook/hooks.json")
         }
     }
 
@@ -41,14 +41,20 @@ public struct AgentHookSetupManager {
         })
     }
 
+    private var legacy: URL { home.appendingPathComponent(".gemini/config/hooks.json") }
+    private var manifest: URL { file(for: .antigravity).deletingLastPathComponent().appendingPathComponent("plugin.json") }
+    private var plugin: Object {
+        ["name": "OpenScepter Hook", "description": "OpenScepter 权杖提醒与完成通知（可随时一键卸载还原）。", "version": "1.6.3"]
+    }
+
     public var installed: Set<AgentPlatform> {
         Set(AgentPlatform.allCases.filter { agent in
             guard let root = try? load(file(for: agent)) else { return false }
-            if agent == .antigravity { return root[tag] != nil }
-            guard let events = root["hooks"] as? Object else { return false }
+            if agent == .antigravity, (try? load(legacy))?[tag] != nil { return true }
+            guard let events = root[agent == .antigravity ? tag : "hooks"] as? Object else { return false }
             return [agent.approvalEvent, agent.stopEvent].contains { event in
                 (events[event] as? [Object] ?? []).contains {
-                    agent == .cursor ? owned($0) : ($0["hooks"] as? [Object] ?? []).contains(where: owned)
+                    owned($0) || ($0["hooks"] as? [Object] ?? []).contains(where: owned)
                 }
             }
         })
@@ -94,18 +100,37 @@ public struct AgentHookSetupManager {
     private func update(_ agent: AgentPlatform, _ edit: Edit) throws {
         let url = file(for: agent)
         let original = try load(url)
+        if agent == .antigravity {
+            var old = try load(legacy)
+            if old.removeValue(forKey: tag) != nil {
+                if old.isEmpty { try fm.removeItem(at: legacy) }
+                else { try write(try json(old), to: legacy) }
+            }
+            if edit != .disable {
+                let existing = try load(manifest)
+                guard existing.isEmpty || existing["name"] as? String == plugin["name"] as? String else {
+                    throw CocoaError(.fileWriteFileExists)
+                }
+                let updated = existing.merging(plugin) { _, new in new }
+                if !NSDictionary(dictionary: existing).isEqual(to: updated) {
+                    try write(try json(updated), to: manifest)
+                }
+            }
+        }
         var root = original
         var replacements: [String: String] = [:]
+        var structuralChange = false
         if agent == .cursor, edit == .enable, root["version"] == nil { root["version"] = 1 }
         let key = agent == .antigravity ? tag : "hooks"
         guard var events = (root[key] ?? Object()) as? Object else { throw CocoaError(.fileReadCorruptFile) }
         for event in [agent.approvalEvent, agent.stopEvent] {
             guard let groups = (events[event] ?? []) as? [Object] else { throw CocoaError(.fileReadCorruptFile) }
             let flat = agent == .cursor || (agent == .antigravity && event == agent.stopEvent)
+            let retired = event == agent.approvalEvent && !agent.supportsPermissionRequest
             var found = false
             func changed(_ handler: Object) -> Object? {
                 guard owned(handler) else { return handler }
-                if edit == .disable { return nil }
+                if edit == .disable || retired { structuralChange = true; return nil }
                 found = true
                 var result = handler
                 let updated = command(agent, event)
@@ -115,7 +140,7 @@ public struct AgentHookSetupManager {
             }
             var result = [Object]()
             for group in groups {
-                if flat {
+                if group["command"] != nil || (flat && group["hooks"] == nil) {
                     if let value = changed(group) { result.append(value) }
                 } else {
                     guard let commands = group["hooks"] as? [Object] else { throw CocoaError(.fileReadCorruptFile) }
@@ -126,20 +151,29 @@ public struct AgentHookSetupManager {
                     result.append(copy)
                 }
             }
-            if edit == .enable && !found {
+            if !retired && !found && (edit == .enable || (edit == .refresh && !agent.supportsPermissionRequest)) {
+                structuralChange = true
                 var handler: Object = ["command": command(agent, event)]
                 if agent != .cursor {
                     handler["type"] = "command"
                     if event == agent.approvalEvent { handler["timeout"] = 600 }
                 }
-                var entry: Object = flat ? handler : ["hooks": [handler]]
-                if agent == .antigravity && !flat { entry["matcher"] = "run_command" }
+                let entry: Object = flat ? handler : ["hooks": [handler]]
                 result.append(entry)
             }
             if !result.isEmpty { events[event] = result }
             else if !groups.isEmpty { events.removeValue(forKey: event) }
         }
         if events.isEmpty { root.removeValue(forKey: key) } else { root[key] = events }
+        if agent == .antigravity && edit == .disable {
+            if NSDictionary(dictionary: try load(manifest)).isEqual(to: plugin) { try fm.removeItem(at: manifest) }
+            if root.isEmpty {
+                if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+                // rmdir is atomic and never removes user files or backups.
+                _ = rmdir(url.deletingLastPathComponent().path)
+                return
+            }
+        }
         let toml = home.appendingPathComponent(".codex/config.toml")
         var pending: Data?
         if agent == .codex, edit != .refresh,
@@ -153,14 +187,14 @@ public struct AgentHookSetupManager {
         var changed = false
         if !NSDictionary(dictionary: original).isEqual(to: root) {
             let data: Data
-            if edit == .refresh, let previous {
+            if edit == .refresh, !structuralChange, let previous {
                 data = try updatingPaths(previous, replacements: replacements, expected: root)
             } else if edit == .disable, let backup = try read(url.appendingPathExtension("openscepter.bak")),
                       let saved = try? JSONSerialization.jsonObject(with: backup) as? NSDictionary, saved.isEqual(to: root) {
                 // Restore the user's exact formatting only if no other content has changed.
                 data = backup
             } else {
-                data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) + Data([10])
+                data = try json(root)
             }
             try write(data, to: url)
             changed = true
@@ -177,7 +211,11 @@ public struct AgentHookSetupManager {
         }
     }
 
-    // Path migration is the only write allowed at startup. Preserve every other byte
+    private func json(_ root: Object) throws -> Data {
+        try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) + Data([10])
+    }
+
+    // For path-only refreshes preserve every other byte
     // and verify the result against the parsed tree before replacing the file.
     private func updatingPaths(_ data: Data, replacements: [String: String], expected: Object) throws -> Data {
         var text = String(decoding: data, as: UTF8.self)

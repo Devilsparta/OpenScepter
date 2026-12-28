@@ -5,6 +5,12 @@ import Darwin
 private func run() {
     let args = CommandLine.arguments
     guard args.count == 3, let home = getenv("HOME") else { return }
+    // Obsolete GUI pre-execution hooks must exit silently, even with an older server.
+    switch (args[1], args[2]) {
+    case ("claude", "PermissionRequest"), ("codex", "PermissionRequest"),
+         ("claude", "Stop"), ("codex", "Stop"), ("antigravity", "Stop"), ("cursor", "stop"): break
+    default: return
+    }
     let path = String(cString: home) + "/Library/Application Support/OpenScepter/run/agent-hook.sock"
     var addr = sockaddr_un()
     guard path.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else { return }
