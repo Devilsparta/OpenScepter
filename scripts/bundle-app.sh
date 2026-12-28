@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="OpenScepter"
-APP_VERSION="${APP_VERSION:-1.6.2}"
-APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-34}"
+APP_VERSION="${APP_VERSION:-1.6.3}"
+APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-35}"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
@@ -81,7 +81,9 @@ build_via_swiftc_fallback() {
         -o "${FALLBACK_OUT}/${APP_NAME}" \
         "${APP_SOURCES[@]}"
 
-    BIN_PATH="${FALLBACK_OUT}/${APP_NAME}"
+    swiftc -swift-version 5 -O -sdk "$FALLBACK_SDK" -target arm64-apple-macosx14.0 \
+        -o "$FALLBACK_OUT/openscepter-hook" "$ROOT_DIR/Sources/openscepter-hook/main.swift"
+    BIN_PATH="$FALLBACK_OUT/$APP_NAME"
 }
 
 BIN_PATH=""
@@ -106,7 +108,9 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 cp -R Sources/OpenScepterCore/ASR/QwenRuntime "${RESOURCES_DIR}/"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
-chmod +x "${MACOS_DIR}/${APP_NAME}"
+HOOK="$MACOS_DIR/openscepter-hook"
+install -m 755 "$(dirname "$BIN_PATH")/openscepter-hook" "$HOOK"
+chmod +x "$MACOS_DIR/$APP_NAME"
 
 # Generate AppIcon.icns via CoreGraphics script + iconutil
 echo "==> Generating AppIcon.icns..."
@@ -263,20 +267,26 @@ EOF
     echo "${CERT_SHA1}"
 }
 
+sign_bundle() {
+    codesign --force "$@" "$HOOK" &&
+        codesign --verify --strict "$HOOK" &&
+        codesign --force "$@" "$APP_BUNDLE"
+}
+
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
     echo "==> Signing ${APP_BUNDLE} with provided identity: ${CODESIGN_IDENTITY}"
-    codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${APP_BUNDLE}"
+    sign_bundle --sign "$CODESIGN_IDENTITY"
 else
     CERT_SHA1="$(ensure_persistent_local_signer || true)"
     if [[ -n "${CERT_SHA1}" ]]; then
         echo "==> Signing ${APP_BUNDLE} with persistent certificate (${SIGNER_NAME}: ${CERT_SHA1})..."
-        if ! codesign --force --deep --keychain "${SIGNING_KEYCHAIN}" --sign "${CERT_SHA1}" "${APP_BUNDLE}"; then
+        if ! sign_bundle --keychain "$SIGNING_KEYCHAIN" --sign "$CERT_SHA1"; then
             echo "Warning: Persistent certificate signing failed; falling back to ad-hoc signature."
-            codesign --force --deep --sign - "${APP_BUNDLE}"
+            sign_bundle --sign -
         fi
     else
         echo "Warning: Could not provision local signing certificate; falling back to ad-hoc signature."
-        codesign --force --deep --sign - "${APP_BUNDLE}"
+        sign_bundle --sign -
     fi
 fi
 

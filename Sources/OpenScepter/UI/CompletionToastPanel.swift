@@ -11,6 +11,16 @@ final class CompletionToastViewModel: ObservableObject {
     @Published private(set) var remaining: TimeInterval = 0
     @Published var presented = false
 
+    @Published private(set) var focusedActionIndex = 0
+    @Published var hardwareEnabled = false
+    @Published var hooksEnabled = false
+    @Published private(set) var suspended = false
+    var onDecision: ((String, HookDecision) -> Void)?
+    var onSetup: (() -> Void)?
+    var onPresent: ((AgentCompletionNotice) -> Void)?
+    var onSuspended: (() -> Void)?
+    var timed: Bool { current?.kind == .completed && durationSeconds > 0 }
+
     var isFull: Bool { queue.count >= 10 }
     var onSpaceAvailable: (() -> Void)?
     var onActivate: ((AgentCompletionNotice) -> Void)?
@@ -38,21 +48,68 @@ final class CompletionToastViewModel: ObservableObject {
 
     func enqueue(_ notice: AgentCompletionNotice) {
         guard !queue.contains(where: { $0.id == notice.id }) else { return }
+        if notice.kind == .waitingForInput && queue.contains(where: {
+            $0.kind != .completed && $0.session.id == notice.session.id
+        }) { return }
         if isFull {
-            // Keep the item being read in place, evict the oldest other item.
-            let index = currentIndex == 0 ? 1 : 0
+            // Never silently discard a live permission request or pinned question.
+            guard let index = queue.indices.first(where: { $0 != currentIndex && queue[$0].kind == .completed }) else {
+                if notice.kind == .directApproval { onDecision?(notice.id, .jump) }
+                return
+            }
             seen.remove(queue.remove(at: index).id)
             if currentIndex > index { currentIndex -= 1 }
         }
         queue.append(notice)
-        if notice.isTestNotice { currentIndex = queue.count - 1 }
-        if queue.count == 1 || notice.isTestNotice { selectionChanged() }
+        let promote = !isHovered && (notice.isTestNotice ||
+            (notice.kind == .directApproval && current?.kind != .directApproval))
+        if promote { currentIndex = queue.count - 1 }
+        if queue.count == 1 || promote { selectionChanged() }
     }
 
     func move(by delta: Int) {
-        guard queue.count > 1 else { return }
-        currentIndex = (currentIndex + delta + queue.count) % queue.count
+        guard queue.count > 1, !suspended else { return }
+        currentIndex = (currentIndex + delta % queue.count + queue.count) % queue.count
         selectionChanged()
+    }
+
+    func wheel(_ step: Int) {
+        if current?.kind == .directApproval {
+            focusedActionIndex = (focusedActionIndex + step % 3 + 3) % 3
+        } else { move(by: step) }
+    }
+
+    func confirm() {
+        guard !suspended else { return }
+        if current?.kind == .directApproval, let decision = HookDecision(rawValue: focusedActionIndex) {
+            choose(decision)
+        } else { activate() }
+    }
+
+    func choose(_ decision: HookDecision) {
+        guard !suspended, let notice = current, notice.kind == .directApproval else { return }
+        remove(id: notice.id)
+        if !notice.isTestNotice {
+            onDecision?(notice.id, decision)
+            if decision == .jump { onActivate?(notice) }
+        }
+    }
+
+    func reconcileWaiting(_ waiting: Set<String>) {
+        for notice in queue where notice.kind == .waitingForInput && !notice.isTestNotice &&
+            !waiting.contains(notice.session.id) { remove(id: notice.id) }
+    }
+
+    func setSuspended(_ value: Bool) {
+        guard suspended != value else { return }
+        if value {
+            if !isHovered { remaining = timeLeft }
+            isHovered = false
+        }
+        suspended = value
+        scheduleDismissal()
+        if value { onSuspended?() }
+        else if current != nil { presentSelection() }
     }
 
     func activate() {
@@ -63,14 +120,25 @@ final class CompletionToastViewModel: ObservableObject {
 
     func dismiss() {
         guard let current else { return }
-        seen.remove(current.id)
-        queue.remove(at: currentIndex)
+        remove(id: current.id)
+        if current.kind == .directApproval && !current.isTestNotice { onDecision?(current.id, .jump) }
+    }
+
+    func remove(id: String) {
+        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
+        let selected = index == currentIndex
+        seen.remove(id)
+        queue.remove(at: index)
+        if index < currentIndex { currentIndex -= 1 }
         if currentIndex >= queue.count { currentIndex = 0 }
-        selectionChanged()
+        if selected { selectionChanged() }
         onSpaceAvailable?()
     }
 
     func clear() {
+        for notice in queue where notice.kind == .directApproval && !notice.isTestNotice {
+            onDecision?(notice.id, .jump)
+        }
         queue.removeAll()
         seen.removeAll()
         currentIndex = 0
@@ -80,12 +148,18 @@ final class CompletionToastViewModel: ObservableObject {
     private func selectionChanged() {
         if current == nil { isHovered = false }
         resetCountdown()
+        focusedActionIndex = 0
+        if !suspended { presentSelection() }
+    }
+
+    private func presentSelection() {
         let firstPresentation = current.map { seen.insert($0.id).inserted } ?? false
         onChange?(current, firstPresentation)
+        if firstPresentation, let current { onPresent?(current) }
     }
 
     private func resetCountdown() {
-        remaining = current == nil ? 0 : TimeInterval(durationSeconds)
+        remaining = timed ? TimeInterval(durationSeconds) : 0
         scheduleDismissal()
     }
 
@@ -93,7 +167,11 @@ final class CompletionToastViewModel: ObservableObject {
         guard hovered != isHovered, current != nil else { return }
         if hovered { remaining = timeLeft }
         isHovered = hovered
-        scheduleDismissal()
+        if !hovered && current?.kind != .directApproval,
+           let pending = queue.firstIndex(where: { $0.kind == .directApproval && !seen.contains($0.id) }) {
+            currentIndex = pending
+            selectionChanged()
+        } else { scheduleDismissal() }
     }
 
     private var timeLeft: TimeInterval {
@@ -107,7 +185,7 @@ final class CompletionToastViewModel: ObservableObject {
     private func scheduleDismissal() {
         countdown?.cancel()
         startedAt = nil
-        guard current != nil, durationSeconds > 0, !isHovered else { return }
+        guard timed, !suspended, !isHovered else { return }
         startedAt = uptime()
         let delay = remaining
         countdown = Task { [weak self] in
@@ -146,6 +224,11 @@ final class CompletionToastPanel: NSPanel {
         animationBehavior = .none
         isMovable = false
         appearance = NSAppearance(named: .aqua)
+        model.onSuspended = { [weak self] in
+            self?.hideTask?.cancel()
+            self?.model.presented = false
+            self?.orderOut(nil)
+        }
         model.onChange = { [weak self] notice, first in
             guard let self else { return }
             if let notice { display(notice, playSound: first) }
@@ -226,38 +309,61 @@ struct CompletionToastView: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        Button(action: model.activate) {
-            VStack(alignment: .leading, spacing: 12) {
-                header
-                HStack(alignment: .top, spacing: 11) {
-                    PixelRobotMascotView(style: .hud, animated: true)
-                        .frame(width: 32, height: 32)
-                        .background(accent.opacity(0.08), in: Circle())
-                    Text(notice.preview)
-                        .font(.system(size: 12))
-                        .lineSpacing(2)
-                        .foregroundStyle(OSTheme.inkSecondary)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(minHeight: 34)
-                HStack {
-                    Text(notice.isTestNotice ? "测试弹窗 · 点击关闭" : "点击回到该会话")
-                    Spacer()
-                    Image(systemName: "chevron.right").fontWeight(.semibold)
-                }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(OSTheme.inkSecondary)
+        VStack(alignment: .leading, spacing: 12) {
+            header.allowsHitTesting(false)
+            HStack(alignment: .top, spacing: 11) {
+                PixelRobotMascotView(style: .hud, animated: true)
+                    .frame(width: 32, height: 32)
+                    .background(accent.opacity(0.08), in: Circle())
+                Text(notice.preview)
+                    .font(.system(size: 12, design: notice.kind == .directApproval ? .monospaced : .default))
+                    .lineSpacing(2)
+                    .foregroundStyle(OSTheme.inkSecondary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(notice.kind == .directApproval ? 7 : 3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 17)
-            .frame(width: 356)
-            .frame(minHeight: 146, maxHeight: 176)
-            .contentShape(shape)
+            .frame(minHeight: 34).allowsHitTesting(false)
+            if notice.kind == .directApproval {
+                HStack(spacing: 8) {
+                    action(.allow, "允许", OSTheme.statusGreenText)
+                    action(.deny, "拒绝", .red)
+                    action(.jump, "切回会话", OSTheme.inkSecondary)
+                }
+            } else if notice.kind == .waitingForInput && !model.hooksEnabled {
+                Button("⚡ 开启 Hook 可直接滚轮批准") { model.onSetup?() }
+                    .buttonStyle(.plain).font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(OSTheme.brandOrangeDeep)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(OSTheme.brandOrangeSoftBg, in: Capsule())
+            }
+            HStack {
+                Text(footer)
+                Spacer()
+                if notice.kind == .completed {
+                    Image(systemName: "chevron.right").fontWeight(.semibold)
+                } else {
+                    Label("常驻", systemImage: "pin.fill").foregroundStyle(accent)
+                }
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(OSTheme.inkSecondary).allowsHitTesting(false)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 17)
+        .frame(width: 356)
+        .frame(minHeight: 146, maxHeight: notice.kind == .completed ? 176 : nil)
+        .contentShape(shape)
+        .background {
+            if notice.kind != .directApproval {
+                Button {
+                    if notice.id == model.current?.id { model.activate() }
+                } label: { Color.clear.contentShape(shape) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("点击回到该会话")
+            }
+        }
         .background(Color.white)
         .overlay(alignment: .top) {
             LinearGradient(colors: [.clear, accent.opacity(0.6), .clear], startPoint: .leading, endPoint: .trailing)
@@ -265,7 +371,7 @@ struct CompletionToastView: View {
         }
         .overlay(alignment: .topTrailing) { controls.padding(.top, 16).padding(.trailing, 15) }
         .overlay(alignment: .bottom) {
-            if model.durationSeconds > 0 {
+            if model.timed {
                 TimelineView(.animation(minimumInterval: 1 / 30, paused: model.isHovered)) { _ in
                     Rectangle().fill(accent.opacity(0.42))
                         .scaleEffect(x: model.progress, anchor: .leading)
@@ -285,6 +391,29 @@ struct CompletionToastView: View {
         .offset(y: model.presented ? 0 : 12)
     }
 
+    private var footer: String {
+        if notice.kind == .directApproval { return "滚轮移焦点 · 按下滚轮确认" }
+        if model.hardwareEnabled {
+            return notice.kind == .completed && model.queue.count > 1 ? "滚轮切换 · 按下滚轮切回" : "按下滚轮切回"
+        }
+        return notice.isTestNotice ? "测试弹窗 · 点击关闭" : "点击回到该会话"
+    }
+
+    private func action(_ decision: HookDecision, _ label: String, _ color: Color) -> some View {
+        let focused = decision.rawValue == model.focusedActionIndex
+        return Button {
+            if model.current?.id == notice.id { model.choose(decision) }
+        } label: {
+            Text(label).font(.system(size: 12, weight: .semibold))
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .foregroundStyle(color)
+                .background(color.opacity(focused ? 0.14 : 0.055), in: Capsule())
+                .overlay(Capsule().strokeBorder(color.opacity(focused ? 0.95 : 0.16), lineWidth: focused ? 2 : 1))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var header: some View {
         HStack(alignment: .top, spacing: 8) {
             Circle().fill(platformColor).frame(width: 8, height: 8).padding(.top, 5)
@@ -294,7 +423,7 @@ struct CompletionToastView: View {
                     .foregroundStyle(OSTheme.inkPrimary)
                     .lineLimit(1)
                 HStack(spacing: 5) {
-                    Text(notice.kind == .completed ? "已完成" : "待输入")
+                    Text(notice.kind == .completed ? "已完成" : (notice.kind == .directApproval ? "待审批" : "待输入"))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(accent.opacity(0.09), in: Capsule())

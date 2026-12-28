@@ -230,6 +230,28 @@ public struct HardwareTelemetrySnapshot: Equatable, Sendable {
     }
 }
 
+public enum HapticCueKind: Sendable {
+    case completed, attentionNeeded, test
+    var duration: UInt16 {
+        switch self {
+        case .completed: 160
+        case .attentionNeeded: 320
+        case .test: 220
+        }
+    }
+}
+
+struct HapticGate {
+    private var lastAutomatic: TimeInterval?
+    mutating func permit(_ kind: HapticCueKind, at now: TimeInterval, capturing: Bool, online: Bool) -> Bool {
+        guard online, !capturing else { return false }
+        if kind == .test { return true }
+        if let previous = lastAutomatic, now - previous < 1.5 { return false }
+        lastAutomatic = now
+        return true
+    }
+}
+
 // MARK: - Receiver telemetry and host power leases
 
 /// CDC only reads receiver diagnostics. Vendor HID delivers asynchronous handset events
@@ -273,6 +295,11 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     /// Called after the official client is gracefully terminated so `AppCoordinator` can
     /// re-verify `HotkeyInterceptor` and `AudioDeviceManager`.
     public var onOfficialClientQuitReprobe: (() -> Void)?
+
+    private let hapticQueue = DispatchQueue(label: "com.openscepter.haptics", qos: .userInitiated)
+    private var hapticGate = HapticGate()
+    public var isMicrophoneBusy: () -> Bool = { true }
+    public var hapticsEnabled = true
 
     private let cdcQueue = DispatchQueue(label: "com.openscepter.hardware.cdc", qos: .utility)
     private var hidManager: IOHIDManager?
@@ -587,6 +614,35 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             sequence: seq,
             isSynthetic: normalized[12] == 1
         )
+    }
+
+    public static func makeV2HapticPulseFrame(durationMs: UInt16, sequence: UInt16) -> [UInt8] {
+        let ms = min(5000, max(1, durationMs))
+        return [v2ReportID, v2ProtocolVersion, 5, 4, 2, UInt8(truncatingIfNeeded: sequence),
+                UInt8(sequence >> 8), 0, 2, 0, UInt8(truncatingIfNeeded: ms), UInt8(ms >> 8),
+                0, 0, 0, 0, 0, 0, 0]
+    }
+
+    @MainActor public func triggerHapticCue(_ kind: HapticCueKind) {
+        guard hapticsEnabled, let device = activeHIDDevice, !isHostSessionSuspended,
+              hapticGate.permit(kind, at: ProcessInfo.processInfo.systemUptime,
+                                capturing: isMicrophoneBusy(), online: telemetry.isHandsetOnline == true) else { return }
+        querySequence &+= 1
+        let frame = Self.makeV2HapticPulseFrame(durationMs: kind.duration, sequence: querySequence)
+        let identifier = ObjectIdentifier(device)
+        // A queued report may have been overtaken by a microphone trigger or disconnect.
+        let recheck: @MainActor @Sendable () -> IOHIDDevice? = { [weak self] in
+            guard let self, self.hapticsEnabled, !self.isHostSessionSuspended,
+                  self.telemetry.isHandsetOnline == true, let active = self.activeHIDDevice,
+                  ObjectIdentifier(active) == identifier, !self.isMicrophoneBusy() else { return nil }
+            return active
+        }
+        hapticQueue.async {
+            guard let device = DispatchQueue.main.sync(execute: { recheck() }) else { return }
+            _ = frame.withUnsafeBufferPointer {
+                IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, CFIndex(Self.v2ReportID), $0.baseAddress!, $0.count)
+            }
+        }
     }
 
     /// Receiver keepalive payload starts after the reserved byte. Never request a wake.

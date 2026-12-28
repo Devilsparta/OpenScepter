@@ -215,6 +215,8 @@ public final class AudioCaptureService: NSObject, AVCaptureAudioDataOutputSample
         return (nameMatch || uidMatch) ? whisPromptDigitalGain : standardDigitalGain
     }
 
+    public var isCaptureActive: Bool { withSamples { mode != .stopped } }
+
     /// Pickup and key-up share this short-lived standby. Neither path acquires a HID lease.
     public func warmPreRoll(deviceUID: String?, deviceName: String? = nil) throws {
         try withSamples {

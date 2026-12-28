@@ -2,7 +2,7 @@ import Foundation
 
 public struct AgentCompletionNotice: Identifiable, Equatable, Sendable {
     public enum Kind: String, Codable, Equatable, Sendable {
-        case completed, waitingForInput
+        case completed, waitingForInput, directApproval
     }
 
     public let id: String
@@ -18,12 +18,12 @@ public struct AgentCompletionNotice: Identifiable, Equatable, Sendable {
     }
 
     public init(session: AgentSessionItem, kind: Kind, preview: String,
-                detectedAt: Date = Date(), isTestNotice: Bool = false) {
-        id = Self.key(session, kind)
+                detectedAt: Date = Date(), isTestNotice: Bool = false, requestID: String? = nil, tool: String? = nil) {
+        id = requestID ?? Self.key(session, kind)
         self.session = session
         self.kind = kind
-        title = session.title.isEmpty ? session.platform.displayName : session.title
-        self.preview = preview
+        title = kind == .directApproval ? "\(tool ?? "工具") 请求权限" : (session.title.isEmpty ? session.platform.displayName : session.title)
+        self.preview = kind == .directApproval ? AgentHookRequest.sanitize(preview) : preview
         self.detectedAt = detectedAt
         self.isTestNotice = isTestNotice
     }
@@ -210,6 +210,32 @@ public struct AgentSessionCompletionTracker: Sendable {
     }
 }
 
+/// Merge hook and polling edges without losing the first completion of a resumed turn.
+public struct CompletionDeduplicator {
+    private var recent: [String: Date] = [:]
+    public init() {}
+
+    public mutating func accept(_ notice: AgentCompletionNotice) -> Bool {
+        guard !notice.isTestNotice, notice.kind == .completed else { return true }
+        recent = recent.filter { notice.detectedAt.timeIntervalSince($0.value) < 8 }
+        guard recent[notice.session.id] == nil else { return false }
+        recent[notice.session.id] = notice.detectedAt
+        return true
+    }
+}
+
+public struct ToastHardwareGate {
+    public let captures: Bool
+    public init(enabled: Bool, visible: Bool, switcher: Bool, voice: Bool, preRoll: Bool) {
+        captures = enabled && visible && !switcher && !voice && !preRoll
+    }
+
+    public func consumes(_ event: ScepterKeyGestureEvent, binding: ScepterBoundAction) -> Bool {
+        captures && event.gesture == .single && (event.button == .wheel || event.button == .buttonC)
+            && !binding.isVoiceOrMouthpiece
+    }
+}
+
 public enum CompletionPopupGate {
     public enum Decision: Equatable, Sendable { case showNow, deferUntilClear, suppress }
 
@@ -218,7 +244,7 @@ public enum CompletionPopupGate {
         isSwitcherVisible: Bool, isVoiceHUDActive: Bool,
         frontmostBundleID: String?, frontmostAppName: String?, frontmostPID: pid_t?
     ) -> Decision {
-        if notice.isTestNotice { return .showNow }
+        if notice.isTestNotice || notice.kind == .directApproval { return .showNow }
         guard enabled else { return .suppress }
         if isSwitcherVisible || isVoiceHUDActive { return .deferUntilClear }
         guard suppressWhenHostFrontmost else { return .showNow }

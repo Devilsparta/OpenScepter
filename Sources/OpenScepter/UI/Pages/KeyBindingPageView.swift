@@ -110,7 +110,7 @@ struct KeyBindingPageView: View {
                         }
                     }
                     .padding(24)
-                    CompletionPopupSettingsCard(configStore: configStore, preview: coordinator.previewCompletionToast)
+                    CompletionPopupSettingsCard(configStore: configStore, coordinator: coordinator)
                         .padding(.horizontal, 24)
                         .padding(.bottom, 24)
                 }
@@ -729,7 +729,7 @@ struct KeyBindingPageView: View {
                     if ctrl != .touch {
                         if ctrl == .wheel {
                             WheelDirectionCard(configStore: configStore, applyConfiguration: coordinator.applyConfiguration)
-                            CompletionPopupSettingsCard(configStore: configStore, preview: coordinator.previewCompletionToast)
+                            CompletionPopupSettingsCard(configStore: configStore, coordinator: coordinator)
                         }
 
                         if ctrl == .keyB || ctrl == .keyC {
@@ -1315,7 +1315,7 @@ struct WheelDirectionCard: View {
 
 private struct CompletionPopupSettingsCard: View {
     @ObservedObject var configStore: ConfigStore
-    let preview: (AgentCompletionNotice.Kind) -> Void
+    @ObservedObject var coordinator: AppCoordinator
 
     private func preference<Value>(_ key: WritableKeyPath<AppConfig, Value>) -> Binding<Value> {
         Binding(get: { configStore.config[keyPath: key] },
@@ -1344,6 +1344,13 @@ private struct CompletionPopupSettingsCard: View {
                     .pickerStyle(.segmented)
                 }
                 setting("弹出时播放轻提示音", \.completionPopupSoundEnabled)
+                setting("权杖滚轮/按键操控弹窗", \.completionPopupHardwareControlEnabled)
+                setting("权杖震动提醒", \.completionPopupHapticEnabled)
+                HStack {
+                    Button("测试震动") { coordinator.telemetryMonitor.triggerHapticCue(.test) }
+                        .disabled(!configStore.config.completionPopupHapticEnabled)
+                    Button("Hook 滚轮直批管理") { coordinator.showHookWindow() }
+                }
                 Divider().overlay(OSTheme.cardBorder)
                 HStack(spacing: 8) {
                     testButton("测试「已完成」弹窗", .completed, OSTheme.statusGreenText)
@@ -1365,7 +1372,7 @@ private struct CompletionPopupSettingsCard: View {
     }
 
     private func testButton(_ label: String, _ kind: AgentCompletionNotice.Kind, _ color: Color) -> some View {
-        Button { preview(kind) } label: {
+        Button { coordinator.previewCompletionToast(kind: kind) } label: {
             Text(label)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(color)

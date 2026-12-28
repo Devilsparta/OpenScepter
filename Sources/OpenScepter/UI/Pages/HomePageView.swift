@@ -112,6 +112,7 @@ struct HomePageView: View {
                     }
 
                     hardwareStatusPill
+                    HookStatusButton(coordinator: coordinator)
 
                     // Live reactive permission status badges
                     HStack(spacing: 8) {

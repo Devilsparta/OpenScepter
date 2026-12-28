@@ -11,6 +11,7 @@ let package = Package(
             name: "OpenScepterCore",
             targets: ["OpenScepterCore"]
         ),
+        .executable(name: "openscepter-hook", targets: ["openscepter-hook"]),
         .executable(
             name: "OpenScepter",
             targets: ["OpenScepter"]
@@ -36,6 +37,7 @@ let package = Package(
                 .linkedFramework("IOKit")
             ]
         ),
+        .executableTarget(name: "openscepter-hook"),
         .executableTarget(
             name: "OpenScepter",
             dependencies: ["OpenScepterCore"],

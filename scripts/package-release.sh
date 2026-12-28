@@ -14,8 +14,28 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
     exit 1
 fi
 
-codesign --verify --deep --strict "${APP_BUNDLE}"
+# Keep dist intact. Seal a staged helper first when packaging a development
+# build with an explicit distribution identity. Preserve already signed bundles.
 SIGN_ID="${CODESIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-}}"
+STAGING_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGING_DIR"' EXIT
+ditto "$APP_BUNDLE" "$STAGING_DIR/$APP_NAME.app"
+APP_BUNDLE="$STAGING_DIR/$APP_NAME.app"
+HOOK="$APP_BUNDLE/Contents/MacOS/openscepter-hook"
+test -x "$HOOK"
+codesign --verify --strict "$HOOK"
+codesign --verify --deep --strict "$APP_BUNDLE"
+if [[ -n "$SIGN_ID" && "$SIGN_ID" != "-" ]]; then
+    if codesign -dv "$APP_BUNDLE" 2>&1 | grep -q '^Signature=adhoc'; then
+        codesign --force --sign "$SIGN_ID" --timestamp "$HOOK"
+        codesign --force --sign "$SIGN_ID" --timestamp "$APP_BUNDLE"
+    fi
+    codesign --verify --strict "$HOOK"
+    codesign --verify --deep --strict "$APP_BUNDLE"
+    for item in "$HOOK" "$APP_BUNDLE"; do
+        codesign -dv "$item" 2>&1 | grep -Fx "Authority=$SIGN_ID" >/dev/null
+    done
+fi
 
 ZIP_NAME="${APP_NAME}-v${VERSION}-macos-arm64.zip"
 DMG_NAME="${APP_NAME}-v${VERSION}-macos-arm64.dmg"
@@ -29,11 +49,6 @@ mkdir -p "${RELEASE_DIR}"
 echo "==> Packaging ${ZIP_NAME}..."
 ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_PATH}"
 
-echo "==> Preparing DMG staging directory..."
-STAGING_DIR="$(mktemp -d)"
-trap 'rm -rf "${STAGING_DIR}"' EXIT
-
-ditto "${APP_BUNDLE}" "${STAGING_DIR}/${APP_NAME}.app"
 ln -s /Applications "${STAGING_DIR}/Applications"
 
 cat > "${STAGING_DIR}/首次打开说明.txt" <<EOF

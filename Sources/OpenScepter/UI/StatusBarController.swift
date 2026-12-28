@@ -6,11 +6,10 @@ enum AppVersionInfo {
     static var displayBadge: String { badge(from: Bundle.main.infoDictionary) }
 
     static func badge(from info: [String: Any]?) -> String {
-        guard let short = info?["CFBundleShortVersionString"] as? String, !short.isEmpty,
-              let build = info?["CFBundleVersion"] as? String, !build.isEmpty else {
-            return "v1.6.2 (Build 34)"
+        guard let short = info?["CFBundleShortVersionString"] as? String, !short.isEmpty else {
+            return "v1.6.3"
         }
-        return "v\(short) (Build \(build))"
+        return "v\(short)"
     }
 }
 

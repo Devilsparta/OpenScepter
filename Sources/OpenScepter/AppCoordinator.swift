@@ -70,6 +70,20 @@ public final class AppCoordinator: ObservableObject {
     private let completionPanel = CompletionToastPanel()
     private var completionPolling: Task<Void, Never>?
     private var deferredNotices: [AgentCompletionNotice] = []
+    private var knownSessions: [String: AgentSessionItem] = [:]
+    private var toastPress: [ScepterHardwareButton: String] = [:]
+    private var completionDedupe = CompletionDeduplicator()
+    private let hookManager = AgentHookSetupManager()
+    private var preparedHookHelper = false
+    @Published private(set) var installedHooks: Set<AgentPlatform> = []
+    @Published private(set) var hookError: String?
+    private var hookWindow: NSWindow?
+    private lazy var hookServer = AgentHookServer(
+        receive: { [weak self] request in
+            DispatchQueue.main.async { self?.receiveHook(request) }
+        }, cancel: { [weak self] id in
+            DispatchQueue.main.async { self?.completionPanel.model.remove(id: id) }
+        })
     private var sessionActivator: AgentSessionActivator!
     private var statusBarController: StatusBarController!
     private var mainConsoleController: MainConsoleWindowController!
@@ -166,6 +180,8 @@ public final class AppCoordinator: ObservableObject {
         completionPolling = nil
         deferredNotices.removeAll()
         completionPanel.shutdown()
+        hookServer.stop()
+        hookWindow?.close()
         resetPendingInput()
         hotkeyInterceptor.stop()
         permissionMonitorTimer?.invalidate()
@@ -240,7 +256,116 @@ public final class AppCoordinator: ObservableObject {
         }
         hasStarted = true
         configureCompletionPopups(cfg)
+        refreshHooks { if cfg.agentHooksEnabled { try hookManager.refreshExistingPaths() } }
+        presentUpgradeGuideIfReady()
         LocalQwenRuntimeManager.shared.select(LocalQwenRuntimeManager.managedModel(for: cfg))
+    }
+
+    private var voiceActive: Bool {
+        if activeRecordingSessionID != nil || v2GestureRouter.activeOrigin != .none { return true }
+        switch hudViewModel.presentation {
+        case .dictation, .mouthpieceRecording, .mouthpieceThinking: return true
+        default: return false
+        }
+    }
+
+    private var preRollActive: Bool {
+        v2GestureRouter.isPreRollArmed || isKeyboardF17PreRollActive || hotkeyInterceptor.stateMachine.state != .idle
+    }
+
+    private var toastGate: ToastHardwareGate {
+        let model = completionPanel.model
+        return ToastHardwareGate(enabled: model.hardwareEnabled && !isSkillPreselectActive,
+            visible: model.current != nil && model.presented && !model.suspended,
+            switcher: switcherViewModel.isVisible, voice: voiceActive, preRoll: preRollActive)
+    }
+
+    private func receiveHook(_ request: AgentHookRequest) {
+        guard hasStarted, installedHooks.contains(request.platform) else {
+            hookServer.resolve(request.id, decision: .jump)
+            return
+        }
+        let key = "\(request.platform.rawValue):\(request.sessionID)"
+        let notice = request.notice(matching: knownSessions[key])
+        deferredNotices.removeAll { $0.kind == .waitingForInput && $0.session.id == key }
+        for old in completionPanel.model.queue where old.kind == .waitingForInput && old.session.id == key {
+            completionPanel.model.remove(id: old.id)
+        }
+        deliverCompletionNotices([notice])
+    }
+
+    private func refreshHooks(_ change: () throws -> Void) {
+        hookError = nil
+        do { try change() } catch { hookError = "部分配置无法更新，请检查文件格式与权限。" }
+        installedHooks = hookManager.installed
+        for item in completionPanel.model.queue where item.kind == .directApproval &&
+            !installedHooks.contains(item.session.platform) && !item.isTestNotice {
+            hookServer.resolve(item.id, decision: .jump)
+            completionPanel.model.remove(id: item.id)
+        }
+        if installedHooks.isEmpty {
+            hookServer.stop()
+        } else {
+            do {
+                try hookServer.start()
+                prepareHookHelper()
+            }
+            catch {
+                hookError = "无法启动本地 Hook 服务，请检查是否有重复运行的实例。"
+                installedHooks.removeAll()
+            }
+        }
+        completionPanel.model.hooksEnabled = !installedHooks.isEmpty
+    }
+
+    /// Let macOS perform first-launch checks on a newly installed helper during
+    /// setup. With no arguments it exits before opening a socket or reading stdin.
+    private func prepareHookHelper() {
+        guard !preparedHookHelper, let url = Bundle.main.url(forAuxiliaryExecutable: "openscepter-hook") else { return }
+        preparedHookHelper = true
+        DispatchQueue.global(qos: .utility).async {
+            let probe = Process()
+            probe.executableURL = url
+            probe.environment = [:]
+            probe.standardInput = FileHandle.nullDevice
+            probe.standardOutput = FileHandle.nullDevice
+            probe.standardError = FileHandle.nullDevice
+            try? probe.run()
+        }
+    }
+
+    func configureHooks(_ enabled: Bool, agent: AgentPlatform? = nil) {
+        refreshHooks {
+            if let agent { try hookManager.setEnabled(enabled, for: agent) }
+            else if enabled { try hookManager.enableAllDetected() }
+            else { try hookManager.disableAllAndRestore() }
+        }
+        configStore.update {
+            $0.didPresentV163HookUpgradePrompt = true
+            $0.agentHooksEnabled = !installedHooks.isEmpty
+        }
+        if hookError != nil || (enabled && installedHooks.isEmpty) { showHookWindow() }
+    }
+
+    private func presentUpgradeGuideIfReady() {
+        guard hasStarted, allPermissionsReady, !configStore.config.didPresentV163HookUpgradePrompt,
+              !hookManager.hasAnyHookInstalled else { return }
+        configStore.update { $0.didPresentV163HookUpgradePrompt = true }
+        showHookWindow(guide: true)
+    }
+
+    func showHookWindow(guide: Bool = false) {
+        hookWindow?.close()
+        let window = HookSettingsView.window(coordinator: self, guide: guide)
+        hookWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        if guide {
+            DispatchQueue.main.async { [weak window] in
+                guard let window, window.isVisible else { return }
+                NSApp.runModal(for: window)
+            }
+        }
     }
 
     private func activateSession(_ session: AgentSessionItem) {
@@ -256,13 +381,19 @@ public final class AppCoordinator: ObservableObject {
     // One cancellable clock owns the tracker. Slow scans never overlap or run on the main actor.
     private func configureCompletionPopups(_ config: AppConfig) {
         completionPanel.soundEnabled = config.completionPopupSoundEnabled
+        completionPanel.model.hardwareEnabled = config.isEnabled && config.completionPopupHardwareControlEnabled
+            && !config.isKeyboardFirstMode(isHardwareConnected: isWhisPromptHardwareConnected)
+        telemetryMonitor.hapticsEnabled = config.isEnabled && config.completionPopupHapticEnabled
+        hookServer.setMode(config.antigravityHookGateMode)
         completionPanel.model.configure(duration: config.completionPopupDurationSeconds)
         guard config.completionPopupEnabled else {
             if completionPolling != nil {
                 completionPolling?.cancel()
                 completionPolling = nil
                 deferredNotices.removeAll()
-                completionPanel.model.clear()
+                for item in completionPanel.model.queue where item.kind != .directApproval {
+                    completionPanel.model.remove(id: item.id)
+                }
             }
             return
         }
@@ -275,12 +406,21 @@ public final class AppCoordinator: ObservableObject {
                 guard !Task.isCancelled, let includeWaiting = await self?.includeWaitingNotices else { return }
                 let notices = tracker.ingest(sessions: sessions, includeWaitingForInput: includeWaiting,
                                              previewResolver: AgentResponsePreview.resolve)
-                if !notices.isEmpty { await self?.deliverCompletionNotices(notices) }
+                await self?.updateSessions(sessions, notices: notices)
                 // A slow or locked data source must not turn polling into a tight loop.
                 let wake = max(nextPoll, ContinuousClock.now + .milliseconds(250))
                 do { try await Task.sleep(until: wake, clock: .continuous) } catch { return }
             }
         }
+    }
+
+    private func updateSessions(_ sessions: [AgentSessionItem], notices: [AgentCompletionNotice]) {
+        guard !Task.isCancelled else { return }
+        knownSessions = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let waiting = Set(sessions.filter { includeWaitingNotices && $0.isWaitingForInput }.map(\.id))
+        deferredNotices.removeAll { $0.kind == .waitingForInput && !waiting.contains($0.session.id) }
+        completionPanel.model.reconcileWaiting(waiting)
+        deliverCompletionNotices(notices)
     }
 
     private var includeWaitingNotices: Bool { configStore.config.completionPopupIncludeWaitingForInput }
@@ -290,6 +430,7 @@ public final class AppCoordinator: ObservableObject {
         let cfg = configStore.config
         let front = NSWorkspace.shared.frontmostApplication
         for notice in notices {
+            if !draining && !completionDedupe.accept(notice) { continue }
             if !notice.isTestNotice && notice.kind == .waitingForInput && !includeWaitingNotices { continue }
             let decision = CompletionPopupGate.decision(
                 notice: notice, enabled: cfg.completionPopupEnabled,
@@ -328,7 +469,7 @@ public final class AppCoordinator: ObservableObject {
         let preview = done
             ? "已优化会话列表的加载速度，并补充了滚轮切换的回归测试。所有测试均已通过。"
             : "中文使用指南已经整理完成。需要我同时更新英文版中的快捷键说明吗？"
-        deliverCompletionNotices([AgentCompletionNotice(session: session, kind: kind, preview: preview, isTestNotice: true)])
+        deliverCompletionNotices([AgentCompletionNotice(session: session, kind: kind, preview: kind == .directApproval ? "git status --short" : preview, isTestNotice: true, tool: "Shell")])
     }
 
     public func setMainConsoleVisible(_ visible: Bool) {
@@ -355,6 +496,7 @@ public final class AppCoordinator: ObservableObject {
         }
         let connected = isWhisPromptHardwareConnected
         let keyboard = isKeyboardFirstMode
+        completionPanel.model.hardwareEnabled = cfg.isEnabled && cfg.completionPopupHardwareControlEnabled && !keyboard
         let trigger = effectiveTriggerKeyCode
         if lastKeyboardMode != keyboard || hotkeyInterceptor.stateMachine.triggerKeyCode != trigger
             || (hotkeyInterceptor.isEnabled && !cfg.isEnabled) {
@@ -495,6 +637,7 @@ public final class AppCoordinator: ObservableObject {
 
         refreshIdleMenuBarState()
         updatePermissionPollingSchedule()
+        presentUpgradeGuideIfReady()
     }
 
     public func requestMicrophoneAuthorization() {
@@ -801,9 +944,25 @@ public final class AppCoordinator: ObservableObject {
             return self.handleSkillPreselectKeyEvent(keyCode: keyCode, flags: flags)
         }
 
-        // Hardware Report ID 0x02 1:1 physical wheel detent hook (zero idle CPU when switcher hidden)
+        // Both IOHIDManager and the event tap are scheduled on the main run loop.
         telemetryMonitor.isWheelCaptureActive = { [weak self] in
-            self?.getSwitcherActiveFlag() ?? false
+            guard let self else { return false }
+            return getSwitcherActiveFlag() || toastGate.captures
+        }
+        hotkeyInterceptor.isToastWheelActive = { [weak self] in
+            guard let self else { return false }
+            return telemetryMonitor.isHIDTelemetryConnected && toastGate.captures
+        }
+        telemetryMonitor.isMicrophoneBusy = { [weak self] in
+            guard let self else { return true }
+            return voiceActive || preRollActive || micPreview.isRunning || audioCapture.isCaptureActive
+        }
+        completionPanel.model.onDecision = { [weak self] id, decision in
+            self?.hookServer.resolve(id, decision: decision)
+        }
+        completionPanel.model.onSetup = { [weak self] in self?.showHookWindow() }
+        completionPanel.model.onPresent = { [weak self] item in
+            self?.telemetryMonitor.triggerHapticCue(item.kind == .completed ? .completed : .attentionNeeded)
         }
 
         telemetryMonitor.onHardwareWheelStep = { [weak self] rawStep in
@@ -816,9 +975,11 @@ public final class AppCoordinator: ObservableObject {
         completionPanel.model.onSpaceAvailable = { [weak self] in self?.flushDeferredNotices() }
         switcherViewModel.$isVisible
             .combineLatest(hudViewModel.$presentation.map { $0 != .hidden }.removeDuplicates())
-            .filter { !$0 && !$1 }
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.flushDeferredNotices() }
+            .sink { [weak self] switcher, hud in
+                self?.completionPanel.model.setSuspended(switcher || hud)
+                if !switcher && !hud { self?.flushDeferredNotices() }
+            }
             .store(in: &cancellables)
 
         // Switcher overlay lifecycle & closed-loop scroll/key interception
@@ -977,7 +1138,12 @@ public final class AppCoordinator: ObservableObject {
 
     /// Processes a hardware Protocol v2 `Report ID 0x02` wheel detent on the MainActor with zero throttling.
     private func handleHardwareHIDWheelStep(_ rawStep: Int) {
-        guard !isKeyboardFirstMode, switcherViewModel.isVisible else { return }
+        guard !isKeyboardFirstMode else { return }
+        if toastGate.captures {
+            completionPanel.model.wheel(configStore.config.reverseSwitcherWheelDirection ? -rawStep : rawStep)
+            return
+        }
+        guard switcherViewModel.isVisible else { return }
         let now = CFAbsoluteTimeGetCurrent()
 
         switcherLock.lock()
@@ -1135,6 +1301,14 @@ public final class AppCoordinator: ObservableObject {
 
     private func handleProtocolV2Gesture(_ event: ScepterKeyGestureEvent) {
         guard !telemetryMonitor.isHostSessionSuspended else { return }
+        // Bind a physical press to what was visible at key-down. A disconnect or
+        // queue change between trigger and single must never approve a different tool.
+        if event.gesture == .trigger {
+            toastPress[event.button] = toastGate.captures ? completionPanel.model.current?.id : ""
+        }
+        let pressedCard = event.gesture == .single ? toastPress.removeValue(forKey: event.button) : nil
+        if event.gesture == .longStart || event.gesture == .double { toastPress[event.button] = nil }
+
         // 1. Always drive 3D stage physical press & rebound feedback immediately.
         let keyCode = event.button.virtualKeyCode
         switch event.gesture {
@@ -1169,6 +1343,13 @@ public final class AppCoordinator: ObservableObject {
             default:
                 break
             }
+            return
+        }
+
+        if toastGate.consumes(event, binding: cfg.bindings(for: event.button).single) {
+            if let pressedCard, pressedCard != completionPanel.model.current?.id { return }
+            if event.button == .wheel { completionPanel.model.confirm() }
+            else { completionPanel.model.dismiss() }
             return
         }
 

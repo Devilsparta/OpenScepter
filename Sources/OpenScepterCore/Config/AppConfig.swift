@@ -443,6 +443,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var completionPopupSuppressWhenHostFrontmost: Bool
     public var completionPopupDurationSeconds: Int
     public var completionPopupSoundEnabled: Bool
+    public var completionPopupHardwareControlEnabled: Bool
+    public var completionPopupHapticEnabled: Bool
+    public var agentHooksEnabled: Bool
+    public var didPresentV163HookUpgradePrompt: Bool
+    public var antigravityHookGateMode: AntigravityHookGateMode
 
     // Ordinary discrete scrolling and the switcher have independent direction preferences.
     public var reverseSwitcherWheelDirection: Bool
@@ -524,6 +529,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         completionPopupSuppressWhenHostFrontmost: Bool = true,
         completionPopupDurationSeconds: Int = 8,
         completionPopupSoundEnabled: Bool = true,
+        completionPopupHardwareControlEnabled: Bool = true,
+        completionPopupHapticEnabled: Bool = true,
+        agentHooksEnabled: Bool = false,
+        didPresentV163HookUpgradePrompt: Bool = false,
+        antigravityHookGateMode: AntigravityHookGateMode = .highRiskOnly,
         reverseSwitcherWheelDirection: Bool = false,
         reverseNormalWheelDirection: Bool = true,
         didMigrateV144NormalWheelNaturalDirection: Bool = true,
@@ -597,6 +607,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.completionPopupSuppressWhenHostFrontmost = completionPopupSuppressWhenHostFrontmost
         self.completionPopupDurationSeconds = Self.completionPopupDurations.contains(completionPopupDurationSeconds) ? completionPopupDurationSeconds : 8
         self.completionPopupSoundEnabled = completionPopupSoundEnabled
+        self.completionPopupHardwareControlEnabled = completionPopupHardwareControlEnabled
+        self.completionPopupHapticEnabled = completionPopupHapticEnabled
+        self.agentHooksEnabled = agentHooksEnabled
+        self.didPresentV163HookUpgradePrompt = didPresentV163HookUpgradePrompt
+        self.antigravityHookGateMode = antigravityHookGateMode
         self.reverseSwitcherWheelDirection = reverseSwitcherWheelDirection
         self.reverseNormalWheelDirection = reverseNormalWheelDirection
         self.didMigrateV144NormalWheelNaturalDirection = didMigrateV144NormalWheelNaturalDirection
@@ -714,6 +729,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.completionPopupIncludeWaitingForInput = try c.decodeIfPresent(Bool.self, forKey: .completionPopupIncludeWaitingForInput) ?? d.completionPopupIncludeWaitingForInput
         self.completionPopupSuppressWhenHostFrontmost = try c.decodeIfPresent(Bool.self, forKey: .completionPopupSuppressWhenHostFrontmost) ?? d.completionPopupSuppressWhenHostFrontmost
         self.completionPopupSoundEnabled = try c.decodeIfPresent(Bool.self, forKey: .completionPopupSoundEnabled) ?? d.completionPopupSoundEnabled
+        self.completionPopupHardwareControlEnabled = try c.decodeIfPresent(Bool.self, forKey: .completionPopupHardwareControlEnabled) ?? d.completionPopupHardwareControlEnabled
+        self.completionPopupHapticEnabled = try c.decodeIfPresent(Bool.self, forKey: .completionPopupHapticEnabled) ?? d.completionPopupHapticEnabled
+        self.agentHooksEnabled = try c.decodeIfPresent(Bool.self, forKey: .agentHooksEnabled) ?? d.agentHooksEnabled
+        self.didPresentV163HookUpgradePrompt = try c.decodeIfPresent(Bool.self, forKey: .didPresentV163HookUpgradePrompt) ?? d.didPresentV163HookUpgradePrompt
+        self.antigravityHookGateMode = try c.decodeIfPresent(AntigravityHookGateMode.self, forKey: .antigravityHookGateMode) ?? d.antigravityHookGateMode
         let seconds = try c.decodeIfPresent(Int.self, forKey: .completionPopupDurationSeconds) ?? d.completionPopupDurationSeconds
         self.completionPopupDurationSeconds = Self.completionPopupDurations.contains(seconds) ? seconds : d.completionPopupDurationSeconds
         self.reverseSwitcherWheelDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseSwitcherWheelDirection) ?? false

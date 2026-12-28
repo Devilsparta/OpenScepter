@@ -206,8 +206,8 @@ struct V164CompletionPopupTests {
     }
 
     @Test func dynamicBadge() {
-        #expect(AppVersionInfo.badge(from: nil) == "v1.6.2 (Build 34)")
-        #expect(AppVersionInfo.badge(from: ["CFBundleShortVersionString": "2.7", "CFBundleVersion": "89"]) == "v2.7 (Build 89)")
+        #expect(AppVersionInfo.badge(from: nil) == "v1.6.3")
+        #expect(AppVersionInfo.badge(from: ["CFBundleShortVersionString": "2.7", "CFBundleVersion": "89"]) == "v2.7")
     }
 }
 

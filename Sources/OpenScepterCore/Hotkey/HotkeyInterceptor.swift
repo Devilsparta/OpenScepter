@@ -74,6 +74,7 @@ public final class HotkeyInterceptor: ObservableObject {
 
     public let stateMachine: HotkeyStateMachine
 
+    public var isToastWheelActive: (() -> Bool)?
     var normalWheelSource = WhisPromptWheelSource()
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -449,6 +450,10 @@ public final class HotkeyInterceptor: ObservableObject {
             return true
         }
 
+        // Discard the HID wheel's F20 echo before global shortcut matching.
+        if keyCode == KeyCodeNames.f20, hardwareKeysEnabled, isHIDTelemetryActive?() == true,
+           isToastWheelActive?() == true { return true }
+
         // 3. Modifier combo anti-conflict guard:
         // If user holds a single-modifier trigger (e.g. Right Option 61) and presses ANY other key
         // (e.g. Right Option + Arrow for word jump, or Right Option + S for Switcher),
@@ -683,6 +688,7 @@ public final class HotkeyInterceptor: ObservableObject {
         // The switcher must receive the original deltas and apply its own direction exactly once.
         if type == .scrollWheel {
             guard isSwitcherActive?() == true else {
+                if isEnabled, isToastWheelActive?() == true, normalWheelSource.matches(event) { return nil }
                 if isEnabled, isReverseNormalWheelEnabled?() == true,
                    event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0,
                    normalWheelSource.matches(event) {
