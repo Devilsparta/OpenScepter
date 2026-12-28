@@ -237,6 +237,31 @@ struct V162AntigravityDiscoveryReliabilityTests {
 }
 
 extension V162AntigravityDiscoveryReliabilityTests {
+    @Test(arguments: ["antigravity", "  antigravity\n", "missing", "  "])
+    func relativeAppDataDirectoryUsesOriginalDatabase(directory: String) throws {
+        try withFixture { path in
+            let gemini = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent(".gemini")
+            let dbRoot = gemini.appendingPathComponent("profile")
+            try fm.createDirectory(at: dbRoot, withIntermediateDirectories: true)
+            let dbPath = dbRoot.appendingPathComponent("conversation_summaries.db").path
+            let usesSibling = directory.contains("antigravity")
+            let logRoot = usesSibling ? gemini.appendingPathComponent("antigravity") : dbRoot
+            let log = logRoot.appendingPathComponent("brain/a/.system_generated/logs/transcript.jsonl")
+            try fm.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let request = #"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Choose a profile?"}]}}]}"#
+            try Data(request.utf8).write(to: log)
+            try execute(dbPath, schema + """
+                ALTER TABLE conversation_summaries ADD COLUMN app_data_dir TEXT DEFAULT '';
+                UPDATE conversation_summaries SET app_data_dir='\(directory)', not_fully_idle=1 WHERE conversation_id='a';
+                """)
+            let session = try #require(discover(dbPath).first { $0.sessionId == "a" })
+            #expect(session.status == .waitingForInput)
+            #expect(session.preview == "Choose a profile?")
+            try Data((request + "\n" + #"{"type":"GENERIC"}"#).utf8).write(to: log)
+            #expect(discover(dbPath).first(where: { $0.sessionId == "a" })?.status == .running)
+        }
+    }
+
     @Test(arguments: [false, true])
     func passiveQuestionFollowsToolIndex(encoded: Bool) throws {
         try withFixture { path in

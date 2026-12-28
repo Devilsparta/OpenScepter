@@ -193,7 +193,7 @@ public enum AgentSessionDiscovery {
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
         liveRead: for delay in [0.0, 0.025, 0.060] {
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-            let result = readAntigravityRows(path: uri + "readonly_shm=1", flags: flags, limit: limit, stage: "live")
+            let result = readAntigravityRows(dbPath: dbPath, path: uri + "readonly_shm=1", flags: flags, limit: limit, stage: "live")
             guard case .failed(let code, _) = result else { return result }
             switch code {
             case SQLITE_BUSY, SQLITE_LOCKED: continue
@@ -208,7 +208,7 @@ public enum AgentSessionDiscovery {
             return stat(dbPath + "-wal", &wal) == 0 ? wal.st_size == 0 : errno == ENOENT
         }
         if walIsEmpty() {
-            let result = readAntigravityRows(path: uri + "immutable=1", flags: flags, limit: limit, stage: "immutable")
+            let result = readAntigravityRows(dbPath: dbPath, path: uri + "immutable=1", flags: flags, limit: limit, stage: "immutable")
             if case .loaded = result, walIsEmpty() { return result }
         }
         return readAntigravitySnapshot(dbPath: dbPath, limit: limit)
@@ -233,14 +233,14 @@ public enum AgentSessionDiscovery {
                 }
             }
             return readAntigravityRows(
-                path: copy, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, limit: limit, stage: "snapshot"
+                dbPath: dbPath, path: copy, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, limit: limit, stage: "snapshot"
             )
         } catch {
             return .failed(code: SQLITE_IOERR, message: "snapshot: copy failed (\((error as NSError).code))")
         }
     }
 
-    private static func readAntigravityRows(path: String, flags: Int32, limit: Int, stage: String) -> AntigravityResult {
+    private static func readAntigravityRows(dbPath: String, path: String, flags: Int32, limit: Int, stage: String) -> AntigravityResult {
         // Use static SQLite descriptions instead of database-provided text or file paths in logs.
         func failure(_ code: Int32, _ operation: String) -> AntigravityResult {
             .failed(code: code, message: "\(stage) \(operation): \(String(cString: sqlite3_errstr(code)))")
@@ -296,7 +296,7 @@ public enum AgentSessionDiscovery {
             let status: AgentSessionStatus
             if notFullyIdle != 0 || rawStatus == "CASCADE_RUN_STATUS_RUNNING" {
                 let directory = readSQLiteText(stmt, column: 7)
-                if let question = pendingAntigravityQuestion(directory: directory, conversation: convID) {
+                if let question = pendingAntigravityQuestion(directory: directory, conversation: convID, dbPath: dbPath) {
                     status = .waitingForInput
                     preview = question.text
                     lastModified = max(lastModified, question.modified)
@@ -323,12 +323,27 @@ public enum AgentSessionDiscovery {
         }
     }
 
-    static func pendingAntigravityQuestion(directory: String, conversation: String) -> (text: String, modified: Date)? {
+    static func pendingAntigravityQuestion(
+        directory: String, conversation: String, dbPath: String = defaultAntigravityDBPath
+    ) -> (text: String, modified: Date)? {
         typealias Record = [String: Any]
         guard !conversation.isEmpty, ![".", ".."].contains(conversation), !conversation.contains("/") else { return nil }
-        let root = directory.isEmpty ? (defaultAntigravityDBPath as NSString).deletingLastPathComponent
-            : (directory as NSString).expandingTildeInPath
-        let url = URL(fileURLWithPath: root).appendingPathComponent("brain/\(conversation)/.system_generated/logs/transcript.jsonl")
+        // The live database location stays authoritative when SQLite reads a temporary snapshot.
+        let defaultRoot = URL(fileURLWithPath: dbPath).deletingLastPathComponent()
+        let trimmed = directory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let relativeLog = "brain/\(conversation)/.system_generated/logs/transcript.jsonl"
+        let url: URL
+        if expanded.isEmpty {
+            url = defaultRoot.appendingPathComponent(relativeLog)
+        } else if expanded.hasPrefix("/") {
+            url = URL(fileURLWithPath: expanded).appendingPathComponent(relativeLog)
+        } else {
+            let candidate = defaultRoot.deletingLastPathComponent().appendingPathComponent(expanded)
+                .appendingPathComponent(relativeLog)
+            url = FileManager.default.fileExists(atPath: candidate.path)
+                ? candidate : defaultRoot.appendingPathComponent(relativeLog)
+        }
         guard let tail = AgentSessionLifecycleEvaluator.TranscriptTail(url: url) else { return nil }
         var pending: (index: Int, text: String)?
         var results = 0
