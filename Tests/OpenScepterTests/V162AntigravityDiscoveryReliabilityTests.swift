@@ -36,7 +36,7 @@ struct V162AntigravityDiscoveryReliabilityTests {
     }
 
     private func discover(_ path: String) -> [AgentSessionItem] {
-        AgentSessionDiscovery.discoverAntigravitySessions(dbPath: path)
+        AgentSessionDiscovery.discoverAntigravitySessions(dbPath: path, includeDesktopSidebar: false)
     }
 
     @Test("Checkpointed WAL without sidecars fails raw prepare with 14 and recovers without creating files")
@@ -143,7 +143,7 @@ struct V162AntigravityDiscoveryReliabilityTests {
             try #require(expected.count == 2)
             try corrupt(path)
             #expect(discover(path) == expected)
-            #expect(AgentSessionDiscovery.discoverAntigravitySessions(dbPath: path, limit: 1) == [expected[0]])
+            #expect(AgentSessionDiscovery.discoverAntigravitySessions(dbPath: path, limit: 1, includeDesktopSidebar: false) == [expected[0]])
             try corrupt(path + ".other")
             #expect(discover(path + ".other").isEmpty)
 

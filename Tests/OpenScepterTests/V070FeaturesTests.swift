@@ -280,7 +280,7 @@ struct V070FeaturesTests {
         """
         #expect(sqlite3_exec(db, schemaSQL, nil, nil, nil) == SQLITE_OK)
 
-        let sessions = AgentSessionDiscovery.discoverAntigravitySessions(dbPath: dbURL.path, limit: 24)
+        let sessions = AgentSessionDiscovery.discoverAntigravitySessions(dbPath: dbURL.path, limit: 24, includeDesktopSidebar: false)
         try #require(sessions.count == 3)
         #expect(!sessions.contains { $0.sessionId == "conv-blank" })
         #expect(sessions[0].sessionId == "conv-empty-title")
@@ -311,7 +311,7 @@ struct V070FeaturesTests {
         """
         try jsonl.write(to: indexURL, atomically: true, encoding: .utf8)
 
-        let sessions = AgentSessionDiscovery.discoverCodexSessions(indexPath: indexURL.path, limit: 16)
+        let sessions = AgentSessionDiscovery.discoverCodexSessions(indexPath: indexURL.path, limit: 16, globalStateDBPath: "", includeDesktopSidebar: false)
         #expect(sessions.count == 2)
         #expect(sessions[0].sessionId == "t-1")
         #expect(sessions[0].title == "更新后的标题")

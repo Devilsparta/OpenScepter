@@ -121,7 +121,7 @@ public final class AgentSessionActivator {
         forceActivateApplication(app)
         guard AXIsProcessTrusted() else { return .activatedWindow }
         _ = focusBridge.prewarmAccessibility(for: app.processIdentifier)
-        if let window = findAXWindow(for: app.processIdentifier, matchingTitle: session.title) {
+        if !session.isRemote, let window = findAXWindow(for: app.processIdentifier, matchingTitle: session.title) {
             focusAXWindow(window)
             return .activatedWindow
         }
@@ -137,34 +137,36 @@ public final class AgentSessionActivator {
 
     @MainActor
     private func activateCodexSession(_ session: AgentSessionItem) async -> SessionActivationResult {
-        // 1. Prefer an already-open Terminal / IDE window whose title matches workspaceName or "codex".
-        let windows = AgentSessionDiscovery.discoverDesktopWindows()
-        let workspaceNeedle = session.workspaceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !session.isRemote {
+            // 1. Prefer an already-open Terminal / IDE window whose title matches workspaceName or "codex".
+            let windows = AgentSessionDiscovery.discoverDesktopWindows()
+            let workspaceNeedle = session.workspaceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        let terminalWindows = windows.filter { Self.terminalAndIDEBundleIDs.contains($0.bundleIdentifier) }
-        if !workspaceNeedle.isEmpty {
-            if let exactBoth = terminalWindows.first(where: {
-                let t = $0.windowTitle.lowercased()
-                return t.contains(workspaceNeedle) && t.contains("codex")
-            }) {
-                return activate(window: exactBoth)
+            let terminalWindows = windows.filter { Self.terminalAndIDEBundleIDs.contains($0.bundleIdentifier) }
+            if !workspaceNeedle.isEmpty {
+                if let exactBoth = terminalWindows.first(where: {
+                    let t = $0.windowTitle.lowercased()
+                    return t.contains(workspaceNeedle) && t.contains("codex")
+                }) {
+                    return activate(window: exactBoth)
+                }
+                if let matchedWS = terminalWindows.first(where: {
+                    $0.windowTitle.lowercased().contains(workspaceNeedle)
+                }) {
+                    return activate(window: matchedWS)
+                }
             }
-            if let matchedWS = terminalWindows.first(where: {
-                $0.windowTitle.lowercased().contains(workspaceNeedle)
+            if let matchedCodexTerm = terminalWindows.first(where: {
+                $0.windowTitle.lowercased().contains("codex")
             }) {
-                return activate(window: matchedWS)
+                return activate(window: matchedCodexTerm)
             }
-        }
-        if let matchedCodexTerm = terminalWindows.first(where: {
-            $0.windowTitle.lowercased().contains("codex")
-        }) {
-            return activate(window: matchedCodexTerm)
         }
 
         // 2. Only when `com.openai.codex` (or running Codex/ChatGPT app) is ALREADY running,
         //    activate it without ever cold-launching `/Applications/ChatGPT.app` or `/Applications/WhisPrompt.app`.
         if let codexApp = NSWorkspace.shared.runningApplications.first(where: {
-            !$0.isTerminated && Self.codexBundleIDs.contains($0.bundleIdentifier ?? "")
+            !$0.isTerminated && (session.isRemote ? $0.bundleIdentifier == "com.openai.codex" : Self.codexBundleIDs.contains($0.bundleIdentifier ?? ""))
         }) {
             forceActivateApplication(codexApp)
             _ = focusBridge.prewarmAccessibility(for: codexApp.processIdentifier)
@@ -173,8 +175,9 @@ public final class AgentSessionActivator {
             if let url = URL(string: "codex://threads/\(session.sessionId)"),
                let handlerURL = NSWorkspace.shared.urlForApplication(toOpen: url),
                let runningURL = codexApp.bundleURL,
-               handlerURL.standardizedFileURL == runningURL.standardizedFileURL {
-                NSWorkspace.shared.open(url)
+               handlerURL.standardizedFileURL == runningURL.standardizedFileURL,
+               !codexApp.isTerminated, NSWorkspace.shared.open(url) {
+                if session.isRemote { return .activatedViaDeepLink }
                 try? await Task.sleep(nanoseconds: 65_000_000)
                 _ = clickSidebarItemByTitle(
                     pid: codexApp.processIdentifier,

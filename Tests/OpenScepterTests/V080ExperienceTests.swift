@@ -360,7 +360,7 @@ struct V080ExperienceTests {
         let sessions = AgentSessionDiscovery.discoverCodexSessions(
             indexPath: indexURL.path,
             sessionsDir: tempDir.appendingPathComponent("sessions").path,
-            limit: 16
+            limit: 16, globalStateDBPath: "", includeDesktopSidebar: false
         )
         #expect(sessions.count == 1)
         #expect(sessions[0].workspacePath == "/Users/dev/Workspace/OpenScepter")

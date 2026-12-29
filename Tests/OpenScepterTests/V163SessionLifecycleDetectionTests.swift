@@ -210,7 +210,7 @@ struct V163SessionLifecycleDetectionTests {
             try write([String(repeating: "x", count: 20_000), completed],
                       to: folder.appendingPathComponent("rollout-date-three.jsonl"))
             let rows = AgentSessionDiscovery.discoverCodexSessions(
-                indexPath: index.path, sessionsDir: sessions.path, limit: 3
+                indexPath: index.path, sessionsDir: sessions.path, limit: 3, globalStateDBPath: "", includeDesktopSidebar: false
             )
             #expect(rows.map(\.sessionId) == ["one", "two", "three"])
             #expect(rows.map(\.status) == [.running, .waitingForInput, .completed])
@@ -262,7 +262,7 @@ struct V163SessionLifecycleDetectionTests {
                        ('d', 1, 'unknown', 0);
                 """
             try #require(sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK)
-            let rows = AgentSessionDiscovery.discoverAntigravitySessions(dbPath: path)
+            let rows = AgentSessionDiscovery.discoverAntigravitySessions(dbPath: path, includeDesktopSidebar: false)
             #expect(rows.map(\.status) == [.running, .running, .completed, .idle])
             #expect(rows.map(\.isRunning) == [true, true, false, false])
         }

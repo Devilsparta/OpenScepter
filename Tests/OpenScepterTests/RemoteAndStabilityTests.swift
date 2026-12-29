@@ -1,0 +1,202 @@
+import Foundation
+import SQLite3
+import Testing
+@testable import OpenScepterCore
+
+@Suite("Remote desktop sessions and completion stability")
+struct RemoteAndStabilityTests {
+    typealias Discovery = AgentSessionDiscovery
+
+    private func withDatabase(_ sql: String, test: (String, URL) throws -> Void) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("source.db").path
+        var db: OpaquePointer?
+        try #require(sqlite3_open(path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_exec(db, "PRAGMA journal_mode=WAL; " + sql, nil, nil, nil) == SQLITE_OK)
+        let wal = URL(fileURLWithPath: path + "-wal")
+        let original = try Data(contentsOf: wal)
+        try test(path, root)
+        #expect(try Data(contentsOf: wal) == original)
+    }
+
+    private let antigravity = """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY, title TEXT DEFAULT 'Local', preview TEXT DEFAULT '',
+            last_modified_time INTEGER DEFAULT 1, workspace_uris TEXT DEFAULT '', status TEXT DEFAULT '',
+            parent_conversation_id TEXT DEFAULT '', nesting_depth INTEGER DEFAULT 0,
+            not_fully_idle INTEGER DEFAULT 0, killed INTEGER DEFAULT 0, app_data_dir TEXT DEFAULT ''
+        );
+        INSERT INTO conversation_summaries (conversation_id, parent_conversation_id, nesting_depth, status, not_fully_idle)
+        VALUES ('parent', '', 0, 'CASCADE_RUN_STATUS_IDLE', 0),
+               ('nested', '', 1, '', 0), ('child', 'parent', 0, '', 0),
+               ('busy', '', 0, '', 1), ('running', '', 0, 'CASCADE_RUN_STATUS_RUNNING', 0),
+               ('question', '', 0, 'CASCADE_RUN_STATUS_IDLE', 0);
+        """
+
+    @Test func stopGateReadsSubagentsAndPendingQuestion() throws {
+        try withDatabase(antigravity) { path, root in
+            let logs = root.appendingPathComponent("brain/question/.system_generated/logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let file = logs.appendingPathComponent("transcript.jsonl")
+            let question = #"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}]}"#
+            try Data(question.utf8).write(to: file)
+            for id in ["nested", "child", "busy", "running", "question", "parent"] {
+                let state = try #require(Discovery.antigravityConversationState(id: id, dbPath: path))
+                #expect(state.isSubagent == (id == "nested" || id == "child"))
+                #expect(state.hasPendingAskQuestion == (id == "question"))
+                #expect(state.shouldSuppressCompletion == (id != "parent"))
+            }
+            try Data((question + "\n{\"type\":\"GENERIC\"}").utf8).write(to: file)
+            #expect(Discovery.antigravityConversationState(id: "question", dbPath: path)?.shouldSuppressCompletion == false)
+            #expect(Discovery.antigravityConversationState(id: "' OR 1=1", dbPath: path) == nil)
+        }
+    }
+
+    @Test func sidebarLocalRowsStayAuthoritative() throws {
+        try withDatabase(antigravity) { path, _ in
+            let local = Discovery.discoverAntigravitySessions(dbPath: path, includeDesktopSidebar: false) {
+                Issue.record("Unexpected AX request")
+                return []
+            }
+            let merged = Discovery.discoverAntigravitySessions(dbPath: path) {
+                [("https://hub.test/c/parent", "Changed", "Running"), ("/c/nested", "Hidden", ""),
+                 ("/c/remote?view=1", "  New \n thread ", "运行中"), ("/c/remote", "Duplicate", ""),
+                 ("/c/idle", "running a test", ""), ("/wrong/invalid", "Invalid", "")]
+            }
+            #expect(Array(merged.prefix(local.count)) == local)
+            #expect(merged.suffix(2).map(\.sessionId) == ["remote", "idle"])
+            #expect(merged.count == local.count + 2)
+            #expect(merged.suffix(2).allSatisfy { $0.isRemote && $0.remoteHostLabel == "远端" && $0.source == "remote-sidebar" })
+            #expect(merged[local.count].title == "New thread")
+            #expect(merged.suffix(2).map(\.status) == [.running, .idle])
+        }
+    }
+
+    private let settings = #"""
+        CREATE TABLE settings(scope TEXT, key TEXT, value TEXT);
+        INSERT INTO settings (key, value) VALUES
+          ('remote-thread-summaries-v3:remote-control:env', '[
+              {"conversationId":"one","hostId":"remote-control:env","title":"First","updatedAt":1794231172947,"cwd":"/project/demo"},
+              {"conversationId":"two","hostId":"host2","title":"Second","updatedAt":1794231171},
+              {"conversationId":"local","hostId":"host2","title":"Duplicate","createdAt":1794231172947},
+              {"conversationId":"child","parentThreadId":"one","title":"Hidden"},
+              {"conversationId":"three","hostId":"other","updatedAt":"1794231172947","title":"Other"},null
+          ]'),
+          ('thread-user-activity-times-v1', '{"[\"remote-control:env\",\"one\"]":1794231180000,"[\"local\",\"local\"]":1794231179000,"bad":0}'),
+          ('remote-projects', '[{"hostId":"remote-control:env","displayName":"Lab"}]'),
+          ('environment-catalog-cache-v2', '{"data":[{"id":"host2","name":"Desktop"}]}'),
+          ('codex-managed-remote-connections', 'invalid');
+        """#
+
+    @Test func remoteOnlyActivityAndTimestamps() throws {
+        try withDatabase(settings) { path, root in
+            let rows = Discovery.discoverCodexSessions(indexPath: root.appendingPathComponent("missing").path,
+                sessionsDir: root.path, globalStateDBPath: path, includeDesktopSidebar: false) {
+                Issue.record("Unexpected AX request")
+                return []
+            }
+            #expect(rows.count == 4)
+            #expect(rows.allSatisfy { $0.isRemote })
+            let one = try #require(rows.first)
+            #expect(one.sessionId == "one")
+            #expect(one.lastModified == Date(timeIntervalSince1970: 1794231180))
+            #expect(one.source == "remote:remote-control:env")
+            #expect(one.remoteHostLabel == "Lab")
+            #expect(one.workspaceName == "demo")
+            let two = try #require(rows.first { $0.sessionId == "two" })
+            #expect(two.lastModified == Date(timeIntervalSince1970: 1794231171))
+            #expect(two.remoteHostLabel == "Desktop")
+            let other = try #require(rows.first { $0.sessionId == "three" })
+            #expect(other.lastModified == Date(timeIntervalSince1970: 1794231172.947))
+            #expect(other.remoteHostLabel == "远端")
+        }
+    }
+
+    @Test func newerLocalThreadsCannotHideEveryRemoteThread() throws {
+        try withDatabase(settings) { path, root in
+            let index = root.appendingPathComponent("index")
+            try Data(#"{"id":"recent","thread_name":"Newest","updated_at":"2030-01-01T00:00:00Z"}"#.utf8).write(to: index)
+            let rows = Discovery.discoverCodexSessions(indexPath: index.path, sessionsDir: root.path,
+                limit: 1, globalStateDBPath: path, includeDesktopSidebar: false)
+            #expect(rows.map(\.sessionId) == ["recent", "one"])
+            #expect(rows.map(\.isRemote) == [false, true])
+        }
+    }
+
+    @Test func localDedupeAndCodexSidebar() throws {
+        try withDatabase(settings) { path, root in
+            let index = root.appendingPathComponent("index")
+            try Data(#"{"id":"local","thread_name":"Original"}"#.utf8).write(to: index)
+            let rows = Discovery.discoverCodexSessions(indexPath: index.path, sessionsDir: root.path, globalStateDBPath: path) {
+                [("codex://threads/one", "Live title", "running"), ("/threads/new", "Visible", ""),
+                 ("/threads/new", "Duplicate", ""), ("/threads/child", "Hidden", ""), ("/settings", "Settings", "")]
+            }
+            #expect(rows.map(\.sessionId) == ["one", "local", "three", "two", "new"])
+            let local = try #require(rows.first { $0.sessionId == "local" })
+            #expect(!local.isRemote)
+            #expect(local.title == "Original")
+            #expect(local.lastModified == Date(timeIntervalSince1970: 1794231179))
+            #expect(rows.first?.status == .running)
+            #expect(rows.first?.title == "Live title")
+            #expect(rows.first?.remoteHostLabel == "Lab")
+            #expect(rows.last?.isRemote == true)
+        }
+    }
+
+    @MainActor @Test func cancellationDuringLiveRead() async {
+        let controller = CompletionStabilityController { _ in }
+        let session = AgentSessionItem(sessionId: "id", platform: .antigravity, title: "demo")
+        let notice = AgentCompletionNotice(session: session, kind: .completed, preview: "done")
+        let (events, started) = AsyncStream<Void>.makeStream()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let task = controller.submit(notice, recheck: { _ in
+            started.yield()
+            for await _ in gate {}
+            return true
+        }, deliver: { _ in Issue.record("A resumed session must not produce a card") })
+        var iterator = events.makeAsyncIterator()
+        _ = await iterator.next()
+        controller.cancel(session.id)
+        release.finish()
+        await task?.value
+    }
+
+    @MainActor @Test func steadyStateDebounce() async {
+        let controller = CompletionStabilityController { duration in
+            #expect(duration == .milliseconds(2500))
+        }
+        let session = AgentSessionItem(sessionId: "s", platform: .codex, title: "demo", status: .completed)
+        var delivered: [String] = []
+        func submit(_ text: String, kind: AgentCompletionNotice.Kind = .completed,
+                    test: Bool = false, settled: Bool = true) -> Task<Void, Never>? {
+            let notice = AgentCompletionNotice(session: session, kind: kind, preview: text, isTestNotice: test)
+            return controller.submit(notice, recheck: { _ in settled }, deliver: { delivered.append($0.preview) })
+        }
+        let old = submit("old")
+        let replacement = submit("replacement")
+        #expect(delivered.isEmpty)
+        await old?.value
+        await replacement?.value
+        #expect(delivered == ["replacement"])
+        await submit("busy", settled: false)?.value
+        for status in [AgentSessionStatus.running, .waitingForInput] {
+            let task = submit("stale")
+            controller.observe(.init(sessionId: "s", platform: .codex, title: "demo", status: status))
+            await task?.value
+        }
+        for kind in [AgentCompletionNotice.Kind.directApproval, .waitingForInput] {
+            let task = submit("stale")
+            #expect(submit(kind.rawValue, kind: kind) == nil)
+            #expect(delivered.last == kind.rawValue)
+            await task?.value
+        }
+        let pending = submit("disabled")
+        #expect(submit("test", test: true) == nil)
+        controller.cancelAll()
+        await pending?.value
+        #expect(delivered == ["replacement", "directApproval", "waitingForInput", "test"])
+    }
+}

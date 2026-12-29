@@ -1237,21 +1237,13 @@ struct SkillsPageView: View {
         playgroundLatencyMs = nil
 
         let cfg = configStore.config
-        let creds = configStore.credentials
-        let llmConfig = MouthpieceConfiguration(
-            baseURL: cfg.llmBaseURL,
-            apiKey: creds.llmAPIKey,
-            model: cfg.llmModel,
-            disableThinking: cfg.llmDisableThinking,
-            temperature: cfg.llmTemperature,
-            prompts: cfg.prompts
-        )
+        let router = coordinator.llmRouter
         let targetApp = skill.boundApps.first(where: \.isEnabled)
         let start = CFAbsoluteTimeGetCurrent()
 
         Task {
             do {
-                let service = SkillRewriteService(configuration: llmConfig)
+                let service = SkillRewriteService(router: router)
                 let finalResult = try await service.streamApply(
                     skill: skill,
                     transcript: input,
@@ -1260,7 +1252,8 @@ struct SkillsPageView: View {
                     customVocabulary: VocabularyCorrector.hotwords(from: cfg.customVocabulary),
                     globalExtraRule: cfg.globalSkillExtraRule
                 ) { partial in
-                    Task { @MainActor in
+                    await MainActor.run {
+                        guard !Task.isCancelled else { return }
                         self.playgroundOutput = partial
                     }
                 }

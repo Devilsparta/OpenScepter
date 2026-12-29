@@ -79,6 +79,7 @@ public final class AppCoordinator: ObservableObject {
     private var deferredNotices: [AgentCompletionNotice] = []
     private var knownSessions: [String: AgentSessionItem] = [:]
     private var toastPress: [ScepterHardwareButton: String] = [:]
+    private let stability = CompletionStabilityController()
     private var completionDedupe = CompletionDeduplicator()
     private let hookManager = AgentHookSetupManager()
     private var preparedHookHelper = false
@@ -187,6 +188,7 @@ public final class AppCoordinator: ObservableObject {
     @MainActor public func prepareForTermination() {
         stopNativePolling()
         pendingLookups.removeAll()
+        stability.cancelAll()
         completionPolling?.cancel()
         completionPolling = nil
         deferredNotices.removeAll()
@@ -319,13 +321,20 @@ public final class AppCoordinator: ObservableObject {
             return
         }
         let key = "\(request.platform.rawValue):\(request.sessionID)"
-        if let session = knownSessions[key] {
+        if !request.isStop { cancelCompletion(key) }
+        let needsGate = request.isStop && request.platform == .antigravity
+        let cached = knownSessions[key]
+        if let session = cached, !needsGate {
             presentHook(request, matching: session)
             return
         }
         pendingLookups[request.id] = request
         Task { [weak self] in
-            let match = await Task.detached(priority: .userInitiated) {
+            let (suppressed, match) = await Task.detached(priority: .userInitiated) { () -> (Bool, AgentSessionItem?) in
+                if needsGate, AgentSessionDiscovery.antigravityConversationState(id: request.sessionID)?.shouldSuppressCompletion == true {
+                    return (true, nil)
+                }
+                if let cached { return (false, cached) }
                 let sessions: [AgentSessionItem]
                 switch request.platform {
                 case .antigravity: sessions = AgentSessionDiscovery.discoverAntigravitySessions(limit: 64)
@@ -333,9 +342,14 @@ public final class AppCoordinator: ObservableObject {
                 case .claudeCode: sessions = AgentSessionDiscovery.discoverClaudeCodeSessions(limit: 32)
                 case .cursor: sessions = AgentSessionDiscovery.discoverCursorSessions()
                 }
-                return sessions.first { $0.id == key }
+                return (false, sessions.first { $0.id == key })
             }.value
             guard let self, pendingLookups.removeValue(forKey: request.id) != nil else { return }
+            if suppressed {
+                stability.cancel(key)
+                deferredNotices.removeAll { $0.kind == .completed && $0.session.id == key }
+                return
+            }
             presentHook(request, matching: knownSessions[key] ?? match)
         }
     }
@@ -351,7 +365,7 @@ public final class AppCoordinator: ObservableObject {
         for old in completionPanel.model.queue where old.kind == .waitingForInput && old.session.id == key {
             completionPanel.model.remove(id: old.id)
         }
-        deliverCompletionNotices([notice])
+        submitNotices([notice])
     }
 
     private func refreshHooks(_ change: () throws -> Void) {
@@ -474,7 +488,7 @@ public final class AppCoordinator: ObservableObject {
                                        dismissed: &dismissedNativePromptIDs)
         deferredNotices.removeAll { changes.remove.contains($0.id) }
         for id in changes.remove { completionPanel.model.remove(id: id) }
-        deliverCompletionNotices(changes.add)
+        submitNotices(changes.add)
     }
 
     private func decide(_ id: String, _ decision: HookDecision) {
@@ -500,6 +514,8 @@ public final class AppCoordinator: ObservableObject {
         telemetryMonitor.hapticsEnabled = config.isEnabled && config.completionPopupHapticEnabled
         completionPanel.model.configure(duration: config.completionPopupDurationSeconds)
         guard config.completionPopupEnabled else {
+            stability.cancelAll()
+            pendingLookups = pendingLookups.filter { !$0.value.isStop }
             stopNativePolling()
             if completionPolling != nil {
                 completionPolling?.cancel()
@@ -532,10 +548,43 @@ public final class AppCoordinator: ObservableObject {
     private func updateSessions(_ sessions: [AgentSessionItem], notices: [AgentCompletionNotice]) {
         guard !Task.isCancelled else { return }
         knownSessions = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for session in sessions {
+            if stability.observe(session) { removeStaleCompletions(session.id) }
+        }
         let waiting = Set(sessions.filter { includeWaitingNotices && $0.isWaitingForInput }.map(\.id))
         deferredNotices.removeAll { $0.kind == .waitingForInput && !$0.id.hasPrefix("native:") && !waiting.contains($0.session.id) }
         completionPanel.model.reconcileWaiting(waiting)
-        deliverCompletionNotices(notices)
+        submitNotices(notices)
+    }
+
+    private func cancelCompletion(_ id: String) {
+        stability.cancel(id)
+        removeStaleCompletions(id)
+    }
+
+    private func removeStaleCompletions(_ id: String) {
+        deferredNotices.removeAll { $0.kind == .completed && $0.session.id == id }
+        pendingLookups = pendingLookups.filter { _, hook in
+            !hook.isStop || "\(hook.platform.rawValue):\(hook.sessionID)" != id
+        }
+    }
+
+    private func submitNotices(_ notices: [AgentCompletionNotice]) {
+        for notice in notices {
+            if !notice.isTestNotice {
+                if notice.kind == .completed && !configStore.config.completionPopupEnabled { continue }
+                if notice.kind != .completed { cancelCompletion(notice.session.id) }
+            }
+            stability.submit(notice, recheck: { [weak self] session in
+                let current = self?.knownSessions[session.id] ?? session
+                let settled = await Task.detached(priority: .utility) {
+                    CompletionStabilityController.isSettled(current)
+                }.value
+                let status = self?.knownSessions[session.id]?.status
+                return settled && self?.configStore.config.completionPopupEnabled == true &&
+                    status != .running && status != .waitingForInput
+            }, deliver: { [weak self] in self?.deliverCompletionNotices([$0]) })
+        }
     }
 
     private var includeWaitingNotices: Bool { configStore.config.completionPopupIncludeWaitingForInput }
@@ -597,7 +646,20 @@ public final class AppCoordinator: ObservableObject {
         updatePermissionPollingSchedule()
     }
 
+    let llmBreaker = LLMCircuitBreaker()
+
+    var llmRouter: DualCloudLLMRouter {
+        let cfg = configStore.config
+        let credentials = configStore.credentials
+        return DualCloudLLMRouter(
+            primary: .init(config: cfg, credentials: credentials),
+            backup: cfg.backupLLMEnabled ? .init(config: cfg, credentials: credentials, backup: true) : nil,
+            primaryTimeout: cfg.llmPrimaryTimeoutSeconds, breaker: llmBreaker
+        )
+    }
+
     public func saveConfiguration() {
+        llmBreaker.configure(.init(config: configStore.config, credentials: configStore.credentials))
         configStore.saveSilently()
         applyConfiguration()
     }
@@ -1731,10 +1793,8 @@ public final class AppCoordinator: ObservableObject {
 
     private func prewarmLLMConnectionIfNeeded() {
         guard configStore.config.llmPrewarmEnabled else { return }
-        LLMConnectionPrewarmer.shared.prewarmIfNeeded(
-            baseURL: configStore.config.llmBaseURL,
-            apiKey: configStore.credentials.llmAPIKey
-        )
+        let endpoint = llmRouter.activeEndpoint
+        LLMConnectionPrewarmer.shared.prewarmIfNeeded(baseURL: endpoint.baseURL, apiKey: endpoint.apiKey)
     }
 
     private func beginPreRoll() {
@@ -2223,8 +2283,7 @@ public final class AppCoordinator: ObservableObject {
                 await pendingSender?.value
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
 
-                let rawFinal = (try await asr?.finishSession() ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawFinal = try await asr?.finishSession() ?? ""
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                 let finalText = VocabularyCorrector.apply(to: rawFinal, vocabulary: vocab)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2275,25 +2334,6 @@ public final class AppCoordinator: ObservableObject {
 
                 // Matched skill rewrite with zero-drop fallback guarantee
                 let cfg = self.configStore.config
-                let creds = self.configStore.credentials
-                let trimmedAPIKey = creds.llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedAPIKey.isEmpty else {
-                    self.historyStore.append(
-                        HistoryRecord(
-                            kind: .dictation,
-                            appName: targetApp.name,
-                            resultText: finalText
-                        )
-                    )
-                    await self.deliverTextToFocus(
-                        finalText,
-                        targetPID: targetApp.processIdentifier,
-                        replaceWholeField: false,
-                        successToastMessage: "技能未生效，已保底上屏原话（\(finalText.count) 字）"
-                    )
-                    return
-                }
-
                 let skillThinkingLabel = skill.isGlobalSkill ? "🌐 \(skill.name)" : skill.name
                 self.hudViewModel.presentation = .mouthpieceThinking(
                     capturedCharCount: finalText.count,
@@ -2301,15 +2341,7 @@ public final class AppCoordinator: ObservableObject {
                     skillName: skillThinkingLabel
                 )
 
-                let llmConfig = MouthpieceConfiguration(
-                    baseURL: cfg.llmBaseURL,
-                    apiKey: trimmedAPIKey,
-                    model: cfg.llmModel,
-                    disableThinking: cfg.llmDisableThinking,
-                    temperature: cfg.llmTemperature,
-                    prompts: cfg.prompts
-                )
-                let skillService = SkillRewriteService(configuration: llmConfig)
+                let skillService = SkillRewriteService(router: self.llmRouter)
 
                 do {
                     let rewritten = try await skillService.streamApply(
@@ -2320,8 +2352,10 @@ public final class AppCoordinator: ObservableObject {
                         customVocabulary: VocabularyCorrector.hotwords(from: cfg.customVocabulary),
                         globalExtraRule: cfg.globalSkillExtraRule
                     ) { [weak self] partial in
-                        Task { @MainActor [weak self] in
-                            self?.hudViewModel.presentation = .mouthpieceThinking(
+                        await MainActor.run { [weak self] in
+                            guard let self, !Task.isCancelled, self.audioSessionGeneration == drainGeneration,
+                                  self.menuBarState == .processing else { return }
+                            self.hudViewModel.presentation = .mouthpieceThinking(
                                 capturedCharCount: finalText.count,
                                 streamingOutput: partial,
                                 skillName: skillThinkingLabel
@@ -2329,6 +2363,7 @@ public final class AppCoordinator: ObservableObject {
                         }
                     }
 
+                    guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                     self.historyStore.append(
                         HistoryRecord(
                             kind: .dictation,
@@ -2346,24 +2381,12 @@ public final class AppCoordinator: ObservableObject {
                         replaceWholeField: false,
                         successToastMessage: "\(toastIcon) \(skill.name) 已上屏（\(rewritten.count) 字）"
                     )
-                } catch is CancellationError {
-                    self.hudViewModel.presentation = .hidden
-                    self.refreshIdleMenuBarState(forceExitActiveSession: true)
                 } catch {
-                    // Zero-drop fallback: never lose dictated speech when skill LLM fails
-                    self.historyStore.append(
-                        HistoryRecord(
-                            kind: .dictation,
-                            appName: targetApp.name,
-                            resultText: finalText
-                        )
-                    )
-                    await self.deliverTextToFocus(
-                        finalText,
-                        targetPID: targetApp.processIdentifier,
-                        replaceWholeField: false,
-                        successToastMessage: "技能未生效，已保底上屏原话（\(finalText.count) 字）"
-                    )
+                    guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
+                    let fallback = CloudRewriteFallback(mode: .generate, transcript: rawFinal)
+                    self.historyStore.append(HistoryRecord(kind: .dictation, appName: targetApp.name, resultText: rawFinal))
+                    await self.deliverTextToFocus(rawFinal, targetPID: targetApp.processIdentifier,
+                                                  replaceWholeField: false, successToastMessage: fallback.toast)
                 }
             } catch {
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
@@ -2587,8 +2610,7 @@ public final class AppCoordinator: ObservableObject {
                 await pendingSender?.value
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
 
-                let rawInstruction = (try await asr?.finishSession() ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawInstruction = try await asr?.finishSession() ?? ""
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                 let instruction = VocabularyCorrector.apply(to: rawInstruction, vocabulary: vocab)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2599,15 +2621,6 @@ public final class AppCoordinator: ObservableObject {
                 }
 
                 let cfg = self.configStore.config
-                let creds = self.configStore.credentials
-                let llmConfig = MouthpieceConfiguration(
-                    baseURL: cfg.llmBaseURL,
-                    apiKey: creds.llmAPIKey,
-                    model: cfg.llmModel,
-                    disableThinking: cfg.llmDisableThinking,
-                    temperature: cfg.llmTemperature,
-                    prompts: cfg.prompts
-                )
                 let context = MouthpieceContext(
                     appName: captured.app.name,
                     appBundleIdentifier: captured.app.bundleIdentifier,
@@ -2616,16 +2629,32 @@ public final class AppCoordinator: ObservableObject {
                     voiceInstruction: instruction
                 )
 
-                let service = MouthpieceService(configuration: llmConfig)
-                let rewritten = try await service.streamRewrite(context: context) { [weak self] partial in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.audioSessionGeneration == drainGeneration,
-                              self.menuBarState == .processing else { return }
-                        self.hudViewModel.presentation = .mouthpieceThinking(
-                            capturedCharCount: capturedCount,
-                            streamingOutput: partial
-                        )
+                let service = MouthpieceService(router: self.llmRouter)
+                let rewritten: String
+                do {
+                    rewritten = try await service.streamRewrite(context: context) { [weak self] partial in
+                        await MainActor.run { [weak self] in
+                            guard let self, !Task.isCancelled, self.audioSessionGeneration == drainGeneration,
+                                  self.menuBarState == .processing else { return }
+                            self.hudViewModel.presentation = .mouthpieceThinking(
+                                capturedCharCount: capturedCount, streamingOutput: partial
+                            )
+                        }
                     }
+                } catch {
+                    guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
+                    let fallback = CloudRewriteFallback(mode: context.mode, transcript: rawInstruction)
+                    switch fallback {
+                    case .insert(let text):
+                        self.historyStore.append(HistoryRecord(kind: .dictation, appName: captured.app.name, resultText: text))
+                        await self.deliverTextToFocus(text, targetPID: captured.app.processIdentifier,
+                                                      replaceWholeField: false, successToastMessage: fallback.toast)
+                    case .preserve:
+                        self.hudViewModel.resetWaveform()
+                        self.refreshIdleMenuBarState(forceExitActiveSession: true)
+                        self.hudViewModel.presentation = .toast(message: fallback.toast)
+                    }
+                    return
                 }
 
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }

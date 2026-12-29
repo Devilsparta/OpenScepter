@@ -200,8 +200,7 @@ public struct AgentSessionCompletionTracker: Sendable {
             let kind: AgentCompletionNotice.Kind
             switch session.status {
             case .completed:
-                guard previous?.status == .running || previous?.status == .waitingForInput ||
-                        (advanced && modified >= baselineDate - 1) else { continue }
+                guard previous?.status == .running || (previous?.status == .waitingForInput && advanced) else { continue }
                 kind = .completed
             case .waitingForInput where includeWaitingForInput:
                 if let previous {
@@ -278,5 +277,77 @@ public enum CompletionPopupGate {
         case .cursor: matches = bundle.contains("todesktop.230313mzl4w4u92") || name.contains("cursor")
         }
         return matches ? .suppress : .showNow
+    }
+}
+
+/// Keep the timer registered through the background read, so a concurrent
+/// approval, resumed turn, or replacement can invalidate that result too.
+@MainActor
+public final class CompletionStabilityController {
+    public static let delay: Duration = .milliseconds(2500)
+    private let sleep: @Sendable (Duration) async throws -> Void
+    private var pending: [String: Task<Void, Never>] = [:]
+
+    public init(sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+        self.sleep = sleep
+    }
+
+    public func cancel(_ id: String) { pending.removeValue(forKey: id)?.cancel() }
+
+    public func cancelAll() {
+        pending.values.forEach { $0.cancel() }
+        pending.removeAll()
+    }
+
+    @discardableResult
+    public func observe(_ session: AgentSessionItem) -> Bool {
+        guard session.status == .running || session.status == .waitingForInput else { return false }
+        cancel(session.id)
+        return true
+    }
+
+    @discardableResult
+    public func submit(
+        _ notice: AgentCompletionNotice,
+        recheck: @escaping @MainActor (AgentSessionItem) async -> Bool,
+        deliver: @escaping @MainActor (AgentCompletionNotice) -> Void
+    ) -> Task<Void, Never>? {
+        if notice.isTestNotice { deliver(notice); return nil }
+        let id = notice.session.id
+        cancel(id)
+        guard notice.kind == .completed else { deliver(notice); return nil }
+        let task = Task { [weak self, sleep] in
+            do { try await sleep(Self.delay) } catch { return }
+            guard !Task.isCancelled else { return }
+            let settled = await recheck(notice.session)
+            guard let self, !Task.isCancelled else { return }
+            pending[id] = nil
+            if settled { deliver(notice) }
+        }
+        pending[id] = task
+        return task
+    }
+
+    nonisolated public static func isSettled(_ item: AgentSessionItem) -> Bool {
+        let status: AgentSessionStatus?
+        switch item.platform {
+        case .antigravity:
+            return AgentSessionDiscovery.antigravityConversationState(id: item.sessionId)?.shouldSuppressCompletion != true
+        case .codex:
+            if let url = item.transcriptURL {
+                status = AgentSessionLifecycleEvaluator.evaluateCodexRollout(at: url)
+            } else {
+                status = AgentSessionDiscovery.discoverCodexSessions(limit: 32).first { $0.id == item.id }?.status
+            }
+        case .claudeCode:
+            if let url = item.transcriptURL {
+                status = AgentSessionLifecycleEvaluator.evaluateClaudeTranscript(at: url, sessionId: item.sessionId,
+                    registryActivity: AgentSessionLifecycleEvaluator.loadClaudeSessionRegistry()[item.sessionId])
+            } else {
+                status = AgentSessionDiscovery.discoverClaudeCodeSessions(limit: 32).first { $0.id == item.id }?.status
+            }
+        case .cursor: return true
+        }
+        return status != .running && status != .waitingForInput
     }
 }

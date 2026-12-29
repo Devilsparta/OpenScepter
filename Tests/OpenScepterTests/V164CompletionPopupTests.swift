@@ -29,9 +29,9 @@ struct V164CompletionPopupTests {
         #expect(initial.isEmpty)
         #expect(tracker.hasBaseline && tracker.baselineDate == start)
         #expect(poll(&tracker, []).isEmpty)
-        let next = poll(&tracker, [session(.completed, -5), session(.completed, id: "b"),
+        let next = poll(&tracker, [session(.completed, -5), session(.completed, 2, id: "b"),
                                    session(.completed, id: "c")])
-        #expect(next.map(\.id) == ["codex:b:completed:1800000000", "codex:c:completed:1800000000"])
+        #expect(next.map(\.id) == ["codex:b:completed:1800000002", "codex:c:completed:1800000000"])
         #expect(next.allSatisfy { $0.kind == .completed && $0.detectedAt == start && !$0.isTestNotice })
     }
 
@@ -43,12 +43,16 @@ struct V164CompletionPopupTests {
         #expect(poll(&tracker, [session(.waitingForInput, id: "b")]).isEmpty)
         #expect(poll(&tracker, [session(.waitingForInput, 1.4)]).isEmpty)
         #expect(poll(&tracker, [session(.waitingForInput, 3)]).count == 1)
-        #expect(poll(&tracker, [session(.completed, 3)]).count == 1)
+        #expect(poll(&tracker, [session(.completed, 3)]).isEmpty)
+        _ = poll(&tracker, [session(.waitingForInput, 4)])
+        #expect(poll(&tracker, [session(.completed, 6)]).count == 1)
     }
 
     @Test func fastTurnsAndStrictDeduplication() {
         var tracker = AgentSessionCompletionTracker()
         _ = poll(&tracker, [session(.completed)])
+        #expect(poll(&tracker, [session(.completed, 1.5)]).isEmpty)
+        _ = poll(&tracker, [session(.running, 1.5)])
         #expect(poll(&tracker, [session(.completed, 1.5)]).count == 1)
         #expect(poll(&tracker, [session(.completed, 1.5)]).isEmpty)
         _ = poll(&tracker, [session(.running, 1.6)])
@@ -58,7 +62,7 @@ struct V164CompletionPopupTests {
         }
         #expect(duplicates.isEmpty)
         #expect(poll(&tracker, [session(.completed, 3)]).isEmpty)
-        #expect(poll(&tracker, [session(.completed, 5)]).count == 1)
+        #expect(poll(&tracker, [session(.completed, 5)]).isEmpty)
     }
 
     @Test func newSessionWindowsAndPlatformIdentity() {
@@ -69,12 +73,12 @@ struct V164CompletionPopupTests {
                                     session(.completed, -1.1, id: "old"),
                                     session(.waitingForInput, -5.1, id: "older"),
                                     session(.waitingForInput, -5, id: "fresh")])
-        #expect(found.map(\.session.id) == ["codex:b", "antigravity:s", "codex:fresh"])
+        #expect(found.map(\.session.id) == ["codex:fresh"])
     }
 
     @Test func boundedHistory() {
         var tracker = AgentSessionCompletionTracker()
-        _ = poll(&tracker, [])
+        _ = poll(&tracker, (0...500).map { session(.running, id: String($0)) })
         let notices = poll(&tracker, (0...500).map { session(.completed, id: String($0)) })
         #expect(tracker.emittedNoticeIDs.count == 500)
         #expect(!tracker.emittedNoticeIDs.contains(notices[0].id))
@@ -134,7 +138,7 @@ struct V164CompletionPopupTests {
         } else {
             let index = root.appendingPathComponent("index.jsonl")
             try Data(#"{"id":"s","thread_name":"Title","updated_at":"2001-01-01T00:00:00Z"}"#.utf8).write(to: index)
-            items = AgentSessionDiscovery.discoverCodexSessions(indexPath: index.path, sessionsDir: dir.path)
+            items = AgentSessionDiscovery.discoverCodexSessions(indexPath: index.path, sessionsDir: dir.path, globalStateDBPath: "", includeDesktopSidebar: false)
         }
         let item = try #require(items.first)
         let result = AgentResponsePreview.resolve(item, kind)

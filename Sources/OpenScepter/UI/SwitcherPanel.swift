@@ -447,6 +447,15 @@ struct ArcWheelCarouselView: View {
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
+                        if session.isRemote {
+                            Label(session.remoteHostLabel.isEmpty ? "远端" : session.remoteHostLabel, systemImage: "network")
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1).frame(maxWidth: 80)
+                                .foregroundStyle(Color.cyan.opacity(0.95))
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(Color.cyan.opacity(0.12), in: Capsule())
+                                .layoutPriority(1)
+                        }
                         let subLabel = session.workspaceName.isEmpty
                             ? session.platform.displayName
                             : "\(session.platform.displayName) · \(session.workspaceName)"

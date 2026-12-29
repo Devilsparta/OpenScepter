@@ -49,6 +49,25 @@ public enum AgentSessionStatus: String, Codable, Equatable, Sendable {
     }
 }
 
+public struct AntigravityConversationState: Equatable, Sendable {
+    public let conversationID: String
+    public let parentConversationID: String
+    public let nestingDepth: Int
+    public let status: String
+    public let notFullyIdle: Int
+    public let killed: Int
+    public let appDataDir: String
+    public let hasPendingAskQuestion: Bool
+
+    public var isSubagent: Bool {
+        nestingDepth > 0 || !parentConversationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var shouldSuppressCompletion: Bool {
+        isSubagent || notFullyIdle != 0 || status == "CASCADE_RUN_STATUS_RUNNING" || hasPendingAskQuestion
+    }
+}
+
 public struct AgentSessionItem: Identifiable, Equatable, Sendable {
     public let id: String
     public let sessionId: String
@@ -58,6 +77,8 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
     public let workspaceName: String
     public let workspacePath: String
     public let source: String
+    public let isRemote: Bool
+    public let remoteHostLabel: String
     public let lastModified: Date
     public let isRunning: Bool
     public let status: AgentSessionStatus
@@ -86,7 +107,9 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
         lastModified: Date = Date(),
         isRunning: Bool = false,
         status: AgentSessionStatus? = nil,
-        windowPID: pid_t? = nil
+        windowPID: pid_t? = nil,
+        isRemote: Bool = false,
+        remoteHostLabel: String = ""
     ) {
         self.id = "\(platform.rawValue):\(sessionId)"
         self.sessionId = sessionId
@@ -101,6 +124,8 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
         self.status = resolvedStatus
         self.isRunning = isRunning || resolvedStatus == .running
         self.windowPID = windowPID
+        self.isRemote = isRemote
+        self.remoteHostLabel = remoteHostLabel
     }
 }
 
@@ -134,6 +159,8 @@ public struct DesktopWindowItem: Identifiable, Equatable, Sendable {
 public enum AgentSessionDiscovery {
     public static let defaultAntigravityDBPath: String =
         (NSHomeDirectory() as NSString).appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
+    public static let defaultCodexGlobalStateDBPath =
+        (NSHomeDirectory() as NSString).appendingPathComponent(".codex/.codex-global-state.sqlite")
     public static let defaultCodexIndexPath: String =
         (NSHomeDirectory() as NSString).appendingPathComponent(".codex/session_index.jsonl")
     public static let defaultCodexSessionsDir: String =
@@ -146,8 +173,8 @@ public enum AgentSessionDiscovery {
 
     // MARK: - 1. Antigravity (Native Read-Only SQLite3)
 
-    private enum AntigravityResult {
-        case loaded([AgentSessionItem])
+    enum DatabaseResult<T> {
+        case loaded(T)
         case missingDatabase
         case failed(code: Int32, message: String)
     }
@@ -163,10 +190,24 @@ public enum AgentSessionDiscovery {
     /// A failed read must not replace the last complete result, including an intentionally empty one.
     public static func discoverAntigravitySessions(
         dbPath: String = defaultAntigravityDBPath,
-        limit: Int = 24
+        limit: Int = 24,
+        includeDesktopSidebar: Bool = true,
+        sidebarScan: (() -> [SidebarRow])? = nil
     ) -> [AgentSessionItem] {
+        let local = localAntigravitySessions(dbPath: dbPath, limit: limit)
+        guard includeDesktopSidebar else { return local }
+        let rows = sidebarScan?() ?? DesktopSidebar.scan(.antigravity)
+        let ids = Set(local.map(\.sessionId))
+        let extra = sidebarSessions(rows, platform: .antigravity).filter { !ids.contains($0.sessionId) }
+        guard !extra.isEmpty else { return local }
+        // Older local rows, killed sessions and subagents may be outside the displayed page.
+        let existing = storedConversations(extra.map(\.sessionId), dbPath: dbPath)
+        return local + extra.filter { !existing.contains($0.sessionId) }
+    }
+
+    private static func localAntigravitySessions(dbPath: String, limit: Int) -> [AgentSessionItem] {
         let limit = max(1, limit)
-        switch loadAntigravitySessions(dbPath: dbPath, limit: limit) {
+        switch readDatabase(dbPath: dbPath, query: { readAntigravityRows($0, dbPath: dbPath, limit: limit) }) {
         case .loaded(let items):
             antigravityLock.withLock { antigravityCache[dbPath] = items }
             return items
@@ -180,7 +221,7 @@ public enum AgentSessionDiscovery {
         }
     }
 
-    private static func loadAntigravitySessions(dbPath: String, limit: Int) -> AntigravityResult {
+    static func readDatabase<T>(dbPath: String, query: (OpaquePointer) -> DatabaseResult<T>) -> DatabaseResult<T> {
         var info = stat()
         if stat(dbPath, &info) != 0 {
             // A permission error must not invalidate the cache.
@@ -193,7 +234,7 @@ public enum AgentSessionDiscovery {
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
         liveRead: for delay in [0.0, 0.025, 0.060] {
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-            let result = readAntigravityRows(dbPath: dbPath, path: uri + "readonly_shm=1", flags: flags, limit: limit, stage: "live")
+            let result = queryDatabase(path: uri + "readonly_shm=1", flags: flags, stage: "live", query: query)
             guard case .failed(let code, _) = result else { return result }
             switch code {
             case SQLITE_BUSY, SQLITE_LOCKED: continue
@@ -208,13 +249,13 @@ public enum AgentSessionDiscovery {
             return stat(dbPath + "-wal", &wal) == 0 ? wal.st_size == 0 : errno == ENOENT
         }
         if walIsEmpty() {
-            let result = readAntigravityRows(dbPath: dbPath, path: uri + "immutable=1", flags: flags, limit: limit, stage: "immutable")
+            let result = queryDatabase(path: uri + "immutable=1", flags: flags, stage: "immutable", query: query)
             if case .loaded = result, walIsEmpty() { return result }
         }
-        return readAntigravitySnapshot(dbPath: dbPath, limit: limit)
+        return readSnapshot(dbPath: dbPath, query: query)
     }
 
-    private static func readAntigravitySnapshot(dbPath: String, limit: Int) -> AntigravityResult {
+    private static func readSnapshot<T>(dbPath: String, query: (OpaquePointer) -> DatabaseResult<T>) -> DatabaseResult<T> {
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("OpenScepter-\(UUID().uuidString)", isDirectory: true)
         do {
@@ -232,25 +273,63 @@ public enum AgentSessionDiscovery {
                     return .failed(code: SQLITE_CANTOPEN, message: "snapshot: expected a regular file")
                 }
             }
-            return readAntigravityRows(
-                dbPath: dbPath, path: copy, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, limit: limit, stage: "snapshot"
+            return queryDatabase(
+                path: copy, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, stage: "snapshot", query: query
             )
         } catch {
             return .failed(code: SQLITE_IOERR, message: "snapshot: copy failed (\((error as NSError).code))")
         }
     }
 
-    private static func readAntigravityRows(dbPath: String, path: String, flags: Int32, limit: Int, stage: String) -> AntigravityResult {
-        // Use static SQLite descriptions instead of database-provided text or file paths in logs.
-        func failure(_ code: Int32, _ operation: String) -> AntigravityResult {
-            .failed(code: code, message: "\(stage) \(operation): \(String(cString: sqlite3_errstr(code)))")
-        }
-
+    private static func queryDatabase<T>(path: String, flags: Int32, stage: String,
+                                         query: (OpaquePointer) -> DatabaseResult<T>) -> DatabaseResult<T> {
         var db: OpaquePointer?
         let openRC = sqlite3_open_v2(path, &db, flags, nil)
         defer { if let db { sqlite3_close(db) } }
-        guard openRC == SQLITE_OK, let db else { return failure(openRC, "open") }
+        guard openRC == SQLITE_OK, let db else { return .failed(code: openRC, message: "\(stage): open failed") }
         sqlite3_busy_timeout(db, 400)
+
+        return query(db)
+    }
+
+    public static func antigravityConversationState(
+        id: String, dbPath: String = defaultAntigravityDBPath
+    ) -> AntigravityConversationState? {
+        let result: DatabaseResult<AntigravityConversationState?> = readDatabase(dbPath: dbPath) { db in
+            let hasDirectory = sqlite3_table_column_metadata(db, nil, "conversation_summaries", "app_data_dir",
+                                                            nil, nil, nil, nil, nil) == SQLITE_OK
+            let sql = """
+            SELECT conversation_id, parent_conversation_id, nesting_depth, status, not_fully_idle, killed,
+                   \(hasDirectory ? "app_data_dir" : "''")
+            FROM conversation_summaries WHERE conversation_id = ? LIMIT 1;
+            """
+            var stmt: OpaquePointer?
+            let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            guard rc == SQLITE_OK, let stmt else { return .failed(code: rc, message: "prepare") }
+            defer { sqlite3_finalize(stmt) }
+            let bind = sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            guard bind == SQLITE_OK else { return .failed(code: bind, message: "bind") }
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { return .loaded(nil) }
+            guard step == SQLITE_ROW else { return .failed(code: step, message: "step") }
+            let conversation = readSQLiteText(stmt, column: 0)
+            let directory = readSQLiteText(stmt, column: 6)
+            return .loaded(AntigravityConversationState(
+                conversationID: conversation, parentConversationID: readSQLiteText(stmt, column: 1),
+                nestingDepth: Int(sqlite3_column_int(stmt, 2)), status: readSQLiteText(stmt, column: 3),
+                notFullyIdle: Int(sqlite3_column_int(stmt, 4)), killed: Int(sqlite3_column_int(stmt, 5)),
+                appDataDir: directory, hasPendingAskQuestion: pendingAntigravityQuestion(
+                    directory: directory, conversation: conversation, dbPath: dbPath) != nil
+            ))
+        }
+        if case .loaded(let state) = result { return state }
+        return nil
+    }
+
+    private static func readAntigravityRows(_ db: OpaquePointer, dbPath: String, limit: Int) -> DatabaseResult<[AgentSessionItem]> {
+        func failure(_ code: Int32, _ operation: String) -> DatabaseResult<[AgentSessionItem]> {
+            .failed(code: code, message: "\(operation): \(String(cString: sqlite3_errstr(code)))")
+        }
 
         // Older databases do not expose app_data_dir.
         let hasDirectory = sqlite3_table_column_metadata(db, nil, "conversation_summaries", "app_data_dir",
@@ -387,12 +466,13 @@ public enum AgentSessionDiscovery {
     public static func discoverCodexSessions(
         indexPath: String = defaultCodexIndexPath,
         sessionsDir: String = defaultCodexSessionsDir,
-        limit: Int = 16
+        limit: Int = 16,
+        globalStateDBPath: String = defaultCodexGlobalStateDBPath,
+        includeDesktopSidebar: Bool = true,
+        sidebarScan: (() -> [SidebarRow])? = nil
     ) -> [AgentSessionItem] {
-        guard let content = try? String(contentsOfFile: indexPath, encoding: .utf8) else {
-            return []
-        }
-
+        let content = (try? String(contentsOfFile: indexPath, encoding: .utf8)) ?? ""
+        let remote = codexRemoteIndex(dbPath: globalStateDBPath)
         var dedupedByID: [String: (item: AgentSessionItem, order: Int)] = [:]
         var lineOrder = 0
 
@@ -409,7 +489,7 @@ public enum AgentSessionDiscovery {
             }
 
             let updatedAtStr = obj["updated_at"] as? String ?? ""
-            let updatedAt = parseFlexibleDate(updatedAtStr) ?? Date(timeIntervalSince1970: 0)
+            let updatedAt = max(parseFlexibleDate(updatedAtStr) ?? Date(timeIntervalSince1970: 0), remote.activity["local"]?[id] ?? .distantPast)
             let cwd = (obj["cwd"] as? String) ?? ""
             let source = (obj["source"] as? String) ?? ""
             let wsName = cwd.isEmpty ? "" : (cwd as NSString).lastPathComponent
@@ -434,19 +514,34 @@ public enum AgentSessionDiscovery {
             }
         }
 
-        let topItems = dedupedByID.values
+        for item in remote.sessions where dedupedByID[item.sessionId] == nil {
+            lineOrder += 1
+            dedupedByID[item.sessionId] = (item, lineOrder)
+        }
+        let rows = includeDesktopSidebar ? (sidebarScan?() ?? DesktopSidebar.scan(.codex, known: dedupedByID.values.map(\.item))) : []
+        let sidebar = sidebarSessions(rows, platform: .codex)
+        let visible = Set(sidebar.map(\.sessionId))
+        let ranked = dedupedByID.values
             .sorted { lhs, rhs in
                 if lhs.item.lastModified != rhs.item.lastModified {
                     return lhs.item.lastModified > rhs.item.lastModified
                 }
                 return lhs.order > rhs.order
             }
-            .prefix(max(1, limit))
             .map(\.item)
+        // Bound each source independently. A busy local index must not hide every
+        // remote thread (or vice versa). Keep visible rows even beyond either page.
+        let pageSize = max(1, limit)
+        var localCount = 0
+        var remoteCount = 0
+        let topItems = ranked.filter { item in
+            if item.isRemote { remoteCount += 1 } else { localCount += 1 }
+            return (item.isRemote ? remoteCount : localCount) <= pageSize || visible.contains(item.sessionId)
+        }
 
         // One scan supplies both lifecycle files and any missing index metadata.
-        let rollouts = codexRollouts(sessionsDir: sessionsDir, targetIDs: Set(topItems.map(\.sessionId)))
-        return topItems.map { item in
+        let rollouts = codexRollouts(sessionsDir: sessionsDir, targetIDs: Set(topItems.filter { !$0.isRemote }.map(\.sessionId)))
+        var items = topItems.map { item in
             guard let rollout = rollouts[item.sessionId] else { return item }
             let cwd = item.workspacePath.isEmpty ? rollout.meta?.cwd ?? "" : item.workspacePath
             let tail = AgentSessionLifecycleEvaluator.TranscriptTail(url: rollout.url)
@@ -458,12 +553,28 @@ public enum AgentSessionDiscovery {
                 workspacePath: cwd,
                 source: item.source.isEmpty ? rollout.meta?.source ?? "" : item.source,
                 // The index timestamp can stay fixed across multiple turns of a thread.
-                lastModified: tail?.modified ?? item.lastModified,
+                lastModified: max(tail?.modified ?? item.lastModified, remote.activity["local"]?[item.sessionId] ?? .distantPast),
                 status: tail.map { AgentSessionLifecycleEvaluator.evaluateCodexRollout($0) } ?? .idle
             )
             session.transcriptURL = rollout.url
             return session
         }
+        for row in sidebar where !remote.children.contains(row.sessionId) {
+            guard let index = items.firstIndex(where: { $0.sessionId == row.sessionId }) else {
+                items.append(row)
+                continue
+            }
+            let original = items[index]
+            var updated = AgentSessionItem(sessionId: original.sessionId, platform: .codex,
+                title: row.title.isEmpty ? original.title : row.title, preview: original.preview,
+                workspaceName: original.workspaceName, workspacePath: original.workspacePath,
+                source: original.source, lastModified: original.lastModified,
+                status: row.isRunning && !original.isWaitingForInput ? .running : original.status,
+                windowPID: original.windowPID, isRemote: original.isRemote, remoteHostLabel: original.remoteHostLabel)
+            updated.transcriptURL = original.transcriptURL
+            items[index] = updated
+        }
+        return items
     }
 
     public static func loadCodexSessionMetaMap(
@@ -953,7 +1064,7 @@ public enum AgentSessionDiscovery {
 
     // MARK: - Helpers
 
-    private static func readSQLiteText(_ stmt: OpaquePointer, column: Int32) -> String {
+    static func readSQLiteText(_ stmt: OpaquePointer, column: Int32) -> String {
         guard let cStr = sqlite3_column_text(stmt, column) else { return "" }
         return String(cString: cStr)
     }

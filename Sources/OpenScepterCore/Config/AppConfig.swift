@@ -383,6 +383,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var llmDisableThinking: Bool
     public var llmPrewarmEnabled: Bool
     public var llmTemperature: Double
+    public var backupLLMEnabled: Bool
+    public var backupLLMBaseURL: String
+    public var backupLLMModel: String
+    public var backupLLMDisableThinking: Bool
+    public var llmPrimaryTimeoutSeconds: Double
     public var prompts: MouthpiecePrompts
 
     // Focus bridge / Antigravity compatibility
@@ -509,6 +514,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         llmDisableThinking: Bool = true,
         llmPrewarmEnabled: Bool = true,
         llmTemperature: Double = 0.2,
+        backupLLMEnabled: Bool = false,
+        backupLLMBaseURL: String = LLMProviderPreset.alibaba.baseURL,
+        backupLLMModel: String = LLMProviderPreset.alibaba.model,
+        backupLLMDisableThinking: Bool = true,
+        llmPrimaryTimeoutSeconds: Double = 6.0,
         prompts: MouthpiecePrompts = MouthpiecePrompts(),
         autoSelectAllEnabled: Bool = true,
         autoSelectAllBundleIDs: [String] = ["com.google.antigravity"],
@@ -585,6 +595,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.llmDisableThinking = llmDisableThinking
         self.llmPrewarmEnabled = llmPrewarmEnabled
         self.llmTemperature = llmTemperature
+        self.backupLLMEnabled = backupLLMEnabled
+        self.backupLLMBaseURL = backupLLMBaseURL
+        self.backupLLMModel = backupLLMModel
+        self.backupLLMDisableThinking = backupLLMDisableThinking
+        self.llmPrimaryTimeoutSeconds = llmPrimaryTimeoutSeconds
         self.prompts = prompts
         self.autoSelectAllEnabled = autoSelectAllEnabled
         self.autoSelectAllBundleIDs = autoSelectAllBundleIDs
@@ -691,6 +706,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.llmDisableThinking = try c.decodeIfPresent(Bool.self, forKey: .llmDisableThinking) ?? d.llmDisableThinking
         self.llmPrewarmEnabled = try c.decodeIfPresent(Bool.self, forKey: .llmPrewarmEnabled) ?? true
         self.llmTemperature = try c.decodeIfPresent(Double.self, forKey: .llmTemperature) ?? d.llmTemperature
+        self.backupLLMEnabled = try c.decodeIfPresent(Bool.self, forKey: .backupLLMEnabled) ?? d.backupLLMEnabled
+        self.backupLLMBaseURL = try c.decodeIfPresent(String.self, forKey: .backupLLMBaseURL) ?? d.backupLLMBaseURL
+        self.backupLLMModel = try c.decodeIfPresent(String.self, forKey: .backupLLMModel) ?? d.backupLLMModel
+        self.backupLLMDisableThinking = try c.decodeIfPresent(Bool.self, forKey: .backupLLMDisableThinking) ?? d.backupLLMDisableThinking
+        self.llmPrimaryTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .llmPrimaryTimeoutSeconds) ?? d.llmPrimaryTimeoutSeconds
         self.prompts = try c.decodeIfPresent(MouthpiecePrompts.self, forKey: .prompts) ?? d.prompts
         self.autoSelectAllEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSelectAllEnabled) ?? d.autoSelectAllEnabled
         self.autoSelectAllBundleIDs = try c.decodeIfPresent([String].self, forKey: .autoSelectAllBundleIDs) ?? d.autoSelectAllBundleIDs
@@ -859,6 +879,7 @@ public struct CredentialsConfig: Codable, Equatable, Sendable {
     public var volcengineAppKey: String
     public var volcengineAccessKey: String
     public var llmAPIKey: String
+    public var backupLLMAPIKey: String
     public var dashscopeAPIKey: String
     public var localASRKey: String
 
@@ -866,12 +887,14 @@ public struct CredentialsConfig: Codable, Equatable, Sendable {
         volcengineAppKey: String = "",
         volcengineAccessKey: String = "",
         llmAPIKey: String = "",
+        backupLLMAPIKey: String = "",
         dashscopeAPIKey: String = "",
         localASRKey: String = ""
     ) {
         self.volcengineAppKey = volcengineAppKey
         self.volcengineAccessKey = volcengineAccessKey
         self.llmAPIKey = llmAPIKey
+        self.backupLLMAPIKey = backupLLMAPIKey
         self.dashscopeAPIKey = dashscopeAPIKey
         self.localASRKey = localASRKey
     }
@@ -882,6 +905,7 @@ public struct CredentialsConfig: Codable, Equatable, Sendable {
             volcengineAppKey: try values.decodeIfPresent(String.self, forKey: .volcengineAppKey) ?? "",
             volcengineAccessKey: try values.decodeIfPresent(String.self, forKey: .volcengineAccessKey) ?? "",
             llmAPIKey: try values.decodeIfPresent(String.self, forKey: .llmAPIKey) ?? "",
+            backupLLMAPIKey: try values.decodeIfPresent(String.self, forKey: .backupLLMAPIKey) ?? "",
             dashscopeAPIKey: try values.decodeIfPresent(String.self, forKey: .dashscopeAPIKey) ?? "",
             localASRKey: try values.decodeIfPresent(String.self, forKey: .localASRKey) ?? ""
         )

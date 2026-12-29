@@ -380,22 +380,21 @@ public enum VocabularyMemoryMiner {
         let userData = try JSONSerialization.data(withJSONObject: userObj, options: [.sortedKeys])
         let userContent = String(data: userData, encoding: .utf8) ?? "{}"
 
-        let body = MouthpieceRequestBuilder.ChatCompletionBody(
-            model: configuration.model,
+        let body = MouthpieceRequestBuilder.body(
+            configuration: configuration,
             messages: [
                 .init(role: "system", content: systemPrompt),
                 .init(role: "user", content: userContent)
             ],
             stream: false,
             temperature: 0.1,
-            thinking: configuration.disableThinking ? .init(type: "disabled") : nil,
             maxTokens: 1200
         )
         let jsonBody = try MouthpieceRequestBuilder.encodeRequestBody(body)
 
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 35
+        request.timeoutInterval = DualCloudLLMRouter.singleTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.httpBody = jsonBody
@@ -417,7 +416,7 @@ public enum VocabularyMemoryMiner {
             throw MouthpieceError.emptyResponse
         }
 
-        return parseLLMSummaryResponse(content, existingVocabulary: existingVocabulary)
+        return parseLLMSummaryResponse(MouthpieceRequestBuilder.visibleContent(content), existingVocabulary: existingVocabulary)
     }
 
     /// Parses strict JSON (optionally wrapped in ```json ... ``` code fences) from LLM output

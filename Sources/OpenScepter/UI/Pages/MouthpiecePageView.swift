@@ -6,10 +6,6 @@ struct MouthpiecePageView: View {
     @ObservedObject var coordinator: AppCoordinator
     @ObservedObject var configStore: ConfigStore
 
-    @State private var isTestingLLM = false
-    @State private var llmTestSuccess: Bool?
-    @State private var llmTestMessage: String?
-
     @State private var isPromptExpanded = false
     @State private var selectedPromptTab = 0
     @State private var customBundleIDInput = ""
@@ -25,10 +21,11 @@ struct MouthpiecePageView: View {
             VStack(alignment: .leading, spacing: 20) {
                 PageHeaderView(
                     title: "智能嘴替",
-                    subtitle: "配置 DeepSeek-Flash、实时草稿读取与双模式 Prompt"
+                    subtitle: "为听写技能与智能嘴替配置两条云端路径"
                 )
 
-                llmConfigCard
+                CloudCard(coordinator: coordinator, store: configStore, backup: false)
+                CloudCard(coordinator: coordinator, store: configStore, backup: true)
                 autoSelectAllWhitelistCard
                 promptCustomizationCard
             }
@@ -36,152 +33,6 @@ struct MouthpiecePageView: View {
         }
         .onAppear {
             refreshRunningApps()
-        }
-    }
-
-    // MARK: - 1. DeepSeek-Flash Model Card
-
-    private var llmConfigCard: some View {
-        PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 20) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(OSTheme.mouthpieceGradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("DeepSeek-Flash / OpenAI 兼容嘴替引擎")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(OSTheme.inkPrimary)
-                        Text("默认 deepseek-flash 非思考模式，自动忽略 reasoning_content，只输出可替换纯文本")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(OSTheme.inkSecondary)
-                    }
-                    Spacer()
-                }
-
-                labeledRow("Base URL") {
-                    PorcelainTextField("https://api.deepseek.com", text: $configStore.config.llmBaseURL, isMonospaced: true)
-                }
-
-                labeledRow("API Key") {
-                    RevealableSecretField("sk-...", text: $configStore.credentials.llmAPIKey)
-                }
-
-                labeledRow("模型名称") {
-                    HStack(spacing: 10) {
-                        PorcelainTextField("deepseek-flash", text: $configStore.config.llmModel, isMonospaced: true)
-                        Button("DeepSeek-Flash") {
-                            configStore.config.llmBaseURL = "https://api.deepseek.com"
-                            configStore.config.llmModel = "deepseek-flash"
-                            coordinator.saveConfiguration()
-                        }
-                        .buttonStyle(CoralPillButtonStyle())
-                    }
-                }
-
-                // Highlighted Brand-Orange Non-Thinking Capsule Toggle
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "bolt.circle.fill")
-                                .foregroundStyle(OSTheme.brandOrange)
-                            Text("极速非思考直出（强制 thinking: disabled）")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(OSTheme.inkPrimary)
-                        }
-                        Text("开启后在请求顶层注入 {\"thinking\": {\"type\": \"disabled\"}}，跳过推理链实现毫秒级改写响应")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(OSTheme.inkSecondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: $configStore.config.llmDisableThinking)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .tint(OSTheme.brandOrange)
-                        .onChange(of: configStore.config.llmDisableThinking) { _, _ in
-                            coordinator.saveConfiguration()
-                        }
-                }
-                .padding(14)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(configStore.config.llmDisableThinking ? OSTheme.brandOrangeSoftBg : OSTheme.cardSubtleBg)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(
-                            configStore.config.llmDisableThinking ? OSTheme.coralButtonBorder : OSTheme.cardBorder,
-                            lineWidth: 1
-                        )
-                )
-
-                Toggle("按键时零成本预热连接（0 Token 提前握手，消除冷启动延迟）", isOn: $configStore.config.llmPrewarmEnabled)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(OSTheme.inkPrimary)
-                    .toggleStyle(.switch)
-                    .tint(OSTheme.brandOrange)
-                    .onChange(of: configStore.config.llmPrewarmEnabled) { _, _ in
-                        coordinator.saveConfiguration()
-                    }
-
-                labeledRow("Temperature") {
-                    HStack(spacing: 10) {
-                        Slider(value: $configStore.config.llmTemperature, in: 0.0...1.0, step: 0.05)
-                            .tint(OSTheme.brandOrange)
-                        Text(String(format: "%.2f", configStore.config.llmTemperature))
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(OSTheme.inkPrimary)
-                            .frame(width: 44, alignment: .trailing)
-                    }
-                }
-
-                Divider().overlay(OSTheme.cardBorder)
-
-                HStack(spacing: 12) {
-                    Button {
-                        testLLMConnection()
-                    } label: {
-                        HStack(spacing: 7) {
-                            if isTestingLLM {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "paperplane.fill")
-                            }
-                            Text(isTestingLLM ? "正在测速…" : "测试嘴替响应")
-                        }
-                    }
-                    .buttonStyle(BrandOrangePillButtonStyle())
-                    .disabled(isTestingLLM)
-
-                    if let llmTestMessage, let ok = llmTestSuccess {
-                        HStack(spacing: 6) {
-                            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundStyle(ok ? OSTheme.statusGreenText : Color.red)
-                            Text(llmTestMessage)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(ok ? OSTheme.statusGreenText : Color.red)
-                                .lineLimit(2)
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(
-                            (ok ? OSTheme.statusGreenBg : Color.red.opacity(0.08)),
-                            in: Capsule()
-                        )
-                    }
-
-                    Spacer()
-
-                    Button("保存配置") {
-                        coordinator.saveConfiguration()
-                    }
-                    .buttonStyle(CoralPillButtonStyle())
-                }
-            }
         }
     }
 
@@ -366,16 +217,6 @@ struct MouthpiecePageView: View {
         )
     }
 
-    private func labeledRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            Text(label)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(OSTheme.inkSecondary)
-                .frame(width: 94, alignment: .leading)
-            content()
-        }
-    }
-
     private func displayName(for bundleID: String) -> String {
         if bundleID == "com.google.antigravity" { return "Antigravity" }
         if let app = runningApps.first(where: { $0.bundleID == bundleID }) {
@@ -413,36 +254,182 @@ struct MouthpiecePageView: View {
         runningApps = unique
     }
 
-    private func testLLMConnection() {
-        coordinator.saveConfiguration()
-        isTestingLLM = true
-        llmTestSuccess = nil
-        llmTestMessage = nil
+}
 
-        let cfg = MouthpieceConfiguration(
-            baseURL: configStore.config.llmBaseURL,
-            apiKey: configStore.credentials.llmAPIKey,
-            model: configStore.config.llmModel,
-            disableThinking: configStore.config.llmDisableThinking,
-            temperature: configStore.config.llmTemperature,
-            prompts: configStore.config.prompts
-        )
+private struct CloudCard: View {
+    let coordinator: AppCoordinator
+    @ObservedObject var store: ConfigStore
+    let backup: Bool
+    @State private var testing = false
+    @State private var result: (message: String, success: Bool)?
+    @State private var savedKeys: [String: String] = [:]
 
-        Task {
-            do {
-                let result = try await MouthpieceService(configuration: cfg).testConnection()
-                await MainActor.run {
-                    self.isTestingLLM = false
-                    self.llmTestSuccess = true
-                    self.llmTestMessage = "连接正常 · \(result.latencyMs)ms"
+    private var url: Binding<String> { backup ? $store.config.backupLLMBaseURL : $store.config.llmBaseURL }
+    private var model: Binding<String> { backup ? $store.config.backupLLMModel : $store.config.llmModel }
+    private var key: Binding<String> { backup ? $store.credentials.backupLLMAPIKey : $store.credentials.llmAPIKey }
+    private var thinking: Binding<Bool> { backup ? $store.config.backupLLMDisableThinking : $store.config.llmDisableThinking }
+    private var backupReady: Bool {
+        store.config.backupLLMEnabled && MouthpieceConfiguration(
+            config: store.config, credentials: store.credentials, backup: true
+        ).isReady
+    }
+    private var preset: LLMProviderPreset {
+        LLMProviderPreset.all.first { $0.baseURL == url.wrappedValue } ?? .custom
+    }
+
+    var body: some View {
+        PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Image(systemName: backup ? "arrow.triangle.branch" : "sparkles")
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(OSTheme.mouthpieceGradient, in: RoundedRectangle(cornerRadius: 9))
+                    Text(backup ? "备用云端 · 热备第二条路" : "主云端")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+                    Spacer()
+                    if backup {
+                        breakerBadge
+                        Toggle("启用", isOn: $store.config.backupLLMEnabled)
+                            .onChange(of: store.config.backupLLMEnabled) { coordinator.saveConfiguration() }
+                    }
                 }
-            } catch {
-                await MainActor.run {
-                    self.isTestingLLM = false
-                    self.llmTestSuccess = false
-                    self.llmTestMessage = error.localizedDescription
+                if backup {
+                    Text("主云端超时或连接失败时，本轮自动切换。连续失败两次后，接下来 5 分钟直接走备用云端。")
+                        .foregroundStyle(OSTheme.inkSecondary)
+                }
+                FlowPillWrap(items: LLMProviderPreset.all) { item in
+                    chip(item == .alibaba && backup ? "阿里云百炼（首选）" : item.name, active: item == preset) {
+                        guard item != preset else { return }
+                        // Don't send the old provider's credential to a different endpoint.
+                        savedKeys[url.wrappedValue] = key.wrappedValue
+                        key.wrappedValue = savedKeys[item.baseURL] ?? ""
+                        url.wrappedValue = item.baseURL
+                        model.wrappedValue = item.model
+                        thinking.wrappedValue = item.disableThinking
+                        result = nil
+                    }
+                }
+                labeledRow("Base URL") {
+                    PorcelainTextField("OpenAI 兼容接口地址", text: url, isMonospaced: true)
+                }
+                labeledRow("模型名称") {
+                    PorcelainTextField("模型 ID", text: model, isMonospaced: true)
+                }
+                if preset == .alibaba {
+                    FlowPillWrap(items: preset.recommendedModels) { name in
+                        chip(name, active: name == model.wrappedValue) { model.wrappedValue = name }
+                    }
+                }
+                labeledRow("API Key") { RevealableSecretField("填写独立的 API Key", text: key) }
+                if backup && preset == .alibaba && key.wrappedValue.isEmpty && !store.credentials.dashscopeAPIKey.isEmpty {
+                    Button("填入已保存的百炼语音 Key") {
+                        key.wrappedValue = store.credentials.dashscopeAPIKey
+                        coordinator.saveConfiguration()
+                    }.buttonStyle(CoralPillButtonStyle())
+                }
+                Toggle("关闭思考模式（自动适配平台）", isOn: thinking)
+                    .onChange(of: thinking.wrappedValue) { coordinator.saveConfiguration() }
+                if !backup { primaryOptions }
+                Divider().overlay(OSTheme.cardBorder)
+                HStack(spacing: 12) {
+                    Button(testing ? "正在测速…" : backup ? "测试备用连接" : "测试主云端连接", action: test)
+                        .buttonStyle(BrandOrangePillButtonStyle())
+                        .disabled(testing)
+                    if let result {
+                        Text(result.message)
+                            .foregroundStyle(result.success ? OSTheme.statusGreenText : Color.red)
+                            .lineLimit(3).help(result.message)
+                    }
+                    Spacer()
+                    Button("保存配置") { coordinator.saveConfiguration() }.buttonStyle(CoralPillButtonStyle())
                 }
             }
+            .toggleStyle(.switch)
+            .tint(OSTheme.brandOrange)
+            .font(.system(size: 12.5, weight: .medium))
+            .onChange(of: MouthpieceConfiguration(config: store.config, credentials: store.credentials, backup: backup)) {
+                result = nil
+            }
+        }
+    }
+
+    @ViewBuilder private var primaryOptions: some View {
+        labeledRow("主云端超时") {
+            Slider(value: $store.config.llmPrimaryTimeoutSeconds, in: 2...30, step: 1)
+            Text("\(Int(min(30, max(2, store.config.llmPrimaryTimeoutSeconds)))) 秒").monospacedDigit()
+            if !backupReady { Text("当前 12 秒").foregroundStyle(OSTheme.inkSecondary) }
+        }
+        Text("热备就绪后按设定时间切换（默认 6 秒）。单云端与备用请求均为 12 秒。")
+            .foregroundStyle(OSTheme.inkSecondary)
+        Toggle("按键时预热当前云端连接（不消耗 Token）", isOn: $store.config.llmPrewarmEnabled)
+            .onChange(of: store.config.llmPrewarmEnabled) { coordinator.saveConfiguration() }
+        labeledRow("Temperature") {
+            Slider(value: $store.config.llmTemperature, in: 0...1, step: 0.05)
+            Text(String(format: "%.2f", store.config.llmTemperature)).monospacedDigit()
+        }
+    }
+
+    private var breakerBadge: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { timeline in
+            HStack {
+                if !store.config.backupLLMEnabled {
+                    Text("未启用")
+                } else if !backupReady {
+                    Text("待配置")
+                } else {
+                    switch coordinator.llmBreaker.state {
+                    case .closed: Text("热备就绪")
+                    case .halfOpen: Text("主云端探测中")
+                    case .open(let until):
+                        let seconds = Int(ceil(until.timeIntervalSince(timeline.date)))
+                        Text(seconds > 0 ? "主云端冷却 \(seconds) 秒" : "待探测主云端")
+                        Button("重置") { coordinator.llmBreaker.reset() }.buttonStyle(.link)
+                    }
+                }
+            }
+            .font(.caption).foregroundStyle(OSTheme.brandOrangeDeep)
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(OSTheme.brandOrangeSoftBg, in: Capsule())
+        }
+    }
+
+    private func chip(_ text: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text).font(.system(size: 12, weight: .medium))
+                .foregroundStyle(active ? OSTheme.brandOrangeDeep : OSTheme.inkSecondary)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(active ? OSTheme.brandOrangeSoftBg : OSTheme.cardSubtleBg, in: Capsule())
+                .overlay(Capsule().strokeBorder(active ? OSTheme.coralButtonBorder : OSTheme.cardBorder))
+        }.buttonStyle(.plain)
+    }
+
+    private func test() {
+        coordinator.saveConfiguration()
+        testing = true
+        result = nil
+        let config = MouthpieceConfiguration(config: store.config, credentials: store.credentials, backup: backup)
+        let service = backup ? MouthpieceService(configuration: config) : MouthpieceService(router: coordinator.llmRouter)
+        Task { @MainActor in
+            defer { testing = false }
+            do {
+                let response = try await service.testConnection()
+                guard config == MouthpieceConfiguration(config: store.config, credentials: store.credentials, backup: backup) else { return }
+                result = ("\(response.model) · \(response.latencyMs) ms", true)
+            } catch {
+                result = (error.localizedDescription, false)
+            }
+        }
+    }
+
+    private func labeledRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            Text(label)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(OSTheme.inkSecondary)
+                .frame(width: 94, alignment: .leading)
+            content()
         }
     }
 }

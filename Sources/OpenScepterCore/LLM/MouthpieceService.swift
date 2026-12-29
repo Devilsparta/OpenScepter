@@ -115,6 +115,7 @@ public enum MouthpieceRequestBuilder {
         public let stream: Bool
         public let temperature: Double
         public let thinking: ThinkingOption?
+        public let enableThinking: Bool?
         public let maxTokens: Int?
 
         enum CodingKeys: String, CodingKey {
@@ -123,6 +124,7 @@ public enum MouthpieceRequestBuilder {
             case stream
             case temperature
             case thinking
+            case enableThinking = "enable_thinking"
             case maxTokens = "max_tokens"
         }
 
@@ -132,6 +134,7 @@ public enum MouthpieceRequestBuilder {
             stream: Bool,
             temperature: Double,
             thinking: ThinkingOption?,
+            enableThinking: Bool? = nil,
             maxTokens: Int? = nil
         ) {
             self.model = model
@@ -139,33 +142,61 @@ public enum MouthpieceRequestBuilder {
             self.stream = stream
             self.temperature = temperature
             self.thinking = thinking
+            self.enableThinking = enableThinking
             self.maxTokens = maxTokens
         }
     }
 
-    /// Normalizes a user-supplied OpenAI-compatible base URL:
-    /// - `https://api.deepseek.com` -> `https://api.deepseek.com/v1/chat/completions`
-    /// - `https://api.deepseek.com/v1` -> `https://api.deepseek.com/v1/chat/completions`
-    /// - `https://api.deepseek.com/chat/completions` -> unchanged
-    /// - `https://api.deepseek.com/v1/chat/completions` -> unchanged
-    public static func normalizeChatCompletionsURL(_ baseURL: String) -> URL? {
-        var trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        guard !trimmed.isEmpty, let parsed = URL(string: trimmed),
-              parsed.scheme == "https" || parsed.scheme == "http",
-              parsed.host != nil else {
-            return nil
-        }
+    public enum ThinkingDisableStyle: Equatable, Sendable {
+        case none, enableThinkingFalse, thinkingDisabledObject
+    }
 
-        if trimmed.hasSuffix("/chat/completions") {
-            return URL(string: trimmed)
+    public static func thinkingDisableStyle(baseURL: String, model: String, disableThinking: Bool) -> ThinkingDisableStyle {
+        guard disableThinking else { return .none }
+        let host = normalizeChatCompletionsURL(baseURL)?.host?.lowercased() ?? ""
+        if host.hasPrefix("dashscope.") ||
+            ["dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com"].contains(where: host.contains) {
+            return .enableThinkingFalse
         }
-        if trimmed.hasSuffix("/v1") {
-            return URL(string: trimmed + "/chat/completions")
+        if model.lowercased().hasPrefix("deepseek") ||
+            ["deepseek.com", "volces.com", "volcengine.com", "bigmodel.cn"].contains(where: host.contains) {
+            return .thinkingDisabledObject
         }
-        return URL(string: trimmed + "/v1/chat/completions")
+        return .none
+    }
+
+    public static func normalizeChatCompletionsURL(_ baseURL: String) -> URL? {
+        guard var url = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+              (1...65535).contains(url.port ?? 443) else { return nil }
+        var path = url.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+        if !path.hasSuffix("/chat/completions") {
+            if path.range(of: "/v[0-9]+$", options: .regularExpression) == nil { path += "/v1" }
+            path += "/chat/completions"
+        }
+        url.percentEncodedPath = path
+        return url.url
+    }
+
+    static func body(configuration: MouthpieceConfiguration, messages: [ChatMessage],
+                     stream: Bool, temperature: Double, maxTokens: Int? = nil) -> ChatCompletionBody {
+        let style = thinkingDisableStyle(baseURL: configuration.baseURL, model: configuration.model,
+                                         disableThinking: configuration.disableThinking)
+        return ChatCompletionBody(model: configuration.model, messages: messages, stream: stream,
+                                  temperature: temperature, thinking: style == .thinkingDisabledObject ? .init() : nil,
+                                  enableThinking: style == .enableThinkingFalse ? false : nil, maxTokens: maxTokens)
+    }
+
+    /// Keep split opening tags and unfinished reasoning out of streaming previews.
+    static func visibleContent(_ content: String, streaming: Bool = false) -> String {
+        guard content.contains("<") else { return content }
+        var text = content.replacingOccurrences(of: "(?is)<think>.*?(?:</think>|$)", with: "", options: .regularExpression)
+        if streaming, let start = text.lastIndex(of: "<"), "<think>".hasPrefix(text[start...].lowercased()) {
+            text.removeSubrange(start...)
+        }
+        return text
     }
 
     public static func buildUserMessage(context: MouthpieceContext) -> String {
@@ -230,18 +261,10 @@ public enum MouthpieceRequestBuilder {
         }
 
         let userPrompt = buildUserMessage(context: context)
-        let thinking = configuration.disableThinking ? ThinkingOption(type: "disabled") : nil
-
-        return ChatCompletionBody(
-            model: configuration.model,
-            messages: [
-                ChatMessage(role: "system", content: systemPrompt),
-                ChatMessage(role: "user", content: userPrompt)
-            ],
-            stream: stream,
-            temperature: configuration.temperature,
-            thinking: thinking
-        )
+        return body(configuration: configuration, messages: [
+            ChatMessage(role: "system", content: systemPrompt),
+            ChatMessage(role: "user", content: userPrompt)
+        ], stream: stream, temperature: configuration.temperature)
     }
 
     public static func encodeRequestBody(_ body: ChatCompletionBody) throws -> Data {
@@ -286,136 +309,102 @@ public enum MouthpieceRequestBuilder {
     }
 }
 
-/// DeepSeek-Flash (OpenAI Chat Completions compatible) streaming Mouthpiece engine.
-public final class MouthpieceService {
-    private let configuration: MouthpieceConfiguration
+public final class MouthpieceService: Sendable {
+    private let router: DualCloudLLMRouter
     private let session: URLSession
 
-    public init(
-        configuration: MouthpieceConfiguration,
-        session: URLSession = LLMConnectionPool.sharedSession
-    ) {
-        self.configuration = configuration
+    public convenience init(configuration: MouthpieceConfiguration, session: URLSession = LLMConnectionPool.sharedSession) {
+        self.init(router: DualCloudLLMRouter(primary: configuration), session: session)
+    }
+
+    public init(router: DualCloudLLMRouter, session: URLSession = LLMConnectionPool.sharedSession) {
+        self.router = router
         self.session = session
     }
 
     public func streamRewrite(
         context: MouthpieceContext,
-        onAccumulatedText: @escaping @Sendable (String) -> Void
+        onAccumulatedText: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
-        let apiKey = configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !apiKey.isEmpty else {
-            throw MouthpieceError.missingAPIKey
+        try await stream(onAccumulatedText: onAccumulatedText) { config in
+            MouthpieceRequestBuilder.buildRequestBody(configuration: config, context: context)
         }
-        guard let endpointURL = MouthpieceRequestBuilder.normalizeChatCompletionsURL(configuration.baseURL) else {
-            throw MouthpieceError.invalidBaseURL(configuration.baseURL)
-        }
-
-        let body = MouthpieceRequestBuilder.buildRequestBody(
-            configuration: configuration,
-            context: context,
-            stream: true
-        )
-        let jsonBody = try MouthpieceRequestBuilder.encodeRequestBody(body)
-
-        var request = URLRequest(url: endpointURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 45
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.httpBody = jsonBody
-
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw MouthpieceError.emptyResponse
-        }
-
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            var errorText = ""
-            for try await line in bytes.lines {
-                errorText += line
-                if errorText.count > 500 { break }
-            }
-            throw MouthpieceError.httpError(
-                statusCode: httpResponse.statusCode,
-                message: errorText.isEmpty ? HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode) : errorText
-            )
-        }
-
-        LLMConnectionPrewarmer.shared.recordActiveTraffic(for: configuration.baseURL)
-        var accumulated = ""
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            let parsed = MouthpieceRequestBuilder.parseSSEContentDelta(line: line)
-            if parsed.isDone {
-                break
-            }
-            if let delta = parsed.delta {
-                accumulated += delta
-                onAccumulatedText(accumulated)
-            }
-        }
-
-        let finalResult = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !finalResult.isEmpty else {
-            throw MouthpieceError.emptyResponse
-        }
-        return finalResult
     }
 
-    /// Tests API Key, endpoint URL, and model latency (in milliseconds).
-    public func testConnection() async throws -> LLMConnectionTestResult {
-        let start = CFAbsoluteTimeGetCurrent()
-        let apiKey = configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !apiKey.isEmpty else {
-            throw MouthpieceError.missingAPIKey
+    private func request(_ config: MouthpieceConfiguration, timeout: TimeInterval,
+                         body: MouthpieceRequestBuilder.ChatCompletionBody) throws -> URLRequest {
+        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw MouthpieceError.missingAPIKey }
+        guard let url = MouthpieceRequestBuilder.normalizeChatCompletionsURL(config.baseURL) else {
+            throw MouthpieceError.invalidBaseURL(config.baseURL)
         }
-        guard let endpointURL = MouthpieceRequestBuilder.normalizeChatCompletionsURL(configuration.baseURL) else {
-            throw MouthpieceError.invalidBaseURL(configuration.baseURL)
-        }
-
-        let body = MouthpieceRequestBuilder.ChatCompletionBody(
-            model: configuration.model,
-            messages: [
-                .init(role: "user", content: "Reply with OK only.")
-            ],
-            stream: false,
-            temperature: 0.0,
-            thinking: configuration.disableThinking ? .init(type: "disabled") : nil,
-            maxTokens: 12
-        )
-        let jsonBody = try MouthpieceRequestBuilder.encodeRequestBody(body)
-
-        var request = URLRequest(url: endpointURL)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "POST"
-        request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.httpBody = jsonBody
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try MouthpieceRequestBuilder.encodeRequestBody(body)
+        return request
+    }
 
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw MouthpieceError.emptyResponse
-        }
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            let errBody = String(data: data, encoding: .utf8) ?? HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
-            throw MouthpieceError.httpError(statusCode: httpResponse.statusCode, message: String(errBody.prefix(300)))
-        }
+    func stream(onAccumulatedText: @escaping @Sendable (String) async -> Void,
+                build: @escaping @Sendable (MouthpieceConfiguration) -> MouthpieceRequestBuilder.ChatCompletionBody
+    ) async throws -> String {
+        try await router.route(reset: { await onAccumulatedText("") }) { [self] config, timeout in
+            let request = try request(config, timeout: timeout, body: build(config))
+            let (bytes, response) = try await session.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse else { throw MouthpieceError.emptyResponse }
+            guard (200..<300).contains(http.statusCode) else {
+                throw MouthpieceError.httpError(statusCode: http.statusCode,
+                    message: HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
+            }
 
-        let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
-        var preview = "OK"
-        if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let choices = root["choices"] as? [[String: Any]],
-           let first = choices.first,
-           let message = first["message"] as? [String: Any],
-           let content = message["content"] as? String {
-            preview = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            LLMConnectionPrewarmer.shared.recordActiveTraffic(for: config.baseURL)
+            return try await withTaskCancellationHandler {
+                var accumulated = ""
+                for try await line in bytes.lines {
+                    try Task.checkCancellation()
+                    let parsed = MouthpieceRequestBuilder.parseSSEContentDelta(line: line)
+                    if parsed.isDone { break }
+                    if let delta = parsed.delta {
+                        accumulated += delta
+                        await onAccumulatedText(MouthpieceRequestBuilder.visibleContent(accumulated, streaming: true))
+                    }
+                }
+                let text = MouthpieceRequestBuilder.visibleContent(accumulated).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { throw MouthpieceError.emptyResponse }
+                return text
+            } onCancel: {
+                bytes.task.cancel()
+            }
         }
+    }
 
-        return LLMConnectionTestResult(
-            model: configuration.model,
-            preview: preview,
-            latencyMs: elapsedMs
-        )
+    /// Always test only the selected endpoint, even while the circuit is open.
+    public func testConnection() async throws -> LLMConnectionTestResult {
+        let result = try await DualCloudLLMRouter.withDeadline(router.primaryTimeout) { [self] in
+            let config = router.primary
+            let start = CFAbsoluteTimeGetCurrent()
+            let body = MouthpieceRequestBuilder.body(configuration: config,
+                messages: [.init(role: "user", content: "Reply with OK only.")],
+                stream: false, temperature: 0, maxTokens: 12)
+            let request = try request(config, timeout: router.primaryTimeout, body: body)
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw MouthpieceError.emptyResponse }
+            guard (200..<300).contains(http.statusCode) else {
+                let detail = String(data: data, encoding: .utf8) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+                throw MouthpieceError.httpError(statusCode: http.statusCode, message: String(detail.prefix(300)))
+            }
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = root["choices"] as? [[String: Any]],
+                  let message = choices.first?["message"] as? [String: Any],
+                  let content = message["content"] as? String else { throw MouthpieceError.emptyResponse }
+            let preview = MouthpieceRequestBuilder.visibleContent(content).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !preview.isEmpty else { throw MouthpieceError.emptyResponse }
+            return LLMConnectionTestResult(model: config.model, preview: preview,
+                                            latencyMs: Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
+        }
+        router.breaker.resetIfCurrent(router.primary)
+        return result
     }
 }
