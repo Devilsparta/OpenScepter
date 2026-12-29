@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
+set +x
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="OpenScepter"
-APP_VERSION="${APP_VERSION:-1.6.3}"
+APP_VERSION="${APP_VERSION:-$(cat "$ROOT_DIR/VERSION")}"
 APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-35}"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -14,6 +15,12 @@ SIGNING_KEYCHAIN="${HOME}/Library/Keychains/openscepter-signing.keychain-db"
 KEYCHAIN_PASSWORD="openscepter-local-signing-keychain"
 
 cd "${ROOT_DIR}"
+source scripts/release-signing.sh
+identity=${CODESIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-}}
+unset CODESIGN_IDENTITY APPLE_SIGNING_IDENTITY
+if [[ "${RELEASE_REQUIRE_DEVELOPER_ID:-0}" == 1 ]]; then
+    require_identity "$identity"
+fi
 
 build_via_swiftc_fallback() {
     echo "==> Falling back to direct swiftc compilation with stable CLT SDK..."
@@ -114,10 +121,13 @@ chmod +x "$MACOS_DIR/$APP_NAME"
 
 # Generate AppIcon.icns via CoreGraphics script + iconutil
 echo "==> Generating AppIcon.icns..."
-ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"
+ICON_TMP="$(mktemp -d)"
+trap 'rm -rf "$ICON_TMP"' EXIT
+ICONSET_TMP="$ICON_TMP/AppIcon.iconset"
 swift "${ROOT_DIR}/scripts/generate-icon.swift" "${ICONSET_TMP}"
 iconutil -c icns "${ICONSET_TMP}" -o "${RESOURCES_DIR}/AppIcon.icns"
-rm -rf "$(dirname "${ICONSET_TMP}")"
+rm -rf "$ICON_TMP"
+trap - EXIT
 
 cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -158,8 +168,6 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <string>OpenScepter 需要访问麦克风（优先锁定 WhisPrompt USB 声卡）以采集 16kHz PCM 实时语音用于转写与智能嘴替。</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>当您选择 macOS 原生语音识别作为免 Key 兜底引擎时，OpenScepter 需要访问系统语音识别服务。</string>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>OpenScepter 需要与前台应用协作以读取选区原文并将改写后的文本无损粘贴上屏。</string>
 </dict>
 </plist>
 EOF
@@ -273,13 +281,18 @@ sign_bundle() {
         codesign --force "$@" "$APP_BUNDLE"
 }
 
-if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
-    echo "==> Signing ${APP_BUNDLE} with provided identity: ${CODESIGN_IDENTITY}"
-    sign_bundle --sign "$CODESIGN_IDENTITY"
+if [[ "$identity" == - ]]; then
+    sign_bundle --sign - --timestamp=none
+elif [[ -n "$identity" ]]; then
+    sign_release "$identity" "$HOOK" --options runtime
+    sign_release "$identity" "$APP_BUNDLE" --options runtime \
+        --entitlements "${ROOT_DIR}/scripts/OpenScepter.entitlements"
+    verify_release "$HOOK"
+    verify_release "$APP_BUNDLE" "$ROOT_DIR/scripts/OpenScepter.entitlements"
 else
     CERT_SHA1="$(ensure_persistent_local_signer || true)"
     if [[ -n "${CERT_SHA1}" ]]; then
-        echo "==> Signing ${APP_BUNDLE} with persistent certificate (${SIGNER_NAME}: ${CERT_SHA1})..."
+        echo "==> Signing ${APP_BUNDLE} with persistent certificate (${SIGNER_NAME})..."
         if ! sign_bundle --keychain "$SIGNING_KEYCHAIN" --sign "$CERT_SHA1"; then
             echo "Warning: Persistent certificate signing failed; falling back to ad-hoc signature."
             sign_bundle --sign -
@@ -290,8 +303,7 @@ else
     fi
 fi
 
-echo "==> Verifying code signature & Designated Requirement..."
+echo "==> Verifying code signature..."
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
-codesign -dr - "${APP_BUNDLE}" 2>&1 || true
 
 echo "==> Done! App bundle created at: ${APP_BUNDLE}"

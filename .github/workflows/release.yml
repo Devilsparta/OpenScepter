@@ -1,64 +1,150 @@
 name: Release
-
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. v1.0.0)"
-        required: true
+        description: Optional tag to confirm (select the same tag as the workflow ref)
+        type: string
+        required: false
 
 permissions:
-  contents: write
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build & Publish macOS Release (arm64)
-    runs-on: macos-latest
-
+  build-and-test:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           fetch-depth: 0
-
-      - name: Resolve release metadata
+      - name: Verify release ref and version
         id: meta
-        shell: bash
         env:
-          RAW_TAG: ${{ inputs.tag_name }}
+          REQUESTED_TAG: ${{ inputs.tag_name }}
         run: |
-          VERSION="${RAW_TAG#v}"
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          TAG_NAME="v$VERSION"
-          [[ "$(git rev-parse "refs/tags/$TAG_NAME^{commit}")" == "$GITHUB_SHA" ]]
-          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Resolved TAG_NAME=${TAG_NAME}, VERSION=${VERSION}"
+          set -euo pipefail
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == "v$version" ]] || exit 1
+          [[ -z "$REQUESTED_TAG" || "$REQUESTED_TAG" == "$GITHUB_REF_NAME" ]] || exit 1
+          [[ "$(git rev-parse "refs/tags/v$version^{commit}")" == "$GITHUB_SHA" ]] || exit 1
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: swift test
 
-      - name: Print Swift toolchain version
-        run: |
-          swift --version
-          xcodebuild -version || true
-
-      - name: Run unit tests (quality gate)
-        run: swift test
-
-      - name: Build & package Release DMG / ZIP / SHA256SUMS
+  sign-and-notarize:
+    needs: build-and-test
+    runs-on: macos-15
+    environment: release
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.build-and-test.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare ephemeral signing credentials
         env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APP_VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          SIGN_ID="${APPLE_SIGNING_IDENTITY:-"-"}"
-          CODESIGN_IDENTITY="${SIGN_ID}" ./scripts/bundle-app.sh
-          ./scripts/package-release.sh "${APP_VERSION}"
+          APPLE_NOTARY_API_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: ./scripts/ci-signing.sh setup
+      - name: Build and verify Developer ID signatures
+        env:
+          RELEASE_REQUIRE_DEVELOPER_ID: '1'
+          CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: APP_VERSION="$VERSION" ./scripts/bundle-app.sh
+      - name: Notarize app and disk image, then verify checksums
+        env:
+          RELEASE_REQUIRE_DEVELOPER_ID: '1'
+          NOTARIZE_RELEASE: '1'
+          CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: ./scripts/package-release.sh "$VERSION"
+      - name: Remove signing material before artifact transfer
+        if: always()
+        run: ./scripts/ci-signing.sh cleanup
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ env.VERSION }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          path: |
+            dist/release/OpenScepter-v${{ env.VERSION }}-macos-arm64.dmg
+            dist/release/OpenScepter-v${{ env.VERSION }}-macos-arm64.zip
+            dist/release/SHA256SUMS.txt
 
-      - name: Publish GitHub Release
+  publish:
+    needs: [build-and-test, sign-and-notarize]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build-and-test.outputs.version }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ env.VERSION }}
+          path: ${{ runner.temp }}/release
+      - name: Verify assets, publish once and verify public downloads
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag_name }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          # Never replace published assets or invalidate the Homebrew checksum.
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          name="OpenScepter-v${VERSION}-macos-arm64"
+          assets=("$name.dmg" "$name.zip")
+          files=("${assets[@]}" SHA256SUMS.txt)
+          verify_files() (
+            cd "$1"
+            shopt -s nullglob dotglob
+            entries=(*)
+            [[ ${#entries[@]} == ${#files[@]} ]] || exit 1
+            for f in "${files[@]}"; do
+              [[ -f "$f" && -s "$f" && ! -L "$f" ]] || exit 1
+            done
+            # Check every manifest entry against the allowlist before parsing any paths.
+            shasum -a 256 "${assets[@]}" | cmp - SHA256SUMS.txt
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+          verify_files .
+          [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$GITHUB_SHA" ]] || exit 1
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" dist/release/*.dmg dist/release/*.zip dist/release/SHA256SUMS.txt \
-              --verify-tag --title "OpenScepter $TAG" --generate-notes
+            cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ## 中文
+          适用于 Apple 芯片 Mac，需 macOS 14 或更高版本。应用和磁盘映像均已通过 Apple 公证。
+          打开 DMG，将 OpenScepter 拖入「应用程序」，或解压 ZIP。可用 SHA256SUMS.txt 校验下载文件。
+
+          ## English
+          For Apple silicon Macs running macOS 14 or later. Apple has notarized the app and disk image.
+          Open the DMG and drag OpenScepter into Applications, or extract the ZIP. Verify downloads with SHA256SUMS.txt.
+          NOTES
+            notes=(--notes-file "$RUNNER_TEMP/notes.md")
+            gh release create "$TAG" "${files[@]}" --verify-tag --title "OpenScepter $TAG" "${notes[@]}"
           fi
+          gh release view "$TAG" --json assets,isDraft | jq -e --argjson count "${#files[@]}" '
+            .isDraft == false and (.assets | length == $count and all(.size > 0))'
+          check=$(mktemp -d)
+          trap 'rm -rf "$check"' EXIT
+          gh release download "$TAG" --dir "$check"
+          cmp SHA256SUMS.txt "$check/SHA256SUMS.txt"
+          verify_files "$check"
