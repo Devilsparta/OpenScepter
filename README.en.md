@@ -46,7 +46,7 @@ brew install --cask devilsparta/tap/open-scepter
 1. Open the [latest GitHub release](https://github.com/Devilsparta/OpenScepter/releases/latest) and download `OpenScepter-v*-macos-arm64.dmg` under **Assets**.
 2. Open the disk image, drag `OpenScepter.app` into Applications, and open it from there. If macOS displays a warning, see [installation and Gatekeeper help](docs/USER_GUIDE.en.md#install).
 
-The official v1.6.2 DMG and app are signed with Developer ID Application (`AK9547694P`). Apple has not yet notarized this release.
+Official releases (v1.6.3+) — both DMG and app — are signed with Developer ID Application (`AK9547694P`) and notarized by Apple (with stapled tickets). Verify downloads against [SHA256SUMS.txt](https://github.com/Devilsparta/OpenScepter/releases/latest/download/SHA256SUMS.txt).
 
 ## First-Time Setup
 
@@ -149,9 +149,15 @@ OpenScepter/
 ## Release Highlights & Architecture Details
 
 <details>
-<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.6.2)</strong></summary>
+<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.6.3)</strong></summary>
 
-These notes describe controls as they worked in each release. For current instructions, see the [v1.6.2 user guide](docs/USER_GUIDE.en.md).
+These notes describe controls as they worked in each release. For current instructions, see the [v1.6.3 user guide](docs/USER_GUIDE.en.md).
+
+- **v1.6.3 · Passive approval companion, wheel step debounce, and precise Antigravity switching**
+  - OpenScepter follows each agent’s approval policy and leaves native prompts visible. A pinned card at the bottom right mirrors pending approvals and questions. Click to return to the original session. The card disappears once you respond in the agent’s own interface.
+  - The WhisPrompt wheel debounces repeated steps in the same direction for `180ms`. Focus stops at either end of the three-button row, so an extra notch never wraps around.
+  - OpenScepter matches the `AXURL` of Antigravity sidebar items to switch to the right session even when titles are identical. Relative `app_data_dir` paths now resolve using the original database location.
+  - The version badge in the app shows `v1.6.3` without the internal build number. The official DMG and app are signed with Developer ID and notarized by Apple.
 
 - **v1.6.2 (build 34) · Session status and Agent alerts**
   - Antigravity discovery reads recent changes from SQLite’s write-ahead log (WAL) and uses a preview when a session has no title.

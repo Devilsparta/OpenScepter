@@ -44,7 +44,7 @@ brew install --cask devilsparta/tap/open-scepter
 1. 打开 [GitHub Releases 最新版](https://github.com/Devilsparta/OpenScepter/releases/latest)，在 **Assets** 下下载 `OpenScepter-v*-macos-arm64.dmg`。
 2. 双击打开 `.dmg`，将 `OpenScepter.app` 拖进「应用程序」，再从那里打开。遇到验证或损坏提示，先看[安装与弹窗处理](docs/USER_GUIDE.md#install)。
 
-v1.6.2 官方 DMG 和应用均已使用 Developer ID Application（`AK9547694P`）签名，尚未通过 Apple 公证。
+v1.6.3 及后续官方 DMG 和应用均已通过 Developer ID Application（`AK9547694P`）签名与 Apple 官方公证（已装订票据），可对照 [SHA256SUMS.txt](https://github.com/Devilsparta/OpenScepter/releases/latest/download/SHA256SUMS.txt) 校验安装包。
 
 ## 首次使用配置指南
 
@@ -145,9 +145,15 @@ OpenScepter/
 ## 版本演进与底层架构细节
 
 <details>
-<summary><strong>📜 点击展开完整版本演进与底层技术实现（v0.3 – v1.6.2）</strong></summary>
+<summary><strong>📜 点击展开完整版本演进与底层技术实现（v0.3 – v1.6.3）</strong></summary>
 
-以下记录保留各版本当时的操作方式。当前操作见 [v1.6.2 使用说明](docs/USER_GUIDE.md)。
+以下记录保留各版本当时的操作方式。当前操作见 [v1.6.3 使用说明](docs/USER_GUIDE.md)。
+
+- **v1.6.3 原生审批伴随遥控、权杖滚轮防抖与 Antigravity 精准跳转**
+  - 遵循「顺流而下」原则，不改写各 Agent 的审批策略，也不遮挡原生弹窗。Agent 发出请求后，右下角置顶的伴随卡片会同步显示待处理的审批与提问。点击即可跳回原会话，在原生界面处理后卡片自动消失。
+  - WhisPrompt 权杖滚轮新增 `180ms` 同向步进防抖。焦点移到三个按钮的任一端就会停下，多滚一格也不会绕回另一端。
+  - Antigravity 通过侧边栏的 `AXURL` 区分同名会话，准确跳回目标会话。相对路径 `app_data_dir` 现在以原始数据库的位置为基准解析。
+  - 正式版界面只显示 `v1.6.3`，省去内部构建号。官方 DMG 与应用均已通过 Developer ID 签名与 Apple 公证。
 
 - **v1.6.2（build 34）会话状态与 Agent 提醒**
   - Antigravity 会话列表会读取 SQLite 预写日志（WAL）中的最新变更。会话没有标题时，用预览文字代替。
