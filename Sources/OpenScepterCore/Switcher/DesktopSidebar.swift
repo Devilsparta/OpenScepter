@@ -4,7 +4,7 @@ import Cocoa
 /// trees and stop even if an unresponsive application consumes the scan budget.
 enum DesktopSidebar {
     private static let maxDepth = 28
-    private static let maxNodes = 800
+    private static let maxNodes = 1400
     private static let attributes = [
         kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXURLAttribute,
         kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXIdentifierAttribute,
@@ -46,14 +46,34 @@ enum DesktopSidebar {
             row.statusHint = "running"
             return
         }
-        for label in labels where label != row.urlString && label != row.label {
-            // A title such as "Running" can also be repeated by a child text node.
-            if row.label.isEmpty {
-                row.label = label
-            } else if AgentSessionDiscovery.runningHint(label) {
-                row.statusHint = "running"
+        // Chromium can expose the same content as both a multiline link and separate children.
+        for label in labels {
+            for line in label.split(whereSeparator: \.isNewline) {
+                let token = line.trimmingCharacters(in: .whitespaces)
+                guard !token.isEmpty, token != row.urlString, token != row.label, token != row.hostHint else { continue }
+                if token.contains("://"), URL(string: token, encodingInvalidCharacters: false)?.scheme != nil { continue }
+                if AgentSessionDiscovery.parseSidebarRelativeDate(token) != nil {
+                    if row.timeText.isEmpty { row.timeText = token }
+                } else if row.label.isEmpty {
+                    // "Running" may be the only title, repeated by a child text node.
+                    row.label = token
+                } else if AgentSessionDiscovery.runningHint(token) {
+                    row.statusHint = "running"
+                } else if AgentSessionDiscovery.runningHint(row.label), !looksLikeHost(token) {
+                    // A status node preceded the actual title.
+                    row.statusHint = "running"
+                    row.label = token
+                } else if row.hostHint.isEmpty {
+                    row.hostHint = token
+                }
             }
         }
+    }
+
+    // Disambiguate a title like "Running" followed by a machine name from a status before a title.
+    private static func looksLikeHost(_ token: String) -> Bool {
+        (token.contains("-") || token.hasSuffix(".local")) &&
+            token.allSatisfy { $0.isLetter || $0.isNumber || "-._…".contains($0) }
     }
 
     static func scan(_ platform: AgentPlatform, known: [AgentSessionItem] = []) -> [AgentSessionDiscovery.SidebarRow] {
@@ -88,7 +108,7 @@ enum DesktopSidebar {
                     }
                     if !link.isEmpty, AgentSessionDiscovery.sidebarID(link, platform: platform) != nil {
                         index = rows.count
-                        rows.append((link, "", ""))
+                        rows.append(.init(urlString: link))
                     }
                 }
                 if let index {

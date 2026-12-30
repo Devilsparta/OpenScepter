@@ -2,7 +2,47 @@ import Foundation
 import SQLite3
 
 extension AgentSessionDiscovery {
-    public typealias SidebarRow = (urlString: String, label: String, statusHint: String)
+    public struct SidebarRow: Equatable, Sendable {
+        public let urlString: String
+        public var label: String
+        public var statusHint: String
+        public var timeText: String
+        public var hostHint: String
+
+        public init(urlString: String, label: String = "", statusHint: String = "",
+                    timeText: String = "", hostHint: String = "") {
+            self.urlString = urlString
+            self.label = label
+            self.statusHint = statusHint
+            self.timeText = timeText
+            self.hostHint = hostHint
+        }
+    }
+
+    public static func parseSidebarRelativeDate(_ raw: String, now: Date = Date()) -> Date? {
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let age: TimeInterval
+        switch token {
+        case "now", "just now", "刚刚": return now
+        case "yesterday", "昨天": age = 86_400
+        default:
+            let digits = token.prefix { $0.isASCII && $0.isNumber }
+            guard let count = Int(digits), count <= 10_000 else { return nil }
+            let unit: TimeInterval
+            switch token[digits.endIndex...] {
+            case "s", "sec", "secs", "秒", "秒前": return now.addingTimeInterval(-Double(count))
+            case "m", "min", "mins", "分钟", "分钟前": unit = 60
+            case "h", "hr", "hrs", "小时", "小时前": unit = 3_600
+            case "d", "day", "days", "天", "天前": unit = 86_400
+            case "w", "wk", "wks", "周", "周前": unit = 7 * 86_400
+            case "mo", "mon", "month", "months", "个月", "个月前": unit = 30 * 86_400
+            case "y", "yr", "yrs", "年", "年前": unit = 365 * 86_400
+            default: return nil
+            }
+            age = Double(count) * unit
+        }
+        return Date(timeIntervalSince1970: floor(now.timeIntervalSince1970 / 60) * 60 - age)
+    }
 
     static func runningHint(_ hint: String) -> Bool {
         ["running", "working", "in progress", "processing", "运行中", "进行中", "处理中", "正在运行"]
@@ -26,17 +66,47 @@ extension AgentSessionDiscovery {
         return id
     }
 
-    public static func sidebarSessions(_ rows: [SidebarRow], platform: AgentPlatform) -> [AgentSessionItem] {
+    public static func sidebarSessions(
+        _ rows: [SidebarRow], platform: AgentPlatform,
+        knownTimestamps: [String: Date] = [:], now: Date = Date()
+    ) -> [AgentSessionItem] {
+        let ids = rows.map { sidebarID($0.urlString, platform: platform) }
+        let parsed = rows.enumerated().map { index, row in
+            parseSidebarRelativeDate(row.timeText, now: now)?.addingTimeInterval(-Double(index) * 0.001)
+        }
+        // Use the precise local time when positioning neighbors of a database row.
+        let anchors = rows.indices.compactMap { index -> (index: Int, date: Date)? in
+            guard let id = ids[index], let date = knownTimestamps[id] ?? parsed[index] else { return nil }
+            return (index, date)
+        }
+        var remaining = anchors.makeIterator()
+        var above: (index: Int, date: Date)?
+        var below = remaining.next()
         var seen = Set<String>()
         return rows.enumerated().compactMap { index, row in
+            let modified: Date
+            if let anchor = below, anchor.index == index {
+                modified = parsed[index] ?? anchor.date
+                above = anchor
+                below = remaining.next()
+            } else if let above, let below {
+                let fraction = Double(index - above.index) / Double(below.index - above.index)
+                modified = above.date.addingTimeInterval(below.date.timeIntervalSince(above.date) * fraction)
+            } else if let above {
+                modified = above.date.addingTimeInterval(-1 - Double(index) * 0.001)
+            } else if let below {
+                modified = below.date.addingTimeInterval(1 + Double(below.index - index) * 0.001)
+            } else {
+                // Preserve visual order without claiming a real modification time.
+                modified = Date(timeIntervalSince1970: Double(rows.count - index))
+            }
             let label = row.label.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            guard let id = sidebarID(row.urlString, platform: platform), !label.isEmpty,
+            guard let id = ids[index], !label.isEmpty,
                   seen.insert(id).inserted else { return nil }
             let remote = platform == .antigravity || !row.urlString.contains("/local/")
             return AgentSessionItem(sessionId: id, platform: platform, title: label,
                 source: remote ? "remote-sidebar" : "desktop-sidebar",
-                // Preserve sidebar order without claiming a real modification time.
-                lastModified: Date(timeIntervalSince1970: Double(rows.count - index)),
+                lastModified: modified,
                 isRunning: runningHint(row.statusHint),
                 isRemote: remote, remoteHostLabel: remote ? "远端" : "")
         }

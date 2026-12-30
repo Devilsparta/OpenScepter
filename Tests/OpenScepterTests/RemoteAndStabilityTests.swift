@@ -62,9 +62,12 @@ struct RemoteAndStabilityTests {
                 return []
             }
             let merged = Discovery.discoverAntigravitySessions(dbPath: path) {
-                [("https://hub.test/c/parent", "Changed", "Running"), ("/c/nested", "Hidden", ""),
-                 ("/c/remote?view=1", "  New \n thread ", "运行中"), ("/c/remote", "Duplicate", ""),
-                 ("/c/idle", "running a test", ""), ("/wrong/invalid", "Invalid", "")]
+                [.init(urlString: "https://hub.test/c/parent", label: "Changed", statusHint: "Running"),
+                 .init(urlString: "/c/nested", label: "Hidden"),
+                 .init(urlString: "/c/remote?view=1", label: "  New \n thread ", statusHint: "运行中"),
+                 .init(urlString: "/c/remote", label: "Duplicate"),
+                 .init(urlString: "/c/idle", label: "running a test"),
+                 .init(urlString: "/wrong/invalid", label: "Invalid")]
             }
             #expect(Array(merged.prefix(local.count)) == local)
             #expect(merged.suffix(2).map(\.sessionId) == ["remote", "idle"])
@@ -75,13 +78,124 @@ struct RemoteAndStabilityTests {
         }
     }
 
+    @Test func sidebarRelativeDatesMatchWholeTokens() {
+        let minute = Date(timeIntervalSince1970: 1_800_000_000)
+        let now = minute.addingTimeInterval(37.5)
+        for token in ["now", " Just NOW\n", "刚刚"] {
+            #expect(Discovery.parseSidebarRelativeDate(token, now: now) == now)
+        }
+        for token in ["7s", "7SEC", "7secs", "7秒", "7秒前"] {
+            #expect(Discovery.parseSidebarRelativeDate(token, now: now) == now.addingTimeInterval(-7))
+        }
+        let cases: [(TimeInterval, [String])] = [
+            (0, ["0m"]), (57 * 60, ["57m"]), (600, ["10min", "10mins", "10分钟", "10分钟前"]),
+            (7_200, ["2h", "2hr", "2hrs", "2小时", "2小时前"]), (18_000, [" 5H "]), (64_800, ["18h"]),
+            (86_400, ["yesterday", "昨天", "1d", "1day"]), (259_200, ["3days", "3天", "3天前"]),
+            (432_000, ["5d"]), (14 * 86_400, ["2w", "2wk", "2wks", "2周", "2周前"]),
+            (30 * 86_400, ["1mo", "1mon", "1month", "1months", "1个月", "1个月前"]),
+            (365 * 86_400, ["1y", "1yr", "1yrs", "1年", "1年前"]), (600_000, ["10000m"])
+        ]
+        for (age, tokens) in cases {
+            for token in tokens {
+                #expect(Discovery.parseSidebarRelativeDate(token, now: now) == minute.addingTimeInterval(-age))
+            }
+        }
+        for token in ["AgentCurtain", "v1.6.4", "5h meeting notes", "fix now", "10001m", "-1d", "1.5h", "m", ""] {
+            #expect(Discovery.parseSidebarRelativeDate(token, now: now) == nil)
+        }
+    }
+
+    @Test func sidebarCollectsLinkAndChildLabels() {
+        let title = "AgentCurtain & OpenScepter ..."
+        let host = "whitefish-zhanghao-macbook-pro..."
+        let tokens = [title, "5h", host]
+        let expected = Discovery.SidebarRow(urlString: "/c/demo", label: title, timeText: "5h", hostHint: host)
+        for labels in [tokens, [tokens.joined(separator: "\r\n")]] {
+            var row = Discovery.SidebarRow(urlString: "/c/demo")
+            DesktopSidebar.collectRowContent(role: "AXLink", labels: labels, into: &row)
+            #expect(row == expected)
+        }
+        var children = Discovery.SidebarRow(urlString: "/c/demo")
+        DesktopSidebar.collectRowContent(role: "AXLink", labels: ["/c/demo", "5h"], into: &children)
+        for token in tokens {
+            DesktopSidebar.collectRowContent(role: "AXStaticText", labels: [token], into: &children)
+        }
+        #expect(children == expected)
+
+        var row = Discovery.SidebarRow(urlString: "/c/demo")
+        DesktopSidebar.collectRowContent(role: "AXLink", labels: ["https://hub.test/c/demo", "now\nRunning"], into: &row)
+        DesktopSidebar.collectRowContent(role: "AXStaticText", labels: ["5h meeting notes"], into: &row)
+        #expect(row == .init(urlString: "/c/demo", label: "5h meeting notes", statusHint: "running", timeText: "now"))
+    }
+
+    private let sidebarNow = Date(timeIntervalSince1970: 1_800_000_000)
+    private var datedConversations: String {
+        antigravity + """
+            DELETE FROM conversation_summaries;
+            INSERT INTO conversation_summaries (conversation_id, last_modified_time) VALUES
+                ('local-now', 1800000000), ('local-57m', 1800000000 - 57 * 60),
+                ('local-2h', 1800000000 - 2 * 3600), ('local-5d', 1800000000 - 5 * 86400);
+            """
+    }
+
+    @Test func antigravityMergesLocalAndRemoteByTime() throws {
+        let order = ["local-now", "local-57m", "local-2h", "remote-5h", "remote-18h",
+                     "remote-1d", "remote-2d", "local-5d", "remote-5d"]
+        try withDatabase(datedConversations) { path, _ in
+            let sessions = Discovery.discoverAntigravitySessions(dbPath: path, now: sidebarNow) {
+                let times = ["now", "57m", "2h", "5h", "18h", "1d", "2d", "5d", "5d"]
+                return zip(order, times).map { id, time in
+                    .init(urlString: "/c/" + id, label: id, timeText: time)
+                }
+            }
+            #expect(sessions.allSatisfy { $0.hasKnownTimestamp })
+            #expect(SwitcherViewModel.sortSessions(sessions.reversed()).map(\.sessionId) == order)
+        }
+    }
+
+    @Test func missingTimeInterpolatesBetweenLocalDatabaseRows() throws {
+        try withDatabase(datedConversations) { path, _ in
+            let sessions = Discovery.discoverAntigravitySessions(dbPath: path, now: sidebarNow) {
+                [.init(urlString: "/c/local-2h", label: "Above"),
+                 .init(urlString: "/c/remote", label: "Between"),
+                 .init(urlString: "/c/local-5d", label: "Below")]
+            }
+            let remote = try #require(sessions.first { $0.sessionId == "remote" })
+            #expect(remote.lastModified == sidebarNow.addingTimeInterval(-(7_200 + 432_000) / 2))
+            #expect(SwitcherViewModel.sortSessions(sessions).map(\.sessionId) ==
+                    ["local-now", "local-57m", "local-2h", "remote", "local-5d"])
+        }
+    }
+
+    @Test func sidebarGapsAndEqualBucketsKeepVisualOrderAcrossPolls() {
+        let rows: [Discovery.SidebarRow] = [
+            .init(urlString: "/c/top", label: "Top"),
+            .init(urlString: "/c/start", label: "Start", timeText: "5h"),
+            .init(urlString: "/c/a", label: "A"),
+            .init(urlString: "/c/b", label: "B", timeText: "unknown"),
+            .init(urlString: "/c/z", label: "Z", timeText: "5d"),
+            .init(urlString: "/c/y", label: "Y", timeText: "5d"),
+            .init(urlString: "/c/x", label: "X", timeText: "5d"),
+            .init(urlString: "/c/end", label: "End")
+        ]
+        let first = Discovery.sidebarSessions(rows, platform: .antigravity, now: sidebarNow)
+        let next = Discovery.sidebarSessions(rows, platform: .antigravity, now: sidebarNow.addingTimeInterval(2.5))
+        #expect(first == next)
+        #expect(first.allSatisfy { $0.hasKnownTimestamp })
+        #expect(SwitcherViewModel.sortSessions(first.reversed()).map(\.sessionId) ==
+                ["top", "start", "a", "b", "z", "y", "x", "end"])
+    }
+
     @Test func sidebarStatusRequiresAnIndicatorOrSeparateRunningLabel() {
-        var idle: Discovery.SidebarRow = ("/c/idle", "", "")
-        DesktopSidebar.collectRowContent(role: "AXLink", labels: ["Running"], into: &idle)
+        var idle = Discovery.SidebarRow(urlString: "/c/idle")
+        DesktopSidebar.collectRowContent(role: "AXLink", labels: ["Running\n5h"], into: &idle)
         DesktopSidebar.collectRowContent(role: "AXStaticText", labels: ["Running"], into: &idle)
-        var busy: Discovery.SidebarRow = ("/c/busy", "Busy", "")
+        let host = "whitefish-zhanghao-macbook-pro..."
+        DesktopSidebar.collectRowContent(role: "AXStaticText", labels: [host], into: &idle)
+        #expect(idle == .init(urlString: "/c/idle", label: "Running", timeText: "5h", hostHint: host))
+        var busy = Discovery.SidebarRow(urlString: "/c/busy", label: "Busy")
         DesktopSidebar.collectRowContent(role: "AXProgressIndicator", labels: [], into: &busy)
-        var working: Discovery.SidebarRow = ("/c/working", "Other", "")
+        var working = Discovery.SidebarRow(urlString: "/c/working", label: "Other")
         DesktopSidebar.collectRowContent(role: "AXStaticText", labels: ["运行中"], into: &working)
         let rows = Discovery.sidebarSessions([idle, busy, working], platform: .antigravity)
         #expect(rows.map(\.status) == [.idle, .running, .running])
@@ -91,9 +205,9 @@ struct RemoteAndStabilityTests {
     func sidebarOnlySessionsFollowDatedSessionsInVisualOrder(_ platform: AgentPlatform) {
         let route = platform == .antigravity ? "/c/" : "/threads/"
         let sidebar = Discovery.sidebarSessions([
-            (route + "z", "Running a test", ""),
-            (route + "a", "Second", "Idle"),
-            (route + "m", "Third", "")
+            .init(urlString: route + "z", label: "Running a test"),
+            .init(urlString: route + "a", label: "Second", statusHint: "Idle"),
+            .init(urlString: route + "m", label: "Third")
         ], platform: platform)
         #expect(sidebar.allSatisfy { $0.isRemote && !$0.hasKnownTimestamp && $0.status == .idle })
         let local = AgentSessionItem(sessionId: "local", platform: platform, title: "Last week",
@@ -172,7 +286,8 @@ struct RemoteAndStabilityTests {
             let index = root.appendingPathComponent("index")
             try Data(#"{"id":"local","thread_name":"Local"}"#.utf8).write(to: index)
             let rows = Discovery.discoverCodexSessions(indexPath: index.path, sessionsDir: root.path, globalStateDBPath: path) {
-                [("/threads/two", "Live second", ""), ("/threads/one", "Live first", "")]
+                [.init(urlString: "/threads/two", label: "Live second"),
+                 .init(urlString: "/threads/one", label: "Live first")]
             }
             let two = try #require(rows.first { $0.sessionId == "two" })
             #expect(two.title == "Live second")
@@ -198,8 +313,11 @@ struct RemoteAndStabilityTests {
             let index = root.appendingPathComponent("index")
             try Data(#"{"id":"local","thread_name":"Original"}"#.utf8).write(to: index)
             let rows = Discovery.discoverCodexSessions(indexPath: index.path, sessionsDir: root.path, globalStateDBPath: path) {
-                [("codex://threads/one", "Live title", "running"), ("/threads/new", "Visible", ""),
-                 ("/threads/new", "Duplicate", ""), ("/threads/child", "Hidden", ""), ("/settings", "Settings", "")]
+                [.init(urlString: "codex://threads/one", label: "Live title", statusHint: "running"),
+                 .init(urlString: "/threads/new", label: "Visible"),
+                 .init(urlString: "/threads/new", label: "Duplicate"),
+                 .init(urlString: "/threads/child", label: "Hidden"),
+                 .init(urlString: "/settings", label: "Settings")]
             }
             #expect(rows.map(\.sessionId) == ["one", "local", "three", "two", "new"])
             let local = try #require(rows.first { $0.sessionId == "local" })

@@ -202,13 +202,16 @@ public enum AgentSessionDiscovery {
         dbPath: String = defaultAntigravityDBPath,
         limit: Int = 24,
         includeDesktopSidebar: Bool = true,
+        now: Date = Date(),
         sidebarScan: (() -> [SidebarRow])? = nil
     ) -> [AgentSessionItem] {
         let local = localAntigravitySessions(dbPath: dbPath, limit: limit)
         guard includeDesktopSidebar else { return local }
         let rows = sidebarScan?() ?? DesktopSidebar.scan(.antigravity)
         let ids = Set(local.map(\.sessionId))
-        let extra = sidebarSessions(rows, platform: .antigravity).filter { !ids.contains($0.sessionId) }
+        let known = Dictionary(local.filter(\.hasKnownTimestamp).map { ($0.sessionId, $0.lastModified) }, uniquingKeysWith: max)
+        let extra = sidebarSessions(rows, platform: .antigravity, knownTimestamps: known, now: now)
+            .filter { !ids.contains($0.sessionId) }
         guard !extra.isEmpty else { return local }
         // Older local rows, killed sessions and subagents may be outside the displayed page.
         let existing = storedConversations(extra.map(\.sessionId), dbPath: dbPath)
