@@ -82,6 +82,15 @@ public final class VocabularyMemoryStore: ObservableObject {
     }
 
     public func save() throws {
+        try writeCandidates(candidates)
+    }
+
+    func replaceCandidates(_ updated: [VocabularyCandidate]) throws {
+        try writeCandidates(updated)
+        candidates = updated
+    }
+
+    private func writeCandidates(_ candidates: [VocabularyCandidate]) throws {
         let dir = fileURL.deletingLastPathComponent()
         if !fileManager.fileExists(atPath: dir.path) {
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)

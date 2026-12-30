@@ -21,7 +21,7 @@ public struct LLMProviderPreset: Hashable, Sendable {
     public static let zhipu = Self("智谱", "https://open.bigmodel.cn/api/paas/v4", "glm-4.5-flash")
     public static let deepSeek = Self("DeepSeek", "https://api.deepseek.com", "deepseek-flash")
     public static let custom = Self("自定义", "", "")
-    public static let all = [alibaba, ark, zhipu, deepSeek, custom]
+    public static let all = [deepSeek, alibaba, ark, zhipu, custom]
 }
 
 extension MouthpieceConfiguration {

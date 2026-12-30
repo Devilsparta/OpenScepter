@@ -12,7 +12,7 @@ struct HardwareApprovalTests {
     }
 
     @Test func cleanBadgeAndMigration() throws {
-        #expect(AppVersionInfo.displayBadge == "v1.6.3")
+        #expect(AppVersionInfo.displayBadge == "v1.6.4")
         #expect(AppVersionInfo.badge(from: ["CFBundleShortVersionString": "1.6.3", "CFBundleVersion": "35"]) == "v1.6.3")
         var previous = AppConfig()
         previous.customVocabulary = ["我的词典"]

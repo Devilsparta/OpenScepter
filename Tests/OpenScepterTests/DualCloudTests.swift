@@ -84,7 +84,7 @@ struct DualCloudTests {
         let store = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
         store.config = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
         store.credentials = try JSONDecoder().decode(CredentialsConfig.self, from: Data("{}".utf8))
-        #expect(!store.config.backupLLMEnabled)
+        #expect(store.config.backupLLMEnabled)
         #expect(store.config.backupLLMBaseURL == LLMProviderPreset.alibaba.baseURL)
         #expect(store.config.backupLLMModel == "qwen-flash")
         #expect(store.config.backupLLMDisableThinking)
@@ -107,6 +107,29 @@ struct DualCloudTests {
         #expect(!restored.config.backupLLMDisableThinking)
         #expect(restored.config.llmPrimaryTimeoutSeconds == 9)
         #expect(try !String(contentsOf: store.configFileURL, encoding: .utf8).contains("backupLLMAPIKey"))
+    }
+
+    @Test func backupKeyArmsStandbyUnlessExplicitlyDisabled() throws {
+        var config = AppConfig()
+        var credentials = CredentialsConfig(llmAPIKey: "first")
+        func router() -> DualCloudLLMRouter { .init(config: config, credentials: credentials) }
+
+        #expect(config.backupLLMEnabled)
+        #expect(router().backup == nil)
+        #expect(router().primaryTimeout == 12)
+        credentials.backupLLMAPIKey = "second"
+        #expect(router().backup?.model == "qwen-flash")
+        #expect(router().backup?.baseURL == LLMProviderPreset.alibaba.baseURL)
+        #expect(router().primaryTimeout == 6)
+        config.backupLLMEnabled = false
+        config = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+        #expect(!config.backupLLMEnabled)
+        #expect(router().backup == nil)
+        #expect(router().primaryTimeout == 12)
+        config.backupLLMEnabled = true
+        credentials.backupLLMAPIKey = "  "
+        #expect(router().backup == nil)
+        #expect(router().primaryTimeout == 12)
     }
 
     @Test func endpointAndThinkingStyles() throws {

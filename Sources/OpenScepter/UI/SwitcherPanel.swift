@@ -451,9 +451,9 @@ struct ArcWheelCarouselView: View {
                             Label(session.remoteHostLabel.isEmpty ? "远端" : session.remoteHostLabel, systemImage: "network")
                                 .font(.system(size: 10, weight: .semibold))
                                 .lineLimit(1).frame(maxWidth: 80)
-                                .foregroundStyle(Color.cyan.opacity(0.95))
+                                .foregroundStyle(OSTheme.auraBlue)
                                 .padding(.horizontal, 5).padding(.vertical, 2)
-                                .background(Color.cyan.opacity(0.12), in: Capsule())
+                                .background(OSTheme.auraBlue.opacity(0.11), in: Capsule())
                                 .layoutPriority(1)
                         }
                         let subLabel = session.workspaceName.isEmpty

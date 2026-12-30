@@ -79,7 +79,9 @@ struct HistoryAndVocabPageView: View {
 
                 Spacer()
 
-                if selectedTab != .vocabulary {
+                if selectedTab == .vocabulary {
+                    ProfileTransferButtons(coordinator: coordinator)
+                } else {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 12))

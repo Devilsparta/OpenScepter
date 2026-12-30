@@ -92,6 +92,14 @@ public struct DualCloudLLMRouter: Sendable {
     public let primaryTimeout: TimeInterval
     let breaker: LLMCircuitBreaker
 
+    public init(config: AppConfig, credentials: CredentialsConfig, breaker: LLMCircuitBreaker = LLMCircuitBreaker()) {
+        self.init(
+            primary: .init(config: config, credentials: credentials),
+            backup: config.backupLLMEnabled ? .init(config: config, credentials: credentials, backup: true) : nil,
+            primaryTimeout: config.llmPrimaryTimeoutSeconds, breaker: breaker
+        )
+    }
+
     public init(primary: MouthpieceConfiguration, backup: MouthpieceConfiguration? = nil,
                 primaryTimeout: TimeInterval = 6, breaker: LLMCircuitBreaker = LLMCircuitBreaker()) {
         self.primary = primary

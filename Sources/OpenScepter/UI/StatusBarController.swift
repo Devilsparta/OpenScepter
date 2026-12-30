@@ -7,7 +7,7 @@ enum AppVersionInfo {
 
     static func badge(from info: [String: Any]?) -> String {
         guard let short = info?["CFBundleShortVersionString"] as? String, !short.isEmpty else {
-            return "v1.6.3"
+            return "v1.6.4"
         }
         return "v\(short)"
     }

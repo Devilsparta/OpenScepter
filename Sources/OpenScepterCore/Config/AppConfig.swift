@@ -514,7 +514,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         llmDisableThinking: Bool = true,
         llmPrewarmEnabled: Bool = true,
         llmTemperature: Double = 0.2,
-        backupLLMEnabled: Bool = false,
+        backupLLMEnabled: Bool = true,
         backupLLMBaseURL: String = LLMProviderPreset.alibaba.baseURL,
         backupLLMModel: String = LLMProviderPreset.alibaba.model,
         backupLLMDisableThinking: Bool = true,
@@ -694,8 +694,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.localQwenEndpoint = try c.decodeIfPresent(String.self, forKey: .localQwenEndpoint) ?? d.localQwenEndpoint
         self.localQwenEndpointModel = try c.decodeIfPresent(String.self, forKey: .localQwenEndpointModel) ?? d.localQwenEndpointModel
         self.localQwenPreview = try c.decodeIfPresent(Bool.self, forKey: .localQwenPreview) ?? d.localQwenPreview
-        let decodedVocab = try c.decodeIfPresent([String].self, forKey: .customVocabulary) ?? []
-        self.customVocabulary = decodedVocab.isEmpty ? Self.defaultBuiltInVocabulary : decodedVocab
+        // Legacy profiles predate skills and used [] to request built-in vocabulary.
+        // Modern profiles can intentionally replace the library with an empty one.
+        let decodedVocab = try c.decodeIfPresent([String].self, forKey: .customVocabulary) ?? Self.defaultBuiltInVocabulary
+        self.customVocabulary = decodedVocab.isEmpty && !c.contains(.voiceSkills) ? Self.defaultBuiltInVocabulary : decodedVocab
         self.llmBaseURL = try c.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? d.llmBaseURL
         self.llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? d.llmModel
         let migratedFlash = try c.decodeIfPresent(Bool.self, forKey: .didMigrateV142DeepSeekFlashModel) ?? false
@@ -719,7 +721,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.globalSkillExtraRule = try c.decodeIfPresent(String.self, forKey: .globalSkillExtraRule) ?? d.globalSkillExtraRule
         let decodedMigratedV140 = try c.decodeIfPresent(Bool.self, forKey: .didMigrateV140GlobalAndGentleSkill) ?? false
         var decodedSkills = try c.decodeIfPresent([VoiceSkill].self, forKey: .voiceSkills) ?? []
-        if decodedSkills.isEmpty {
+        if decodedSkills.isEmpty && (!decodedMigratedV140 || !c.contains(.voiceSkills)) {
             decodedSkills = VoiceSkill.defaultPresets
         } else if !decodedMigratedV140,
                   !decodedSkills.contains(where: { $0.presetID == "gentle_partner" || $0.id == "gentle_partner" }),
@@ -979,15 +981,7 @@ public final class ConfigStore: ObservableObject {
                 decoded.setBindings(AppConfig.defaultBindings(for: .wheel), for: .wheel)
                 didMigrate = true
             }
-            if decoded.customVocabulary.isEmpty {
-                decoded.customVocabulary = AppConfig.defaultBuiltInVocabulary
-                didMigrate = true
-            }
             self.config = decoded
-        } else {
-            if self.config.customVocabulary.isEmpty {
-                self.config.customVocabulary = AppConfig.defaultBuiltInVocabulary
-            }
         }
 
         if let data = try? Data(contentsOf: credentialsFileURL),
@@ -1082,16 +1076,18 @@ public final class ConfigStore: ObservableObject {
 
     public func save() throws {
         _ = reconcileASRProviderWithCredentials()
-        try ensureDirectoryExists()
-
+        try writeConfig(config)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try writeRestrictedFile(data: encoder.encode(credentials), to: credentialsFileURL)
+    }
 
-        let configData = try encoder.encode(config)
-        try configData.write(to: configFileURL, options: [.atomic])
-
-        let credData = try encoder.encode(credentials)
-        try writeRestrictedFile(data: credData, to: credentialsFileURL)
+    // Profile imports persist settings without opening or rewriting the credential file.
+    func writeConfig(_ value: AppConfig) throws {
+        try ensureDirectoryExists()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(value).write(to: configFileURL, options: .atomic)
     }
 
     public func saveSilently() {

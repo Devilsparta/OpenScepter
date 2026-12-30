@@ -649,13 +649,7 @@ public final class AppCoordinator: ObservableObject {
     let llmBreaker = LLMCircuitBreaker()
 
     var llmRouter: DualCloudLLMRouter {
-        let cfg = configStore.config
-        let credentials = configStore.credentials
-        return DualCloudLLMRouter(
-            primary: .init(config: cfg, credentials: credentials),
-            backup: cfg.backupLLMEnabled ? .init(config: cfg, credentials: credentials, backup: true) : nil,
-            primaryTimeout: cfg.llmPrimaryTimeoutSeconds, breaker: llmBreaker
-        )
+        DualCloudLLMRouter(config: configStore.config, credentials: configStore.credentials, breaker: llmBreaker)
     }
 
     public func saveConfiguration() {

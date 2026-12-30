@@ -59,6 +59,7 @@ struct HomePageView: View {
 
                 statsRow
                 quickStartAndSandboxCard
+                profileTransferCard
                 openSourceDisclaimerFooter
             }
             .padding(28)
@@ -75,6 +76,27 @@ struct HomePageView: View {
         }
         .onChange(of: defaultSandboxSampleText()) { old, new in
             if sandboxText == old { sandboxText = new }
+        }
+    }
+
+    private var profileTransferCard: some View {
+        PorcelainCard {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.left.arrow.right.circle.fill")
+                    .font(.system(size: 25))
+                    .foregroundStyle(OSTheme.brandOrange)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("配置导出与跨机同步")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+                    Text("一键备份或迁移热词、场景技能、提示词与偏好，自动剔除 API Key 与听写历史")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(OSTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                ProfileTransferButtons(coordinator: coordinator)
+            }
         }
     }
 

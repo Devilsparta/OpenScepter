@@ -24,8 +24,7 @@ struct MouthpiecePageView: View {
                     subtitle: "为听写技能与智能嘴替配置两条云端路径"
                 )
 
-                CloudCard(coordinator: coordinator, store: configStore, backup: false)
-                CloudCard(coordinator: coordinator, store: configStore, backup: true)
+                DualCloudCard(coordinator: coordinator, store: configStore)
                 autoSelectAllWhitelistCard
                 promptCustomizationCard
             }
@@ -256,179 +255,397 @@ struct MouthpiecePageView: View {
 
 }
 
-private struct CloudCard: View {
+private struct DualCloudCard: View {
     let coordinator: AppCoordinator
     @ObservedObject var store: ConfigStore
-    let backup: Bool
-    @State private var testing = false
-    @State private var result: (message: String, success: Bool)?
-    @State private var savedKeys: [String: String] = [:]
 
-    private var url: Binding<String> { backup ? $store.config.backupLLMBaseURL : $store.config.llmBaseURL }
-    private var model: Binding<String> { backup ? $store.config.backupLLMModel : $store.config.llmModel }
-    private var key: Binding<String> { backup ? $store.credentials.backupLLMAPIKey : $store.credentials.llmAPIKey }
-    private var thinking: Binding<Bool> { backup ? $store.config.backupLLMDisableThinking : $store.config.llmDisableThinking }
-    private var backupReady: Bool {
-        store.config.backupLLMEnabled && MouthpieceConfiguration(
-            config: store.config, credentials: store.credentials, backup: true
-        ).isReady
+    private enum Route: String, CaseIterable {
+        case primary = "主云端"
+        case backup = "备用云端"
     }
-    private var preset: LLMProviderPreset {
-        LLMProviderPreset.all.first { $0.baseURL == url.wrappedValue } ?? .custom
+
+    @State private var route = Route.primary
+    @State private var advanced = false
+    @State private var savedKeys: [Route: [String: String]] = [:]
+    @State private var testing: Set<Route> = []
+    @State private var results: [Route: (message: String, success: Bool)] = [:]
+
+    private func configuration(_ path: Route) -> MouthpieceConfiguration {
+        .init(config: store.config, credentials: store.credentials, backup: path == .backup)
+    }
+
+    private func ready(_ path: Route) -> Bool {
+        (path == .primary || store.config.backupLLMEnabled) && configuration(path).isReady
+    }
+
+    private func provider(_ path: Route) -> LLMProviderPreset {
+        let base = configuration(path).baseURL
+        return LLMProviderPreset.all.first { $0.baseURL == base } ?? .custom
+    }
+
+    private var preset: LLMProviderPreset { provider(route) }
+    private var model: Binding<String> {
+        route == .backup ? $store.config.backupLLMModel : $store.config.llmModel
+    }
+    private var thinking: Binding<Bool> {
+        route == .backup ? $store.config.backupLLMDisableThinking : $store.config.llmDisableThinking
+    }
+    private var hasBackupKey: Bool {
+        !store.credentials.backupLLMAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    private var key: Binding<String> {
+        if route == .primary { return $store.credentials.llmAPIKey }
+        return Binding(get: { store.credentials.backupLLMAPIKey }, set: { value in
+            store.credentials.backupLLMAPIKey = value
+            if hasBackupKey { store.config.backupLLMEnabled = true }
+        })
+    }
+
+    // Scope cached keys by both route and exact URL, including hand-edited endpoints.
+    private var url: Binding<String> {
+        let base = route == .backup ? $store.config.backupLLMBaseURL : $store.config.llmBaseURL
+        return Binding(get: { base.wrappedValue }, set: { value in
+            let previous = base.wrappedValue
+            guard previous != value else { return }
+            if !previous.isEmpty { savedKeys[route, default: [:]][previous] = key.wrappedValue }
+            key.wrappedValue = ""
+            base.wrappedValue = value
+            key.wrappedValue = savedKeys[route]?[value] ?? ""
+        })
     }
 
     var body: some View {
-        PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 20) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Image(systemName: backup ? "arrow.triangle.branch" : "sparkles")
-                        .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(OSTheme.mouthpieceGradient, in: RoundedRectangle(cornerRadius: 9))
-                    Text(backup ? "备用云端 · 热备第二条路" : "主云端")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(OSTheme.inkPrimary)
-                    Spacer()
-                    if backup {
-                        breakerBadge
-                        Toggle("启用", isOn: $store.config.backupLLMEnabled)
-                            .onChange(of: store.config.backupLLMEnabled) { coordinator.saveConfiguration() }
+        PorcelainCard(padding: 20) {
+            VStack(alignment: .leading, spacing: 16) {
+                header
+                segments
+                form.id(route)
+                thinkingRow
+                advancedOptions
+                Divider().overlay(OSTheme.cardBorder)
+                footer
+            }
+        }
+        .onChange(of: configuration(.primary)) { results[.primary] = nil }
+        .onChange(of: configuration(.backup)) { results[.backup] = nil }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(OSTheme.mouthpieceGradient, in: RoundedRectangle(cornerRadius: 9))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("云端润色引擎")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(OSTheme.inkPrimary)
+                Text("主路优先，超时自动秒切备路，全挂时原样上屏")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(OSTheme.inkSecondary)
+            }
+            Spacer()
+            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                routeStatus(at: timeline.date)
+            }
+        }
+    }
+
+    @ViewBuilder private func routeStatus(at date: Date) -> some View {
+        if !ready(.primary) {
+            status(ready(.backup) ? "主路待配置 · 备路接管中" : "主路待配置")
+        } else if !ready(.backup) {
+            status(hasBackupKey ? "单云端 · 请检查备路配置" : "单云端 · 填备路 Key 自动开启热备")
+        } else {
+            switch coordinator.llmBreaker.state {
+            case .closed:
+                status("双路热备就绪", text: OSTheme.statusGreenText,
+                       background: OSTheme.statusGreenBg, border: OSTheme.statusGreenBorder)
+            case .halfOpen:
+                status("主路探测中")
+            case .open(let until):
+                let seconds = Int(ceil(until.timeIntervalSince(date)))
+                status(seconds > 0 ? "主路冷却 \(seconds)s · 备路接管中" : "等待下次主路探测",
+                       text: OSTheme.brandOrangeDeep, background: OSTheme.brandOrangeSoftBg,
+                       border: OSTheme.coralButtonBorder, reset: true)
+            }
+        }
+    }
+
+    private func status(_ title: String, text: Color = OSTheme.inkSecondary,
+                        background: Color = OSTheme.cardSubtleBg, border: Color = OSTheme.cardBorder,
+                        reset: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            Circle().frame(width: 6, height: 6)
+            Text(title).monospacedDigit()
+            if reset {
+                Button("重置") { coordinator.llmBreaker.reset() }
+                    .buttonStyle(.plain).fontWeight(.semibold)
+            }
+        }
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(text)
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background(background, in: Capsule())
+        .overlay(Capsule().strokeBorder(border))
+    }
+
+    private var segments: some View {
+        HStack(spacing: 4) {
+            ForEach(Route.allCases, id: \.self) { path in
+                let active = path == route
+                let available = ready(path)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { route = path }
+                } label: {
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(available ? OSTheme.statusGreenText : path == .backup ? OSTheme.auraOrange : OSTheme.inkMuted)
+                            .frame(width: 6, height: 6)
+                        Text("\(path.rawValue) · \(provider(path).name)")
+                        if path == .backup && available {
+                            Text("热备")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(OSTheme.statusGreenText)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(OSTheme.statusGreenBg, in: Capsule())
+                        }
                     }
+                    .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? OSTheme.inkPrimary : OSTheme.inkSecondary)
+                    .frame(maxWidth: .infinity, minHeight: 30)
+                    .background(active ? Color.white : Color.clear, in: Capsule())
+                    .shadow(color: active ? Color.black.opacity(0.06) : .clear, radius: 4, y: 1)
+                    .contentShape(Capsule())
                 }
-                if backup {
-                    Text("主云端超时或连接失败时，本轮自动切换。连续失败两次后，接下来 5 分钟直接走备用云端。")
-                        .foregroundStyle(OSTheme.inkSecondary)
-                }
-                FlowPillWrap(items: LLMProviderPreset.all) { item in
-                    chip(item == .alibaba && backup ? "阿里云百炼（首选）" : item.name, active: item == preset) {
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .background(OSTheme.windowBg, in: Capsule())
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                ForEach(LLMProviderPreset.all, id: \.self) { item in
+                    let recommend = item == .alibaba && route == .backup && item != preset
+                    chip(recommend ? "阿里云百炼（推荐）" : item.name, active: item == preset) {
                         guard item != preset else { return }
-                        // Don't send the old provider's credential to a different endpoint.
-                        savedKeys[url.wrappedValue] = key.wrappedValue
-                        key.wrappedValue = savedKeys[item.baseURL] ?? ""
                         url.wrappedValue = item.baseURL
                         model.wrappedValue = item.model
                         thinking.wrappedValue = item.disableThinking
-                        result = nil
                     }
                 }
-                labeledRow("Base URL") {
-                    PorcelainTextField("OpenAI 兼容接口地址", text: url, isMonospaced: true)
-                }
+            }
+            labeledRow("Base URL") {
+                PorcelainTextField("OpenAI 兼容接口地址", text: url, isMonospaced: true)
+            }
+            VStack(alignment: .leading, spacing: 7) {
                 labeledRow("模型名称") {
                     PorcelainTextField("模型 ID", text: model, isMonospaced: true)
                 }
                 if preset == .alibaba {
-                    FlowPillWrap(items: preset.recommendedModels) { name in
-                        chip(name, active: name == model.wrappedValue) { model.wrappedValue = name }
+                    HStack(spacing: 6) {
+                        ForEach(preset.recommendedModels, id: \.self) { name in
+                            chip(name, active: name == model.wrappedValue, compact: true) {
+                                model.wrappedValue = name
+                            }
+                        }
                     }
-                }
-                labeledRow("API Key") { RevealableSecretField("填写独立的 API Key", text: key) }
-                if backup && preset == .alibaba && key.wrappedValue.isEmpty && !store.credentials.dashscopeAPIKey.isEmpty {
-                    Button("填入已保存的百炼语音 Key") {
-                        key.wrappedValue = store.credentials.dashscopeAPIKey
-                        coordinator.saveConfiguration()
-                    }.buttonStyle(CoralPillButtonStyle())
-                }
-                Toggle("关闭思考模式（自动适配平台）", isOn: thinking)
-                    .onChange(of: thinking.wrappedValue) { coordinator.saveConfiguration() }
-                if !backup { primaryOptions }
-                Divider().overlay(OSTheme.cardBorder)
-                HStack(spacing: 12) {
-                    Button(testing ? "正在测速…" : backup ? "测试备用连接" : "测试主云端连接", action: test)
-                        .buttonStyle(BrandOrangePillButtonStyle())
-                        .disabled(testing)
-                    if let result {
-                        Text(result.message)
-                            .foregroundStyle(result.success ? OSTheme.statusGreenText : Color.red)
-                            .lineLimit(3).help(result.message)
-                    }
-                    Spacer()
-                    Button("保存配置") { coordinator.saveConfiguration() }.buttonStyle(CoralPillButtonStyle())
+                    .padding(.leading, 96)
                 }
             }
-            .toggleStyle(.switch)
-            .tint(OSTheme.brandOrange)
-            .font(.system(size: 12.5, weight: .medium))
-            .onChange(of: MouthpieceConfiguration(config: store.config, credentials: store.credentials, backup: backup)) {
-                result = nil
+            labeledRow("API Key") {
+                RevealableSecretField("填写独立的 API Key", text: key).id(url.wrappedValue)
+                if route == .backup {
+                    if hasBackupKey {
+                        chip("清空备用", active: false) {
+                            savedKeys[.backup] = nil
+                            key.wrappedValue = ""
+                            coordinator.saveConfiguration()
+                        }
+                    } else if preset == .alibaba && !store.credentials.dashscopeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("填入百炼语音 Key") {
+                            key.wrappedValue = store.credentials.dashscopeAPIKey
+                            save()
+                        }
+                        .buttonStyle(CoralPillButtonStyle())
+                        .fixedSize()
+                    }
+                }
             }
         }
     }
 
-    @ViewBuilder private var primaryOptions: some View {
-        labeledRow("主云端超时") {
-            Slider(value: $store.config.llmPrimaryTimeoutSeconds, in: 2...30, step: 1)
-            Text("\(Int(min(30, max(2, store.config.llmPrimaryTimeoutSeconds)))) 秒").monospacedDigit()
-            if !backupReady { Text("当前 12 秒").foregroundStyle(OSTheme.inkSecondary) }
-        }
-        Text("热备就绪后按设定时间切换（默认 6 秒）。单云端与备用请求均为 12 秒。")
-            .foregroundStyle(OSTheme.inkSecondary)
-        Toggle("按键时预热当前云端连接（不消耗 Token）", isOn: $store.config.llmPrewarmEnabled)
-            .onChange(of: store.config.llmPrewarmEnabled) { coordinator.saveConfiguration() }
-        labeledRow("Temperature") {
-            Slider(value: $store.config.llmTemperature, in: 0...1, step: 0.05)
-            Text(String(format: "%.2f", store.config.llmTemperature)).monospacedDigit()
-        }
-    }
-
-    private var breakerBadge: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            HStack {
-                if !store.config.backupLLMEnabled {
-                    Text("未启用")
-                } else if !backupReady {
-                    Text("待配置")
-                } else {
-                    switch coordinator.llmBreaker.state {
-                    case .closed: Text("热备就绪")
-                    case .halfOpen: Text("主云端探测中")
-                    case .open(let until):
-                        let seconds = Int(ceil(until.timeIntervalSince(timeline.date)))
-                        Text(seconds > 0 ? "主云端冷却 \(seconds) 秒" : "待探测主云端")
-                        Button("重置") { coordinator.llmBreaker.reset() }.buttonStyle(.link)
-                    }
-                }
-            }
-            .font(.caption).foregroundStyle(OSTheme.brandOrangeDeep)
-            .padding(.horizontal, 9).padding(.vertical, 4)
-            .background(OSTheme.brandOrangeSoftBg, in: Capsule())
-        }
-    }
-
-    private func chip(_ text: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func chip(_ title: String, active: Bool, compact: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(text).font(.system(size: 12, weight: .medium))
+            Text(title)
+                .font(.system(size: compact ? 11 : 12, weight: .medium))
                 .foregroundStyle(active ? OSTheme.brandOrangeDeep : OSTheme.inkSecondary)
-                .padding(.horizontal, 10).padding(.vertical, 6)
+                .padding(.horizontal, compact ? 8 : 11).padding(.vertical, compact ? 4 : 6)
                 .background(active ? OSTheme.brandOrangeSoftBg : OSTheme.cardSubtleBg, in: Capsule())
                 .overlay(Capsule().strokeBorder(active ? OSTheme.coralButtonBorder : OSTheme.cardBorder))
-        }.buttonStyle(.plain)
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
+    private var thinkingCaption: String {
+        switch MouthpieceRequestBuilder.thinkingDisableStyle(
+            baseURL: url.wrappedValue, model: model.wrappedValue, disableThinking: thinking.wrappedValue
+        ) {
+        case .enableThinkingFalse: return "自动发送 enable_thinking: false，跳过推理链实现低延迟改写"
+        case .thinkingDisabledObject: return "自动发送 thinking: disabled，跳过推理链实现毫秒级改写"
+        case .none: return thinking.wrappedValue ? "未知自定义网关默认不附加非标思考字段，避免 400 报错" : "沿用平台默认设置，不附加思考字段"
+        }
+    }
+
+    private var thinkingRow: some View {
+        let enabled = thinking.wrappedValue
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Image(systemName: "bolt.circle.fill").foregroundStyle(OSTheme.brandOrange)
+                    Text("极速非思考直出（自动适配平台协议）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(OSTheme.inkPrimary)
+                }
+                Text(thinkingCaption)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(OSTheme.inkSecondary)
+            }
+            Spacer()
+            Toggle("", isOn: Binding(get: { thinking.wrappedValue }, set: { value in
+                thinking.wrappedValue = value
+                coordinator.saveConfiguration()
+            }))
+                .labelsHidden().toggleStyle(.switch).tint(OSTheme.brandOrange)
+                .accessibilityLabel("极速非思考直出")
+        }
+        .padding(14)
+        .background(enabled ? OSTheme.brandOrangeSoftBg : OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(enabled ? OSTheme.coralButtonBorder : OSTheme.cardBorder))
+    }
+
+    private var advancedOptions: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) { advanced.toggle() }
+            } label: {
+                HStack {
+                    Text("高级参数 · 超时、预热与温度")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Spacer()
+                    Image(systemName: advanced ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(OSTheme.inkSecondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if advanced {
+                VStack(alignment: .leading, spacing: 12) {
+                    labeledRow("主云端超时") {
+                        Slider(value: $store.config.llmPrimaryTimeoutSeconds, in: 2...30, step: 1)
+                        Text(String(format: "%.0f 秒", store.config.llmPrimaryTimeoutSeconds))
+                            .monospacedDigit().frame(width: 44, alignment: .trailing)
+                    }
+                    Text("双路热备时按设定时间切换（默认 6 秒）。单云端与备路请求均为 12 秒。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(OSTheme.inkSecondary)
+                    HStack {
+                        Text("按键时零成本预热连接（不消耗 Token）")
+                        Spacer()
+                        Toggle("", isOn: $store.config.llmPrewarmEnabled)
+                            .labelsHidden().toggleStyle(.switch)
+                            .accessibilityLabel("按键时预热连接")
+                            .onChange(of: store.config.llmPrewarmEnabled) { coordinator.saveConfiguration() }
+                    }
+                    labeledRow("Temperature") {
+                        Slider(value: $store.config.llmTemperature, in: 0...1, step: 0.05)
+                        Text(String(format: "%.2f", store.config.llmTemperature))
+                            .monospacedDigit().frame(width: 44, alignment: .trailing)
+                    }
+                }
+                .font(.system(size: 12.5))
+                .foregroundStyle(OSTheme.inkPrimary)
+                .tint(OSTheme.brandOrange)
+                .padding(14)
+                .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+    }
+
+    private var footer: some View {
+        let busy = testing.contains(route)
+        return HStack(spacing: 12) {
+            Button(action: test) {
+                HStack(spacing: 7) {
+                    if busy {
+                        ProgressView().controlSize(.small).tint(.white)
+                    } else {
+                        Image(systemName: "paperplane.fill")
+                    }
+                    Text(busy ? "正在测速…" : route == .backup ? "测试备用连接" : "测试主云端连接")
+                }
+            }
+            .buttonStyle(BrandOrangePillButtonStyle())
+            .fixedSize()
+            .disabled(busy)
+            if let result = results[route] {
+                HStack(spacing: 6) {
+                    Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    Text(result.message).lineLimit(1)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(result.success ? OSTheme.statusGreenText : Color.red)
+                .padding(.horizontal, 11).padding(.vertical, 5)
+                .background(result.success ? OSTheme.statusGreenBg : Color.red.opacity(0.08), in: Capsule())
+                .help(result.message)
+            }
+            Spacer()
+            Button("保存配置", action: save).buttonStyle(CoralPillButtonStyle()).fixedSize()
+        }
+    }
+
+    private func save() {
+        if hasBackupKey { store.config.backupLLMEnabled = true }
+        coordinator.saveConfiguration()
     }
 
     private func test() {
-        coordinator.saveConfiguration()
-        testing = true
-        result = nil
-        let config = MouthpieceConfiguration(config: store.config, credentials: store.credentials, backup: backup)
-        let service = backup ? MouthpieceService(configuration: config) : MouthpieceService(router: coordinator.llmRouter)
+        save()
+        let path = route
+        let config = configuration(path)
+        guard config.isReady else {
+            results[path] = ("请检查地址、模型名称和 API Key", false)
+            return
+        }
+        testing.insert(path)
+        results[path] = nil
+        let service = path == .backup ? MouthpieceService(configuration: config) : MouthpieceService(router: coordinator.llmRouter)
         Task { @MainActor in
-            defer { testing = false }
+            defer { testing.remove(path) }
+            let result: (String, Bool)
             do {
                 let response = try await service.testConnection()
-                guard config == MouthpieceConfiguration(config: store.config, credentials: store.credentials, backup: backup) else { return }
                 result = ("\(response.model) · \(response.latencyMs) ms", true)
             } catch {
                 result = (error.localizedDescription, false)
             }
+            if config == configuration(path) { results[path] = result }
         }
     }
 
     private func labeledRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: .center, spacing: 14) {
+        HStack(spacing: 12) {
             Text(label)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(OSTheme.inkSecondary)
-                .frame(width: 94, alignment: .leading)
+                .frame(width: 84, alignment: .leading)
             content()
         }
     }
