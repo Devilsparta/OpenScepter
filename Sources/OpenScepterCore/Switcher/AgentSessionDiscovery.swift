@@ -88,12 +88,22 @@ public struct AgentSessionItem: Identifiable, Equatable, Sendable {
 
     public var isFinished: Bool { status == .completed || status == .interrupted || status == .idle }
     public var isWaitingForInput: Bool { status == .waitingForInput }
+    public var hasKnownTimestamp: Bool { lastModified.timeIntervalSince1970 >= 946_684_800 }
 
     static func switcherOrder(_ lhs: Self, _ rhs: Self) -> Bool {
         if lhs.status.sortTier != rhs.status.sortTier {
             return lhs.status.sortTier < rhs.status.sortTier
         }
-        return lhs.lastModified > rhs.lastModified
+        if !lhs.isFinished && lhs.isRemote != rhs.isRemote {
+            return !lhs.isRemote
+        }
+        if lhs.hasKnownTimestamp != rhs.hasKnownTimestamp {
+            return lhs.hasKnownTimestamp
+        }
+        if lhs.lastModified != rhs.lastModified {
+            return lhs.lastModified > rhs.lastModified
+        }
+        return !lhs.isRemote && rhs.isRemote
     }
 
     public init(

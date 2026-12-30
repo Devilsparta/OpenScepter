@@ -75,6 +75,58 @@ struct RemoteAndStabilityTests {
         }
     }
 
+    @Test func sidebarStatusRequiresAnIndicatorOrSeparateRunningLabel() {
+        var idle: Discovery.SidebarRow = ("/c/idle", "", "")
+        DesktopSidebar.collectRowContent(role: "AXLink", labels: ["Running"], into: &idle)
+        DesktopSidebar.collectRowContent(role: "AXStaticText", labels: ["Running"], into: &idle)
+        var busy: Discovery.SidebarRow = ("/c/busy", "Busy", "")
+        DesktopSidebar.collectRowContent(role: "AXProgressIndicator", labels: [], into: &busy)
+        var working: Discovery.SidebarRow = ("/c/working", "Other", "")
+        DesktopSidebar.collectRowContent(role: "AXStaticText", labels: ["运行中"], into: &working)
+        let rows = Discovery.sidebarSessions([idle, busy, working], platform: .antigravity)
+        #expect(rows.map(\.status) == [.idle, .running, .running])
+    }
+
+    @Test(arguments: [AgentPlatform.antigravity, .codex])
+    func sidebarOnlySessionsFollowDatedSessionsInVisualOrder(_ platform: AgentPlatform) {
+        let route = platform == .antigravity ? "/c/" : "/threads/"
+        let sidebar = Discovery.sidebarSessions([
+            (route + "z", "Running a test", ""),
+            (route + "a", "Second", "Idle"),
+            (route + "m", "Third", "")
+        ], platform: platform)
+        #expect(sidebar.allSatisfy { $0.isRemote && !$0.hasKnownTimestamp && $0.status == .idle })
+        let local = AgentSessionItem(sessionId: "local", platform: platform, title: "Last week",
+            lastModified: Date().addingTimeInterval(-7 * 86_400))
+        let sorted = SwitcherViewModel.sortSessions(Array(sidebar.reversed()) + [local])
+        #expect(sorted.map(\.sessionId) == ["local", "z", "a", "m"])
+    }
+
+    @Test func idleSessionsPreferLocalOnTimestampTies() {
+        let date = Date(timeIntervalSince1970: 946_684_800)
+        let local = AgentSessionItem(sessionId: "local", platform: .codex, title: "Local", lastModified: date)
+        let remote = AgentSessionItem(sessionId: "remote", platform: .codex, title: "Remote", lastModified: date, isRemote: true)
+        let unknown = AgentSessionItem(sessionId: "unknown", platform: .codex, title: "Unknown",
+            lastModified: Date(timeIntervalSince1970: 0))
+        #expect(local.hasKnownTimestamp)
+        #expect(!unknown.hasKnownTimestamp)
+        #expect(SwitcherViewModel.sortSessions([unknown, remote, local]) == [local, remote, unknown])
+    }
+
+    @Test func activeSessionsPreferLocalWithinEachStatusTier() {
+        func item(_ id: String, _ status: AgentSessionStatus, remote: Bool) -> AgentSessionItem {
+            AgentSessionItem(sessionId: id, platform: .codex, title: id,
+                lastModified: Date(timeIntervalSince1970: remote ? 1_800_000_000 : 1_700_000_000),
+                status: status, isRemote: remote)
+        }
+        let rows = [
+            item("remote-wait", .waitingForInput, remote: true), item("local-wait", .waitingForInput, remote: false),
+            item("remote-run", .running, remote: true), item("local-run", .running, remote: false)
+        ]
+        let sorted = SwitcherViewModel.sortSessions(rows)
+        #expect(sorted.map(\.sessionId) == ["local-run", "remote-run", "local-wait", "remote-wait"])
+    }
+
     private let settings = #"""
         CREATE TABLE settings(scope TEXT, key TEXT, value TEXT);
         INSERT INTO settings (key, value) VALUES
@@ -112,6 +164,21 @@ struct RemoteAndStabilityTests {
             let other = try #require(rows.first { $0.sessionId == "three" })
             #expect(other.lastModified == Date(timeIntervalSince1970: 1794231172.947))
             #expect(other.remoteHostLabel == "远端")
+        }
+    }
+
+    @Test func codexSidebarMergePreservesSQLiteRecency() throws {
+        try withDatabase(settings) { path, root in
+            let index = root.appendingPathComponent("index")
+            try Data(#"{"id":"local","thread_name":"Local"}"#.utf8).write(to: index)
+            let rows = Discovery.discoverCodexSessions(indexPath: index.path, sessionsDir: root.path, globalStateDBPath: path) {
+                [("/threads/two", "Live second", ""), ("/threads/one", "Live first", "")]
+            }
+            let two = try #require(rows.first { $0.sessionId == "two" })
+            #expect(two.title == "Live second")
+            #expect(two.isRemote && two.hasKnownTimestamp)
+            #expect(two.lastModified == Date(timeIntervalSince1970: 1_794_231_171))
+            #expect(SwitcherViewModel.sortSessions(rows.reversed()).map(\.sessionId) == ["one", "local", "three", "two"])
         }
     }
 

@@ -41,6 +41,21 @@ enum DesktopSidebar {
         }
     }
 
+    static func collectRowContent(role: String, labels: [String], into row: inout AgentSessionDiscovery.SidebarRow) {
+        if role == "AXProgressIndicator" {
+            row.statusHint = "running"
+            return
+        }
+        for label in labels where label != row.urlString && label != row.label {
+            // A title such as "Running" can also be repeated by a child text node.
+            if row.label.isEmpty {
+                row.label = label
+            } else if AgentSessionDiscovery.runningHint(label) {
+                row.statusHint = "running"
+            }
+        }
+    }
+
     static func scan(_ platform: AgentPlatform, known: [AgentSessionItem] = []) -> [AgentSessionDiscovery.SidebarRow] {
         let bundle = platform == .codex ? "com.openai.codex" : "com.google.antigravity"
         guard AXIsProcessTrusted(), let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
@@ -77,14 +92,7 @@ enum DesktopSidebar {
                     }
                 }
                 if let index {
-                    if node.role == "AXProgressIndicator" { rows[index].statusHint = "running" }
-                    for label in node.labels {
-                        if AgentSessionDiscovery.runningHint(label) {
-                            rows[index].statusHint = label
-                        } else if rows[index].label.isEmpty && label != rows[index].urlString {
-                            rows[index].label = label
-                        }
-                    }
+                    collectRowContent(role: node.role, labels: node.labels, into: &rows[index])
                 }
                 for child in node.children.prefix(160) {
                     guard visited < maxNodes, ContinuousClock.now < deadline else { break }

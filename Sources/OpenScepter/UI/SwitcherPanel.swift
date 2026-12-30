@@ -464,15 +464,17 @@ struct ArcWheelCarouselView: View {
                             .foregroundStyle(Color.white.opacity(0.56 + 0.14 * focusWeight))
                             .lineLimit(1)
 
-                        Text("·")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(Color.white.opacity(0.35))
+                        if session.hasKnownTimestamp {
+                            Text("·")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Color.white.opacity(0.35))
 
-                        Text(relativeTimeString(from: session.lastModified))
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.48 + 0.12 * focusWeight))
-                            .lineLimit(1)
-                            .fixedSize()
+                            Text(relativeTimeString(from: session.lastModified))
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Color.white.opacity(0.48 + 0.12 * focusWeight))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

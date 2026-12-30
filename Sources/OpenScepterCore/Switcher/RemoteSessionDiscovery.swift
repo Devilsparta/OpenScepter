@@ -28,13 +28,16 @@ extension AgentSessionDiscovery {
 
     public static func sidebarSessions(_ rows: [SidebarRow], platform: AgentPlatform) -> [AgentSessionItem] {
         var seen = Set<String>()
-        return rows.compactMap { row in
+        return rows.enumerated().compactMap { index, row in
             let label = row.label.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             guard let id = sidebarID(row.urlString, platform: platform), !label.isEmpty,
                   seen.insert(id).inserted else { return nil }
             let remote = platform == .antigravity || !row.urlString.contains("/local/")
             return AgentSessionItem(sessionId: id, platform: platform, title: label,
-                source: remote ? "remote-sidebar" : "desktop-sidebar", isRunning: runningHint(row.statusHint),
+                source: remote ? "remote-sidebar" : "desktop-sidebar",
+                // Preserve sidebar order without claiming a real modification time.
+                lastModified: Date(timeIntervalSince1970: Double(rows.count - index)),
+                isRunning: runningHint(row.statusHint),
                 isRemote: remote, remoteHostLabel: remote ? "远端" : "")
         }
     }
