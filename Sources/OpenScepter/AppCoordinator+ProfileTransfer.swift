@@ -76,14 +76,14 @@ extension AppCoordinator {
                 : "共 \(summary.totalVocabularyCount) 条热词"
             showProfileMessage(mode == .merge ? "已智能合并" : "已完整覆盖", """
             \(words)、同步 \(summary.mergedSkillCount) 个场景技能、导入 \(summary.addedCandidateCount) 条待确认词条。
-            API Key 与听写历史保持不变。
+            已保留本机 API Key 与听写历史。云端地址变更后，仅使用该地址已保存的 Key。
             """)
         } catch {
             showProfileMessage("导入失败", error.localizedDescription, failed: true)
         }
     }
 
-    // Never silently redirect an existing credential to an endpoint supplied by a file.
+    // LLM keys are scoped to the destination URL. Speech keys still follow the provider.
     private func confirmEndpointChanges(_ incoming: PortableConfig) -> Bool {
         let current = configStore.config
         let keys = configStore.credentials
@@ -91,8 +91,6 @@ extension AppCoordinator {
         func check(_ title: String, _ old: String, _ new: String, hasKey: Bool) {
             if hasKey && old != new { changes.append("\(title) → \(new)") }
         }
-        check("主云端", current.llmBaseURL, incoming.llmBaseURL, hasKey: !keys.llmAPIKey.isEmpty)
-        check("备用云端", current.backupLLMBaseURL, incoming.backupLLMBaseURL, hasKey: !keys.backupLLMAPIKey.isEmpty)
         check("百炼语音", current.dashscopeEndpoint, incoming.dashscopeEndpoint, hasKey: !keys.dashscopeAPIKey.isEmpty)
         check("火山语音", current.volcengineEndpoint, incoming.volcengineEndpoint,
               hasKey: !keys.volcengineAppKey.isEmpty || !keys.volcengineAccessKey.isEmpty)
@@ -101,7 +99,7 @@ extension AppCoordinator {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "允许新地址使用本机密钥？"
-        alert.informativeText = "导入后，以下服务将向新地址发送已保存的密钥。请确认地址可信。\n\n" + changes.joined(separator: "\n")
+        alert.informativeText = "导入后，以下语音服务将向新地址发送已保存的密钥。请确认地址可信。\n\n" + changes.joined(separator: "\n")
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "信任并导入")
         return alert.runModal() == .alertSecondButtonReturn

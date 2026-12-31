@@ -34,7 +34,7 @@ struct ProfileTransferTests {
         ], appVersion: version)
         try Service.checkForSavedKeys(in: data, credentials: credentials)
         let json = String(decoding: data, as: UTF8.self)
-        for forbidden in ["llmAPIKey", "backupLLMAPIKey", "dashscopeAPIKey", "volcengineAppKey",
+        for forbidden in ["llmAPIKeysByBaseURL", "llmAPIKey", "backupLLMAPIKey", "dashscopeAPIKey", "volcengineAppKey",
                           "volcengineAccessKey", "localASRKey", "credentials", "history.json", "fixture-",
                           "private-", "keyboardInput", "buttonBindings", "selectedMicrophoneUID",
                           "preferredMicrophoneKeyword", "sampleInstruction", "localQwenEndpoint"] {
@@ -148,6 +148,7 @@ struct ProfileTransferTests {
         store.config.customVocabulary = ["local"]
         store.credentials = credentials
         try store.save()
+        let archived = store.credentials
         let historyURL = root.appendingPathComponent("history.json")
         let history = Data("private-history".utf8)
         try history.write(to: historyURL)
@@ -156,13 +157,83 @@ struct ProfileTransferTests {
         let suggestion = candidate("pending")
         let incoming = try package(AppConfig(customVocabulary: ["remote"]), [suggestion])
         _ = try Service.importProfile(incoming, mode: mode, into: store, memory: memory)
-        #expect(store.credentials == credentials)
+        #expect(store.credentials == archived)
         #expect(try Data(contentsOf: store.credentialsFileURL) == original)
         #expect(try Data(contentsOf: historyURL) == history)
         #expect(VocabularyMemoryStore(baseDirectory: root).pendingCandidates == [suggestion])
         let loaded = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
         #expect(loaded.config.customVocabulary == (mode == .merge ? ["local", "remote"] : ["remote"]))
-        #expect(loaded.credentials == credentials)
+        #expect(loaded.credentials == archived)
+    }
+
+    @Test(arguments: [ProfileImportMode.merge, .replace])
+    func importArchivesBothRoutesAndRestoresOnlyMatchingKeys(mode: ProfileImportMode) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        let memory = VocabularyMemoryStore(baseDirectory: root)
+        let old = store.config
+        store.credentials = credentials
+        var incoming = old
+        incoming.llmBaseURL = "https://unknown.test/Primary"
+        incoming.backupLLMBaseURL = "https://unknown.test/Backup"
+        _ = try Service.importProfile(package(incoming), mode: mode, into: store, memory: memory)
+        #expect(store.credentials.llmAPIKey.isEmpty && store.credentials.backupLLMAPIKey.isEmpty)
+        #expect(DualCloudLLMRouter(config: store.config, credentials: store.credentials).backup == nil)
+        #expect(store.credentials.storedLLMAPIKey(forBaseURL: old.llmBaseURL) == credentials.llmAPIKey)
+        #expect(store.credentials.storedLLMAPIKey(forBaseURL: old.backupLLMBaseURL) == credentials.backupLLMAPIKey)
+        #expect(store.credentials.storedLLMAPIKey(forBaseURL: incoming.llmBaseURL) == nil)
+        #expect(store.credentials.storedLLMAPIKey(forBaseURL: incoming.backupLLMBaseURL) == nil)
+        let restarted = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        #expect(restarted.credentials == store.credentials)
+        #expect(restarted.config.llmBaseURL == incoming.llmBaseURL)
+        #expect(restarted.config.backupLLMBaseURL == incoming.backupLLMBaseURL)
+
+        incoming.llmBaseURL = old.backupLLMBaseURL + "///"
+        incoming.backupLLMBaseURL = old.llmBaseURL.uppercased()
+        _ = try Service.importProfile(package(incoming), mode: mode, into: restarted, memory: memory)
+        #expect(restarted.credentials.llmAPIKey == credentials.backupLLMAPIKey)
+        #expect(restarted.credentials.backupLLMAPIKey == credentials.llmAPIKey)
+        #expect(restarted.credentials.dashscopeAPIKey == credentials.dashscopeAPIKey)
+        let restored = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        #expect(restored.credentials == restarted.credentials)
+        #expect(restored.config.llmBaseURL == incoming.llmBaseURL)
+        #expect(restored.config.backupLLMBaseURL == incoming.backupLLMBaseURL)
+    }
+
+    @Test func equivalentURLsDoNotReactivateDisabledBackup() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        store.credentials = credentials
+        store.disableBackupLLM()
+        var incoming = store.config
+        incoming.backupLLMBaseURL += "///"
+        _ = try Service.importProfile(package(incoming), mode: .merge, into: store, memory: VocabularyMemoryStore(baseDirectory: root))
+        #expect(store.credentials.backupLLMAPIKey.isEmpty && !store.config.backupLLMEnabled)
+        #expect(store.credentials.storedLLMAPIKey(forBaseURL: incoming.backupLLMBaseURL) == credentials.backupLLMAPIKey)
+    }
+
+    @Test func failedCredentialPersistenceRollsBackSettingsAndInbox() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        let memory = VocabularyMemoryStore(baseDirectory: root)
+        let kept = candidate("keep")
+        try memory.replaceCandidates([kept])
+        try store.save()
+        let original = store.config
+        let bytes = try Data(contentsOf: store.configFileURL)
+        store.credentials = credentials
+        try FileManager.default.createDirectory(at: store.credentialsFileURL, withIntermediateDirectories: true)
+        let incoming = try package(AppConfig(llmBaseURL: "https://new.test"), [candidate("new")])
+        #expect(throws: (any Error).self) {
+            try Service.importProfile(incoming, mode: .replace, into: store, memory: memory)
+        }
+        #expect(store.config == original && store.credentials == credentials)
+        #expect(try Data(contentsOf: store.configFileURL) == bytes)
+        #expect(memory.pendingCandidates == [kept])
+        #expect(VocabularyMemoryStore(baseDirectory: root).pendingCandidates == [kept])
     }
 
     @Test func explicitEmptyReplacementSurvivesReload() throws {
@@ -230,5 +301,18 @@ struct ProfileTransferTests {
         config.prompts.generateSystemPrompt = "copied \(credentials.dashscopeAPIKey)"
         let data = try Service.exportData(config: config, candidates: [], appVersion: version)
         #expect(throws: (any Error).self) { try Service.checkForSavedKeys(in: data, credentials: credentials) }
+    }
+
+    @Test func exportRejectsVaultFieldAndInactiveKeysInFreeText() throws {
+        #expect(throws: (any Error).self) { try package(AppConfig(customVocabulary: ["llmAPIKeysByBaseURL"])) }
+        var saved = credentials
+        saved.storeLLMAPIKey("fixture-archived", forBaseURL: "https://old.test")
+        saved.storeLLMAPIKey("fixture-escaped\"/value", forBaseURL: "https://old.test/V2")
+        let clean = try Service.exportData(config: AppConfig(), candidates: [], appVersion: version)
+        try Service.checkForSavedKeys(in: clean, credentials: saved)
+        for value in saved.llmAPIKeysByBaseURL.values {
+            let data = try Service.exportData(config: AppConfig(), candidates: [candidate("copied \(value)")], appVersion: version)
+            #expect(throws: (any Error).self) { try Service.checkForSavedKeys(in: data, credentials: saved) }
+        }
     }
 }

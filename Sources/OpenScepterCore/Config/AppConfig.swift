@@ -882,6 +882,7 @@ public struct CredentialsConfig: Codable, Equatable, Sendable {
     public var volcengineAccessKey: String
     public var llmAPIKey: String
     public var backupLLMAPIKey: String
+    public var llmAPIKeysByBaseURL: [String: String]
     public var dashscopeAPIKey: String
     public var localASRKey: String
 
@@ -890,6 +891,7 @@ public struct CredentialsConfig: Codable, Equatable, Sendable {
         volcengineAccessKey: String = "",
         llmAPIKey: String = "",
         backupLLMAPIKey: String = "",
+        llmAPIKeysByBaseURL: [String: String] = [:],
         dashscopeAPIKey: String = "",
         localASRKey: String = ""
     ) {
@@ -897,6 +899,7 @@ public struct CredentialsConfig: Codable, Equatable, Sendable {
         self.volcengineAccessKey = volcengineAccessKey
         self.llmAPIKey = llmAPIKey
         self.backupLLMAPIKey = backupLLMAPIKey
+        self.llmAPIKeysByBaseURL = llmAPIKeysByBaseURL
         self.dashscopeAPIKey = dashscopeAPIKey
         self.localASRKey = localASRKey
     }
@@ -911,6 +914,51 @@ public struct CredentialsConfig: Codable, Equatable, Sendable {
             dashscopeAPIKey: try values.decodeIfPresent(String.self, forKey: .dashscopeAPIKey) ?? "",
             localASRKey: try values.decodeIfPresent(String.self, forKey: .localASRKey) ?? ""
         )
+        let saved = try values.decodeIfPresent([String: String].self, forKey: .llmAPIKeysByBaseURL) ?? [:]
+        for (raw, value) in saved {
+            let normalized = Self.normalizedBaseURLKey(raw)
+            let key = normalized.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : normalized
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !trimmed.isEmpty else { continue }
+            // Prefer a canonical entry if a legacy spelling maps to the same URL.
+            if raw == key || llmAPIKeysByBaseURL[key] == nil {
+                llmAPIKeysByBaseURL[key] = trimmed
+            }
+        }
+    }
+
+    public static func normalizedBaseURLKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var url = URLComponents(string: trimmed),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+              (1...65535).contains(url.port ?? 443) else { return "" }
+        url.scheme = scheme
+        url.host = host.lowercased()
+        var path = url.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+        url.percentEncodedPath = path
+        return url.string ?? ""
+    }
+
+    public mutating func storeLLMAPIKey(_ apiKey: String, forBaseURL baseURL: String) {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = Self.normalizedBaseURLKey(baseURL)
+        guard !key.isEmpty else { return }
+        llmAPIKeysByBaseURL[key] = trimmed
+    }
+
+    public func storedLLMAPIKey(forBaseURL baseURL: String) -> String? {
+        let key = Self.normalizedBaseURLKey(baseURL)
+        guard !key.isEmpty, let value = llmAPIKeysByBaseURL[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    public mutating func archiveCurrentLLMKeys(config: AppConfig) {
+        storeLLMAPIKey(llmAPIKey, forBaseURL: config.llmBaseURL)
+        storeLLMAPIKey(backupLLMAPIKey, forBaseURL: config.backupLLMBaseURL)
     }
 }
 
@@ -987,6 +1035,10 @@ public final class ConfigStore: ObservableObject {
         if let data = try? Data(contentsOf: credentialsFileURL),
            let decoded = try? decoder.decode(CredentialsConfig.self, from: data) {
             self.credentials = decoded
+            credentials.archiveCurrentLLMKeys(config: config)
+            if credentials.llmAPIKeysByBaseURL != decoded.llmAPIKeysByBaseURL {
+                try? writeCredentials(credentials)
+            }
         }
 
         // Auto-import approved entries from official WhisPrompt personal vocabulary (read-only, deduplicated).
@@ -1076,18 +1128,55 @@ public final class ConfigStore: ObservableObject {
 
     public func save() throws {
         _ = reconcileASRProviderWithCredentials()
-        try writeConfig(config)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try writeRestrictedFile(data: encoder.encode(credentials), to: credentialsFileURL)
+        let archived = try writeConfigAndCredentials(config, credentials)
+        if credentials != archived { credentials = archived }
     }
 
-    // Profile imports persist settings without opening or rewriting the credential file.
-    func writeConfig(_ value: AppConfig) throws {
+    // Return the exact credentials to publish only after both writes succeed.
+    func writeConfigAndCredentials(_ config: AppConfig, _ credentials: CredentialsConfig) throws -> CredentialsConfig {
         try ensureDirectoryExists()
+        var archived = credentials
+        archived.archiveCurrentLLMKeys(config: config)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(value).write(to: configFileURL, options: .atomic)
+        // A hard link keeps the previous settings available for rollback even on a full disk.
+        let previous = baseDirectory.appendingPathComponent(".config.json.rollback.\(UUID().uuidString)")
+        let hadConfig = fileManager.fileExists(atPath: configFileURL.path)
+        if hadConfig && link(configFileURL.path, previous.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var keepPrevious = false
+        defer { if hadConfig && !keepPrevious { try? fileManager.removeItem(at: previous) } }
+        try encoder.encode(config).write(to: configFileURL, options: .atomic)
+        do {
+            try writeCredentials(archived)
+            return archived
+        } catch {
+            if hadConfig {
+                keepPrevious = true
+                try atomicRename(previous, to: configFileURL)
+            } else {
+                try fileManager.removeItem(at: configFileURL)
+            }
+            throw error
+        }
+    }
+
+    private func writeCredentials(_ value: CredentialsConfig) throws {
+        if fileManager.fileExists(atPath: credentialsFileURL.path) {
+            // Never overwrite unreadable credentials with defaults after a failed load.
+            let data = try Data(contentsOf: credentialsFileURL)
+            let existing = try JSONDecoder().decode(CredentialsConfig.self, from: data)
+            if existing == value {
+                try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credentialsFileURL.path)
+                return
+            }
+        } else if value == CredentialsConfig() {
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try writeRestrictedFile(data: encoder.encode(value), to: credentialsFileURL)
     }
 
     public func saveSilently() {
@@ -1112,9 +1201,10 @@ public final class ConfigStore: ObservableObject {
     }
 
     private func writeRestrictedFile(data: Data, to url: URL) throws {
-        // Create or atomically replace, then enforce 0600 permissions.
+        // Set permissions before the atomic rename so a failure leaves the old file intact.
         let tempURL = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+        defer { try? fileManager.removeItem(at: tempURL) }
         let created = fileManager.createFile(
             atPath: tempURL.path,
             contents: data,
@@ -1131,14 +1221,12 @@ public final class ConfigStore: ObservableObject {
             [.posixPermissions: NSNumber(value: Int16(0o600))],
             ofItemAtPath: tempURL.path
         )
-        if fileManager.fileExists(atPath: url.path) {
-            _ = try fileManager.replaceItemAt(url, withItemAt: tempURL)
-        } else {
-            try fileManager.moveItem(at: tempURL, to: url)
+        try atomicRename(tempURL, to: url)
+    }
+
+    private func atomicRename(_ source: URL, to destination: URL) throws {
+        guard rename(source.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        try fileManager.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o600))],
-            ofItemAtPath: url.path
-        )
     }
 }

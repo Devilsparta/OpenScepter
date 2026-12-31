@@ -226,7 +226,7 @@ public enum ProfileTransferService {
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(package)
         // Also reject literal credential field names pasted into free-form text.
-        let reserved = ["llmAPIKey", "backupLLMAPIKey", "dashscopeAPIKey", "volcengineAppKey",
+        let reserved = ["llmAPIKeysByBaseURL", "llmAPIKey", "backupLLMAPIKey", "dashscopeAPIKey", "volcengineAppKey",
                         "volcengineAccessKey", "localASRKey"]
         guard !reserved.contains(where: { data.range(of: Data($0.utf8)) != nil }) else {
             throw ProfileTransferError.sensitiveData
@@ -238,6 +238,7 @@ public enum ProfileTransferService {
     public static func checkForSavedKeys(in data: Data, credentials: CredentialsConfig) throws {
         let keys = [credentials.llmAPIKey, credentials.backupLLMAPIKey, credentials.dashscopeAPIKey,
                     credentials.volcengineAppKey, credentials.volcengineAccessKey, credentials.localASRKey]
+            + credentials.llmAPIKeysByBaseURL.values
         for key in keys {
             let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
@@ -326,18 +327,29 @@ public enum ProfileTransferService {
         _ package: OpenScepterProfilePackage, mode: ProfileImportMode,
         into store: ConfigStore, memory: VocabularyMemoryStore
     ) throws -> ProfileImportSummary {
-        var config = store.config
+        let oldConfig = store.config
+        var credentials = store.credentials
+        credentials.archiveCurrentLLMKeys(config: oldConfig)
+        var config = oldConfig
         var candidates = memory.candidates
         let summary = apply(package: package, mode: mode, to: &config, candidates: &candidates)
+        let normalized = CredentialsConfig.normalizedBaseURLKey
+        if normalized(config.llmBaseURL) != normalized(oldConfig.llmBaseURL) {
+            credentials.llmAPIKey = credentials.storedLLMAPIKey(forBaseURL: config.llmBaseURL) ?? ""
+        }
+        if normalized(config.backupLLMBaseURL) != normalized(oldConfig.backupLLMBaseURL) {
+            credentials.backupLLMAPIKey = credentials.storedLLMAPIKey(forBaseURL: config.backupLLMBaseURL) ?? ""
+        }
         let oldCandidates = memory.candidates
         if candidates != oldCandidates { try memory.replaceCandidates(candidates) }
         do {
-            try store.writeConfig(config)
+            credentials = try store.writeConfigAndCredentials(config, credentials)
         } catch {
             if candidates != oldCandidates { try memory.replaceCandidates(oldCandidates) }
             throw error
         }
         store.config = config
+        store.credentials = credentials
         return summary
     }
 }

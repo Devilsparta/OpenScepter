@@ -86,7 +86,8 @@ struct DualCloudTests {
         store.credentials = try JSONDecoder().decode(CredentialsConfig.self, from: Data("{}".utf8))
         #expect(store.config.backupLLMEnabled)
         #expect(store.config.backupLLMBaseURL == LLMProviderPreset.alibaba.baseURL)
-        #expect(store.config.backupLLMModel == "qwen-flash")
+        #expect(store.config.backupLLMModel == "qwen3.8-flash")
+        #expect(store.credentials.llmAPIKeysByBaseURL.isEmpty)
         #expect(store.config.backupLLMDisableThinking)
         #expect(store.config.llmPrimaryTimeoutSeconds == 6)
         #expect(store.credentials.backupLLMAPIKey.isEmpty)
@@ -118,7 +119,7 @@ struct DualCloudTests {
         #expect(router().backup == nil)
         #expect(router().primaryTimeout == 12)
         credentials.backupLLMAPIKey = "second"
-        #expect(router().backup?.model == "qwen-flash")
+        #expect(router().backup?.model == "qwen3.8-flash")
         #expect(router().backup?.baseURL == LLMProviderPreset.alibaba.baseURL)
         #expect(router().primaryTimeout == 6)
         config.backupLLMEnabled = false
@@ -130,6 +131,131 @@ struct DualCloudTests {
         credentials.backupLLMAPIKey = "  "
         #expect(router().backup == nil)
         #expect(router().primaryTimeout == 12)
+    }
+
+    @Test func vaultNormalizesURLsAndIgnoresEmptyWrites() throws {
+        let normalize = CredentialsConfig.normalizedBaseURLKey
+        let raw = " \nHTTPS://Gateway.TEST:8443/Api/V1///\t"
+        let canonical = "https://gateway.test:8443/Api/V1"
+        #expect(normalize(raw) == canonical)
+        #expect(normalize("HTTP://LOCALHOST:8080///") == "http://localhost:8080")
+        #expect(normalize("https://A.test/Foo%2FBar/?X=Y") == "https://a.test/Foo%2FBar?X=Y")
+        for invalid in ["", " \n", "host.test", "https://", "https:///path", "ftp://host.test", "https://x.test:99999"] {
+            #expect(normalize(invalid).isEmpty)
+        }
+        let data = Data(#"""
+        {"llmAPIKeysByBaseURL":{" HTTPS://Gateway.TEST:8443/Api/V1/ ":" first "," Legacy ":" old "," ":"skip","https://blank.test":" "}}
+        """#.utf8)
+        var credentials = try JSONDecoder().decode(CredentialsConfig.self, from: data)
+        #expect(credentials.llmAPIKeysByBaseURL == [canonical: "first", "legacy": "old"])
+        #expect(credentials.storedLLMAPIKey(forBaseURL: "legacy") == nil)
+        #expect(credentials.storedLLMAPIKey(forBaseURL: canonical.lowercased()) == nil)
+        credentials.storeLLMAPIKey(" second \n", forBaseURL: raw)
+        credentials.storeLLMAPIKey("", forBaseURL: canonical)
+        credentials.storeLLMAPIKey(" \t\n", forBaseURL: raw)
+        credentials.storeLLMAPIKey("ignored", forBaseURL: "https://")
+        #expect(credentials.storedLLMAPIKey(forBaseURL: raw) == "second")
+        #expect(credentials.llmAPIKeysByBaseURL == [canonical: "second", "legacy": "old"])
+    }
+
+    @Test func legacyKeysAreVaultedOnLoadBeforeAnySave() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let config = AppConfig(llmBaseURL: "https://A.test/V2/", backupLLMModel: "qwen-flash")
+        try JSONEncoder().encode(config).write(to: root.appendingPathComponent("config.json"))
+        let url = root.appendingPathComponent("credentials.json")
+        try Data(#"{"llmAPIKey":"first","backupLLMAPIKey":"second"}"#.utf8).write(to: url)
+        let store = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        #expect(store.config.backupLLMModel == "qwen-flash")
+        let disk = try JSONDecoder().decode(CredentialsConfig.self, from: Data(contentsOf: url))
+        #expect(disk.llmAPIKeysByBaseURL == ["https://a.test/V2": "first", config.backupLLMBaseURL: "second"])
+        #expect(disk == store.credentials)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        #expect(attributes[.posixPermissions] as? Int == 0o600)
+    }
+
+    @Test func presetSwitchSurvivesRestartAndSharesKeysAcrossRoutes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        let original = UUID().uuidString
+        store.credentials.llmAPIKey = original
+        store.credentials.backupLLMAPIKey = "second"
+        try store.save()
+        store.selectLLMPreset(.alibaba, backup: false)
+        #expect(store.credentials.llmAPIKey == "second")
+        #expect(store.config.llmModel == "qwen3.8-flash" && store.config.llmDisableThinking)
+        store.saveSilently()
+
+        let restarted = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        #expect(restarted.config.llmBaseURL == LLMProviderPreset.alibaba.baseURL)
+        #expect(restarted.credentials.llmAPIKey == "second")
+        restarted.selectLLMPreset(.deepSeek, backup: false)
+        #expect(restarted.credentials.llmAPIKey == original)
+        restarted.disableBackupLLM()
+        restarted.selectLLMPreset(.deepSeek, backup: true)
+        #expect(restarted.credentials.backupLLMAPIKey == original)
+        #expect(restarted.config.backupLLMEnabled)
+        restarted.selectLLMPreset(.ark, backup: false)
+        #expect(restarted.credentials.llmAPIKey.isEmpty)
+        #expect(restarted.credentials.storedLLMAPIKey(forBaseURL: LLMProviderPreset.deepSeek.baseURL) == original)
+        let json = try String(contentsOf: store.configFileURL, encoding: .utf8)
+        #expect(!json.contains(original) && !json.contains("llmAPIKeysByBaseURL"))
+    }
+
+    @Test func manualEditsNeverCarryKeysToOtherURLs() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        store.credentials.llmAPIKey = "first"
+        for edit in ["", "http", "https://", "https://new.test/Api"] {
+            store.editLLMBaseURL(edit, backup: false)
+            #expect(store.credentials.llmAPIKey.isEmpty)
+        }
+        #expect(store.credentials.llmAPIKeysByBaseURL == [LLMProviderPreset.deepSeek.baseURL: "first"])
+        store.setLLMAPIKey("custom", backup: false)
+        store.setLLMAPIKey("", backup: false)
+        store.disableBackupLLM()
+        store.editLLMBaseURL(" HTTPS://NEW.test/Api/// ", backup: true)
+        #expect(store.credentials.backupLLMAPIKey == "custom" && store.config.backupLLMEnabled)
+        store.editLLMBaseURL("https://new.test/api", backup: true)
+        #expect(store.credentials.backupLLMAPIKey.isEmpty)
+        store.editLLMBaseURL(LLMProviderPreset.deepSeek.baseURL, backup: false)
+        #expect(store.credentials.llmAPIKey == "first")
+    }
+
+    @Test func disablingBackupRetainsKeyForExplicitRestoreAfterRestart() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        store.credentials.backupLLMAPIKey = "second"
+        store.disableBackupLLM()
+        try store.save()
+        let restarted = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        #expect(!restarted.config.backupLLMEnabled && restarted.credentials.backupLLMAPIKey.isEmpty)
+        let saved = try #require(restarted.credentials.storedLLMAPIKey(forBaseURL: restarted.config.backupLLMBaseURL))
+        #expect(saved == "second")
+        restarted.setLLMAPIKey(saved, backup: true)
+        try restarted.save()
+        let restored = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
+        #expect(restored.config.backupLLMEnabled && restored.credentials.backupLLMAPIKey == "second")
+    }
+
+    @Test func bailianModelsUseDashScopeThinkingProtocol() throws {
+        typealias Builder = MouthpieceRequestBuilder
+        let preset = LLMProviderPreset.alibaba
+        #expect(preset.model == "qwen3.8-flash")
+        #expect(preset.recommendedModels == ["qwen3.8-flash", "qwen3.8-max", "deepseek-v4.1-flash", "qwen-flash"])
+        #expect(URL(string: preset.baseURL)?.host == "dashscope.aliyuncs.com")
+        for model in ["qwen3.8-flash", "deepseek-v4.1-flash"] {
+            #expect(Builder.thinkingDisableStyle(baseURL: preset.baseURL, model: model, disableThinking: true) == .enableThinkingFalse)
+            let config = MouthpieceConfiguration(baseURL: preset.baseURL, apiKey: "", model: model, disableThinking: true)
+            let body = Builder.buildRequestBody(configuration: config, context: context)
+            let json = try #require(JSONSerialization.jsonObject(with: Builder.encodeRequestBody(body)) as? [String: Any])
+            #expect(json["enable_thinking"] as? Bool == false)
+            #expect(json["thinking"] == nil)
+        }
     }
 
     @Test func endpointAndThinkingStyles() throws {

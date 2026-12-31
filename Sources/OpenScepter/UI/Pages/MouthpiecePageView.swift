@@ -266,7 +266,6 @@ private struct DualCloudCard: View {
 
     @State private var route = Route.primary
     @State private var advanced = false
-    @State private var savedKeys: [Route: [String: String]] = [:]
     @State private var testing: Set<Route> = []
     @State private var results: [Route: (message: String, success: Bool)] = [:]
 
@@ -294,24 +293,19 @@ private struct DualCloudCard: View {
         !store.credentials.backupLLMAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var key: Binding<String> {
-        if route == .primary { return $store.credentials.llmAPIKey }
-        return Binding(get: { store.credentials.backupLLMAPIKey }, set: { value in
-            store.credentials.backupLLMAPIKey = value
-            if hasBackupKey { store.config.backupLLMEnabled = true }
-        })
+        let backup = route == .backup
+        return Binding(
+            get: { backup ? store.credentials.backupLLMAPIKey : store.credentials.llmAPIKey },
+            set: { store.setLLMAPIKey($0, backup: backup) }
+        )
     }
 
-    // Scope cached keys by both route and exact URL, including hand-edited endpoints.
     private var url: Binding<String> {
-        let base = route == .backup ? $store.config.backupLLMBaseURL : $store.config.llmBaseURL
-        return Binding(get: { base.wrappedValue }, set: { value in
-            let previous = base.wrappedValue
-            guard previous != value else { return }
-            if !previous.isEmpty { savedKeys[route, default: [:]][previous] = key.wrappedValue }
-            key.wrappedValue = ""
-            base.wrappedValue = value
-            key.wrappedValue = savedKeys[route]?[value] ?? ""
-        })
+        let backup = route == .backup
+        return Binding(
+            get: { backup ? store.config.backupLLMBaseURL : store.config.llmBaseURL },
+            set: { store.editLLMBaseURL($0, backup: backup) }
+        )
     }
 
     var body: some View {
@@ -433,9 +427,8 @@ private struct DualCloudCard: View {
                     let recommend = item == .alibaba && route == .backup && item != preset
                     chip(recommend ? "阿里云百炼（推荐）" : item.name, active: item == preset) {
                         guard item != preset else { return }
-                        url.wrappedValue = item.baseURL
-                        model.wrappedValue = item.model
-                        thinking.wrappedValue = item.disableThinking
+                        store.selectLLMPreset(item, backup: route == .backup)
+                        coordinator.saveConfiguration()
                     }
                 }
             }
@@ -459,24 +452,33 @@ private struct DualCloudCard: View {
             }
             labeledRow("API Key") {
                 RevealableSecretField("填写独立的 API Key", text: key).id(url.wrappedValue)
-                if route == .backup {
-                    if hasBackupKey {
-                        chip("清空备用", active: false) {
-                            savedKeys[.backup] = nil
-                            key.wrappedValue = ""
-                            coordinator.saveConfiguration()
-                        }
-                    } else if preset == .alibaba && !store.credentials.dashscopeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button("填入百炼语音 Key") {
-                            key.wrappedValue = store.credentials.dashscopeAPIKey
-                            save()
-                        }
-                        .buttonStyle(CoralPillButtonStyle())
-                        .fixedSize()
-                    }
-                }
+                if route == .backup { backupKeyAction }
             }
         }
+    }
+
+    @ViewBuilder private var backupKeyAction: some View {
+        if hasBackupKey && store.config.backupLLMEnabled {
+            chip("停用备用", active: false) {
+                store.disableBackupLLM()
+                coordinator.saveConfiguration()
+            }
+        } else if !hasBackupKey {
+            if let saved = store.credentials.storedLLMAPIKey(forBaseURL: store.config.backupLLMBaseURL) {
+                fillBackupKeyButton("恢复已存 Key", value: saved)
+            } else if preset == .alibaba && !store.credentials.dashscopeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                fillBackupKeyButton("填入百炼语音 Key", value: store.credentials.dashscopeAPIKey)
+            }
+        }
+    }
+
+    private func fillBackupKeyButton(_ title: String, value: String) -> some View {
+        Button(title) {
+            store.setLLMAPIKey(value, backup: true)
+            coordinator.saveConfiguration()
+        }
+        .buttonStyle(CoralPillButtonStyle())
+        .fixedSize()
     }
 
     private func chip(_ title: String, active: Bool, compact: Bool = false, action: @escaping () -> Void) -> some View {
