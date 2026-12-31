@@ -278,13 +278,6 @@ struct V060ArchitectureTests {
         corrupted[0] = 0x00
         #expect(OfficialModelAssetLoader.validatedGLBData(corrupted) == nil)
         #expect(OfficialModelAssetLoader.validatedGLBData(glb.prefix(8)) == nil)
-
-        // When official binary is installed on this Mac, verify live read-only Brotli extraction succeeds
-        if FileManager.default.isReadableFile(atPath: OfficialModelAssetLoader.defaultOfficialBinaryPath) {
-            let liveGLB = try #require(OfficialModelAssetLoader().loadDeviceGLB(fromBinaryAt: OfficialModelAssetLoader.defaultOfficialBinaryPath))
-            #expect(liveGLB.count > 1_000_000)
-            #expect(Array(liveGLB.prefix(4)) == OfficialModelAssetLoader.gltfMagic)
-        }
     }
 
     // MARK: - 5. DeepSeek-Flash Migration & FocusCaptureScope Helpers

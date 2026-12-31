@@ -286,6 +286,8 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     public var shouldInvertNormalWheel: (() -> Bool)?
     public var isTouchpadEnabled: (() -> Bool)?
     public var onRawTouchpadDelta: ((Int, Int) -> Void)?
+    public var onRawTouchpadButtons: (([RawInputV1Parser.TouchButtonEdge]) -> Void)?
+    public var onRawTouchpadReset: (() -> Void)?
     public var onRawInputReset: (() -> Void)?
     public var rawInputHoldThresholdSeconds: TimeInterval {
         get { rawInputGestureClassifier.holdThresholdSeconds }
@@ -1297,6 +1299,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             self.rawInputParser.reset()
             self.rawInputGestureClassifier.cancelAll()
             self.lastRawBatteryQuery = nil
+            self.onRawTouchpadReset?()
             self.onRawInputReset?()
         }
         isRawInputV1Active = true
@@ -1334,6 +1337,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             return
         }
         if update.isBaseline {
+            onRawTouchpadReset?()
             // A session change can discard a matching key-up. Also clear the
             // router's pre-roll or held recording, without emitting a gesture.
             if rawInputGestureClassifier.hasPendingGestures {
@@ -1342,7 +1346,8 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             }
             return
         }
-        guard !update.buttonEdges.isEmpty || update.wheelDelta != 0 || update.dx != 0 || update.dy != 0 else { return }
+        guard !update.buttonEdges.isEmpty || !update.touchButtonEdges.isEmpty
+                || update.wheelDelta != 0 || update.dx != 0 || update.dy != 0 else { return }
 
         let now = Date()
         lastHandsetActivityAt = now
@@ -1367,8 +1372,9 @@ public final class DeviceTelemetryMonitor: ObservableObject {
                 }
             }
         }
-        if (update.dx != 0 || update.dy != 0), isTouchpadEnabled?() != false {
-            onRawTouchpadDelta?(update.dx, update.dy)
+        if lease.isClaimed, isTouchpadEnabled?() != false {
+            if update.dx != 0 || update.dy != 0 { onRawTouchpadDelta?(update.dx, update.dy) }
+            if !update.touchButtonEdges.isEmpty { onRawTouchpadButtons?(update.touchButtonEdges) }
         }
         if telemetry.battery == nil, lastRawBatteryQuery.map({ now.timeIntervalSince($0) >= 3 }) ?? true {
             lastRawBatteryQuery = now

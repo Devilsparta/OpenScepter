@@ -84,10 +84,38 @@ public struct RawInputV1Parser: Sendable {
         public let isDown: Bool
     }
 
+    public enum TouchButton: UInt8, CaseIterable, Equatable, Hashable, Sendable {
+        case left = 0x01
+        case right = 0x02
+    }
+
+    public struct TouchButtonEdge: Equatable, Sendable {
+        public let button: TouchButton
+        public let isDown: Bool
+
+        public init(button: TouchButton, isDown: Bool) {
+            self.button = button
+            self.isDown = isDown
+        }
+    }
+
     public struct ParsedUpdate: Equatable, Sendable {
         public let buttonEdges: [ButtonEdge]
+        public let touchButtonEdges: [TouchButtonEdge]
         public let dx, dy, wheelDelta: Int
         public let isBaseline, isCancelled, epochChanged: Bool
+
+        public init(buttonEdges: [ButtonEdge], touchButtonEdges: [TouchButtonEdge] = [],
+                    dx: Int, dy: Int, wheelDelta: Int, isBaseline: Bool, isCancelled: Bool, epochChanged: Bool) {
+            self.buttonEdges = buttonEdges
+            self.touchButtonEdges = touchButtonEdges
+            self.dx = dx
+            self.dy = dy
+            self.wheelDelta = wheelDelta
+            self.isBaseline = isBaseline
+            self.isCancelled = isCancelled
+            self.epochChanged = epochChanged
+        }
     }
 
     private var previous: RawInputV1Frame?
@@ -131,14 +159,26 @@ public struct RawInputV1Parser: Sendable {
             }
             buttons = next
         }
+        var touchEdges: [TouchButtonEdge] = []
+        var touch = last.buttonsTouch
+        func transitionTouch(to next: UInt8) {
+            let changed = touch ^ next
+            for button in TouchButton.allCases where changed & button.rawValue != 0 {
+                touchEdges.append(TouchButtonEdge(button: button, isDown: next & button.rawValue != 0))
+            }
+            touch = next
+        }
         // A complete tap can fit between two snapshots. Replay the edge before the final mask.
-        if newEdge, let intermediate = frame.edgeButtonsPhysical {
-            transition(to: intermediate)
+        if newEdge {
+            if let physical = frame.edgeButtonsPhysical { transition(to: physical) }
+            if let touch = frame.edgeButtonsTouch { transitionTouch(to: touch) }
             lastProcessedEdgeSeq = frame.edgeSeq
         }
         transition(to: frame.buttonsPhysical)
+        transitionTouch(to: frame.buttonsTouch)
         previous = frame
-        return ParsedUpdate(buttonEdges: edges, dx: Int(frame.cumX &- last.cumX),
+        return ParsedUpdate(buttonEdges: edges, touchButtonEdges: touchEdges,
+                            dx: Int(frame.cumX &- last.cumX),
                             dy: Int(frame.cumY &- last.cumY), wheelDelta: Int(frame.cumWheel &- last.cumWheel),
                             isBaseline: false, isCancelled: false, epochChanged: false)
     }
@@ -217,14 +257,128 @@ public final class RawInputV1GestureClassifier {
     }
 }
 
+public struct RawInputV1TouchButtonState: Sendable {
+    public typealias Button = RawInputV1Parser.TouchButton
+
+    public struct Click: Equatable, Sendable {
+        public let button: Button
+        public let clickState: Int64
+        public var mouseButton: CGMouseButton { button == .left ? .left : .right }
+        public var downType: CGEventType { button == .left ? .leftMouseDown : .rightMouseDown }
+        public var upType: CGEventType { button == .left ? .leftMouseUp : .rightMouseUp }
+    }
+
+    private var held: [Button: Click] = [:]
+    private var lastDown: (click: Click, point: CGPoint, time: TimeInterval)?
+
+    public init() {}
+
+    public var moveEventType: (type: CGEventType, button: CGMouseButton) {
+        if held[.left] != nil { return (.leftMouseDragged, .left) }
+        if held[.right] != nil { return (.rightMouseDragged, .right) }
+        return (.mouseMoved, .left)
+    }
+
+    public mutating func handle(_ edge: RawInputV1Parser.TouchButtonEdge, at now: TimeInterval,
+                                position: CGPoint, doubleClickInterval: TimeInterval) -> Click? {
+        if !edge.isDown { return held.removeValue(forKey: edge.button) }
+        guard held[edge.button] == nil else { return nil }
+        var count: Int64 = 1
+        if let last = lastDown, last.click.button == edge.button,
+           now >= last.time, now - last.time <= doubleClickInterval,
+           hypot(position.x - last.point.x, position.y - last.point.y) <= 4 {
+            count = last.click.clickState % 3 + 1
+        }
+        let click = Click(button: edge.button, clickState: count)
+        held[edge.button] = click
+        lastDown = (click, position, now)
+        return click
+    }
+
+    public mutating func releaseAll() -> [Click] {
+        let releases = Button.allCases.compactMap { held[$0] }
+        held.removeAll()
+        lastDown = nil
+        return releases
+    }
+}
+
+public struct RawInputV1PointerTracker: Sendable {
+    public static let idleResyncSeconds: TimeInterval = 0.120
+    public static let externalMoveResyncDistance: CGFloat = 4
+    public private(set) var position: CGPoint?
+    public private(set) var lastPostedPoint: CGPoint?
+    public private(set) var lastEventTimestamp: TimeInterval?
+    public private(set) var smoothedSpeed: Double = 0
+
+    public init() {}
+
+    public mutating func reset() { self = Self() }
+
+    public func needsSystemResync(at now: TimeInterval) -> Bool {
+        guard position != nil, let lastEventTimestamp else { return true }
+        return now > lastEventTimestamp + Self.idleResyncSeconds
+    }
+
+    // A nil observation during continuous motion deliberately trusts our last post.
+    private mutating func syncIfNeeded(at now: TimeInterval, observedSystemLocation observed: CGPoint?) {
+        guard let observed else { return }
+        if needsSystemResync(at: now) || lastPostedPoint.map({
+            hypot(observed.x - $0.x, observed.y - $0.y) > Self.externalMoveResyncDistance
+        }) == true {
+            position = observed
+            lastEventTimestamp = nil
+            smoothedSpeed = 0
+        }
+    }
+
+    public mutating func buttonLocation(at now: TimeInterval, observedSystemLocation: CGPoint?) -> CGPoint? {
+        syncIfNeeded(at: now, observedSystemLocation: observedSystemLocation)
+        lastEventTimestamp = now
+        lastPostedPoint = position
+        return position
+    }
+
+    public mutating func move(dx: Int, dy: Int, at now: TimeInterval, observedSystemLocation: CGPoint?,
+                              displayBounds: [CGRect]) -> CGPoint? {
+        syncIfNeeded(at: now, observedSystemLocation: observedSystemLocation)
+        guard let current = position else { return nil }
+        let dt = lastEventTimestamp.map { min(0.050, max(0.004, now - $0)) } ?? 0.008
+        let speed = hypot(Double(dx), Double(dy)) / dt
+        smoothedSpeed += (speed - smoothedSpeed) * (lastEventTimestamp == nil ? 1 : 0.3)
+        // Smoothstep the gain only. Every count moves the cursor on this frame.
+        let t = min(1, max(0, (smoothedSpeed - 150) / 1750))
+        let gain = 0.9 + 1.3 * t * t * (3 - 2 * t)
+        let candidate = CGPoint(x: current.x + Double(dx) * gain, y: current.y + Double(dy) * gain)
+        position = RawInputV1EventSynthesizer.clamp(candidate, from: current, displayBounds: displayBounds)
+        lastPostedPoint = position
+        lastEventTimestamp = now
+        return position
+    }
+}
+
 public enum RawInputV1EventSynthesizer {
     public static func wheelScrollLines(delta: Int, invertNormalWheel: Bool) -> Int32 {
-        Int32(invertNormalWheel ? delta : -delta)
+        Int32(invertNormalWheel ? -delta : delta)
     }
 
     public static func nextCursorPoint(current: CGPoint, dx: Int, dy: Int, displayBounds: [CGRect]) -> CGPoint {
         let candidate = CGPoint(x: current.x + CGFloat(dx), y: current.y + CGFloat(dy))
-        if displayBounds.contains(where: { $0.contains(candidate) }) { return candidate }
+        return clamp(candidate, from: current, displayBounds: displayBounds)
+    }
+
+    static func clamp(_ candidate: CGPoint, from current: CGPoint, displayBounds: [CGRect]) -> CGPoint {
+        if let rect = displayBounds.first(where: { $0.contains(candidate) }) {
+            // Preserve fractional progress through a shared display edge.
+            var point = candidate
+            if point.x > rect.maxX - 1 && !displayBounds.contains(where: { $0.contains(CGPoint(x: rect.maxX, y: candidate.y)) }) {
+                point.x = rect.maxX - 1
+            }
+            if point.y > rect.maxY - 1 && !displayBounds.contains(where: { $0.contains(CGPoint(x: candidate.x, y: rect.maxY)) }) {
+                point.y = rect.maxY - 1
+            }
+            return point
+        }
 
         // Display maxima are exclusive. Keep the last addressable pixel on each axis.
         var nearest = current

@@ -5,7 +5,7 @@ import Foundation
 ///
 /// At runtime, if the local machine has `/Applications/WhisPrompt.app/Contents/MacOS/WhisPrompt`
 /// installed, read-only memory-maps the binary, locates the Brotli stream immediately following
-/// `"/models/wp-handheld-device-1.0.glb"`, decompresses the 10-part CAD `.glb` in memory using
+/// a known asset marker, decompresses the CAD `.glb` in memory using
 /// Apple's native `Compression` framework (`COMPRESSION_BROTLI`), verifies the glTF 2.0 binary
 /// header (`"glTF"` magic + `totalLength`), and caches the bytes in RAM.
 ///
@@ -14,6 +14,7 @@ import Foundation
 public final class OfficialModelAssetLoader {
     public static let defaultOfficialBinaryPath = "/Applications/WhisPrompt.app/Contents/MacOS/WhisPrompt"
     public static let assetMarkerPath = "/models/wp-handheld-device-1.0.glb"
+    public static let assetMarkerPaths = [assetMarkerPath, "/bindings/whisprompt-device.glb"]
     public static let gltfMagic: [UInt8] = [0x67, 0x6C, 0x54, 0x46] // "glTF"
     public static let maxAllowedDecodedBytes: Int = 32 * 1024 * 1024
 
@@ -44,7 +45,7 @@ public final class OfficialModelAssetLoader {
         return loaded
     }
 
-    /// Read-only maps `path`, locates `assetMarkerPath`, decodes its trailing Brotli stream in memory,
+    /// Read-only maps `path`, locates a supported marker, decodes its trailing Brotli stream in memory,
     /// and validates the glTF 2.0 `.glb` header. Returns `nil` if absent or invalid.
     public func loadDeviceGLB(fromBinaryAt path: String) -> Data? {
         guard FileManager.default.isReadableFile(atPath: path) else {
@@ -54,33 +55,33 @@ public final class OfficialModelAssetLoader {
         guard let mapped = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
             return nil
         }
-        return Self.extractGLBFromEmbeddedContainer(mapped, marker: Self.assetMarkerPath)
+        return Self.extractGLBFromEmbeddedContainer(mapped)
     }
 
-    /// Pure testable extraction helper: searches `container` for `marker` UTF-8 bytes,
-    /// Brotli-decodes the stream immediately following the marker, and validates the GLB header.
     public static func extractGLBFromEmbeddedContainer(
         _ container: Data,
-        marker: String = assetMarkerPath
+        markers: [String] = assetMarkerPaths
     ) -> Data? {
-        guard let markerData = marker.data(using: .utf8), !markerData.isEmpty else {
-            return nil
+        for marker in markers {
+            if let glb = extractGLBFromEmbeddedContainer(container, marker: marker) { return glb }
         }
-        guard let range = container.range(of: markerData) else {
-            return nil
+        return nil
+    }
+
+    /// A JS string literal may precede the actual Brotli asset in the same binary.
+    public static func extractGLBFromEmbeddedContainer(_ container: Data, marker: String) -> Data? {
+        let needle = Data(marker.utf8)
+        guard !needle.isEmpty else { return nil }
+        var start = container.startIndex
+        while let match = container.range(of: needle, in: start..<container.endIndex) {
+            let offset = match.upperBound - container.startIndex
+            if let decoded = decodeBrotliStream(in: container, startingAt: offset),
+               let glb = validatedGLBData(decoded) {
+                return glb
+            }
+            start = match.lowerBound + 1
         }
-        let streamOffset = range.upperBound
-        guard streamOffset < container.count else {
-            return nil
-        }
-        guard let decoded = decodeBrotliStream(
-            in: container,
-            startingAt: streamOffset,
-            maxOutputBytes: maxAllowedDecodedBytes
-        ) else {
-            return nil
-        }
-        return validatedGLBData(decoded)
+        return nil
     }
 
     /// Decodes a Brotli-compressed stream starting at `startingAt` inside `source` until the Brotli

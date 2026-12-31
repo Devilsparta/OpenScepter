@@ -191,6 +191,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     @MainActor public func prepareForTermination() {
+        resetRawTouchpad()
         stopNativePolling()
         pendingLookups.removeAll()
         stability.cancelAll()
@@ -672,6 +673,7 @@ public final class AppCoordinator: ObservableObject {
         }
         let connected = isWhisPromptHardwareConnected
         let keyboard = isKeyboardFirstMode
+        if !cfg.touchpadEnabled || !cfg.isEnabled || keyboard { resetRawTouchpad() }
         completionPanel.model.hardwareEnabled = cfg.isEnabled && cfg.completionPopupHardwareControlEnabled && !keyboard
         let trigger = effectiveTriggerKeyCode
         if lastKeyboardMode != keyboard || hotkeyInterceptor.stateMachine.triggerKeyCode != trigger
@@ -1026,12 +1028,18 @@ public final class AppCoordinator: ObservableObject {
         }
         telemetryMonitor.isTouchpadEnabled = { [weak self] in self?.configStore.config.touchpadEnabled ?? false }
         telemetryMonitor.onRawTouchpadDelta = { [weak self] dx, dy in self?.moveRawCursor(dx: dx, dy: dy) }
+        telemetryMonitor.onRawTouchpadButtons = { [weak self] in self?.handleRawTouchpadButtons($0) }
+        telemetryMonitor.onRawTouchpadReset = { [weak self] in self?.resetRawTouchpad() }
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
-            .sink { [weak self] _ in self?.rawDisplayBounds = nil }
+            .sink { [weak self] _ in
+                self?.rawDisplayBounds = nil
+                self?.resetRawTouchpad()
+            }
             .store(in: &cancellables)
 
         telemetryMonitor.onRawInputReset = { [weak self] in
             guard let self else { return }
+            resetRawTouchpad()
             toastPress.removeAll()
             // Losing the lease can swallow the release of a recording button.
             if v2GestureRouter.isPreRollArmed || v2GestureRouter.activeButton != nil {
@@ -1362,9 +1370,38 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private var rawDisplayBounds: [CGRect]?
+    private let rawMouseSource = CGEventSource(stateID: .hidSystemState)
+    private var rawPointer = RawInputV1PointerTracker()
+    private var rawButtons = RawInputV1TouchButtonState()
+    private var rawMouseMonitors: [Any] = []
+    private var externalPointerMoved = false
+
+    private func observeExternalPointerIfNeeded() {
+        guard rawMouseMonitors.isEmpty else { return }
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        let observe: (NSEvent) -> Void = { [weak self] event in
+            guard let cg = event.cgEvent,
+                  cg.getIntegerValueField(.eventSourceUserData) != OpenScepterEventTag.userDataValue else { return }
+            self?.externalPointerMoved = true
+        }
+        rawMouseMonitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: mask, handler: observe),
+            NSEvent.addLocalMonitorForEvents(matching: mask) { event in observe(event); return event }
+        ].compactMap { $0 }
+    }
+
+    private func rawCursorObservation(at now: TimeInterval, pressing: Bool = false) -> CGPoint? {
+        observeExternalPointerIfNeeded()
+        // A just-posted move may still be queued in WindowServer. Only sample
+        // during a streak if another device moved, or a tap follows a pause.
+        let paused = now - (rawPointer.lastEventTimestamp ?? 0) > 0.024
+        guard rawPointer.needsSystemResync(at: now) || externalPointerMoved || (pressing && paused) else { return nil }
+        externalPointerMoved = false
+        return CGEvent(source: nil)?.location
+    }
 
     private func moveRawCursor(dx: Int, dy: Int) {
-        guard let current = CGEvent(source: nil)?.location else { return }
+        guard configStore.config.touchpadEnabled, let rawMouseSource else { return }
         if rawDisplayBounds == nil {
             // Quartz cursor coordinates use the top-left origin, unlike NSScreen.frame.
             rawDisplayBounds = NSScreen.screens.compactMap { screen in
@@ -1374,14 +1411,51 @@ public final class AppCoordinator: ObservableObject {
             }
         }
         guard let bounds = rawDisplayBounds, !bounds.isEmpty else { return }
-        let target = RawInputV1EventSynthesizer.nextCursorPoint(
-            current: current, dx: dx, dy: dy, displayBounds: bounds
-        )
-        guard let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
-                                  mouseCursorPosition: target, mouseButton: .left) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let observed = rawCursorObservation(at: now)
+        let move = rawButtons.moveEventType
+        guard let target = rawPointer.move(dx: dx, dy: dy, at: now, observedSystemLocation: observed,
+                                           displayBounds: bounds),
+              let event = CGEvent(mouseEventSource: rawMouseSource, mouseType: move.type,
+                                  mouseCursorPosition: target, mouseButton: move.button) else { return }
         event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
         event.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
+        event.setIntegerValueField(.eventSourceUserData, value: OpenScepterEventTag.userDataValue)
         event.post(tap: .cghidEventTap)
+    }
+
+    private func handleRawTouchpadButtons(_ edges: [RawInputV1Parser.TouchButtonEdge]) {
+        guard configStore.config.touchpadEnabled, rawMouseSource != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let observed = rawCursorObservation(at: now, pressing: edges.contains { $0.isDown })
+        guard let point = rawPointer.buttonLocation(at: now, observedSystemLocation: observed) else { return }
+        for edge in edges {
+            guard let click = rawButtons.handle(edge, at: now, position: point,
+                                                doubleClickInterval: NSEvent.doubleClickInterval) else { continue }
+            postRawClick(click, down: edge.isDown, at: point)
+        }
+    }
+
+    private func postRawClick(_ click: RawInputV1TouchButtonState.Click, down: Bool, at point: CGPoint) {
+        guard let event = CGEvent(mouseEventSource: rawMouseSource, mouseType: down ? click.downType : click.upType,
+                                  mouseCursorPosition: point, mouseButton: click.mouseButton) else { return }
+        event.setIntegerValueField(.mouseEventClickState, value: click.clickState)
+        event.setIntegerValueField(.eventSourceUserData, value: OpenScepterEventTag.userDataValue)
+        event.post(tap: .cghidEventTap)
+    }
+
+    private func resetRawTouchpad() {
+        let releases = rawButtons.releaseAll()
+        if !releases.isEmpty {
+            let now = ProcessInfo.processInfo.systemUptime
+            let observed = rawCursorObservation(at: now)
+            let point = rawPointer.buttonLocation(at: now, observedSystemLocation: observed) ?? .zero
+            for click in releases { postRawClick(click, down: false, at: point) }
+        }
+        rawPointer.reset()
+        rawMouseMonitors.forEach { NSEvent.removeMonitor($0) }
+        rawMouseMonitors.removeAll()
+        externalPointerMoved = false
     }
 
     private func handleHardwareHIDWheelStep(_ rawStep: Int) {

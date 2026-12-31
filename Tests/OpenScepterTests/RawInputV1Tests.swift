@@ -11,7 +11,8 @@ struct RawInputV1Tests {
 
     private func report(
         _ seq: UInt32, flags: UInt8 = 0, buttons: UInt8 = 0, session: UInt32 = 4, epoch: UInt32 = 7,
-        x: Int32 = 0, y: Int32 = 0, wheel: Int16 = 0, edge: UInt32? = nil, edgeButtons: UInt8 = 0
+        x: Int32 = 0, y: Int32 = 0, wheel: Int16 = 0, edge: UInt32? = nil, edgeButtons: UInt8 = 0,
+        touch: UInt8 = 0, edgeTouch: UInt8 = 0
     ) -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: 64)
         func put<T: FixedWidthInteger>(_ value: T, at offset: Int) {
@@ -20,6 +21,7 @@ struct RawInputV1Tests {
             }
         }
         bytes[0...3] = [5, 1, flags, buttons]
+        bytes[4] = touch
         put(session, at: 5)
         put(seq, at: 9)
         put(x, at: 17)
@@ -29,6 +31,7 @@ struct RawInputV1Tests {
             bytes[31] = 1
             put(edge, at: 32)
             bytes[54] = edgeButtons
+            bytes[55] = edgeTouch
             put(edge, at: 56)
         }
         put(epoch, at: 60)
@@ -133,6 +136,204 @@ struct RawInputV1Tests {
         }
         let all = parser.ingest(reportID: 5, bytes: report(15, buttons: 0xFF))
         #expect(all?.buttonEdges == buttons.map { Edge(button: $0, isDown: true) })
+    }
+
+    private typealias Touch = RawInputV1Parser.TouchButtonEdge
+
+    @Test func touchMasksAndSharedEdgeSequence() {
+        var parser = RawInputV1Parser()
+        func ingest(_ bytes: [UInt8]) -> Update? { parser.ingest(reportID: 5, bytes: bytes) }
+        let left = Touch(button: .left, isDown: true)
+        let right = Touch(button: .right, isDown: true)
+        let leftUp = Touch(button: .left, isDown: false)
+        let rightUp = Touch(button: .right, isDown: false)
+        #expect(ingest(report(0))?.touchButtonEdges == [])
+        #expect(ingest(report(1, touch: 1))?.touchButtonEdges == [left])
+        #expect(ingest(report(2, touch: 2))?.touchButtonEdges == [leftUp, right])
+        #expect(ingest(report(3, touch: 0x80))?.touchButtonEdges == [rightUp])
+        let tap = report(3, edge: 1, edgeTouch: 1)
+        #expect(ingest(tap)?.touchButtonEdges == [left, leftUp])
+        #expect(ingest(tap) == nil)
+        #expect(ingest(report(4, edge: 1, edgeTouch: 1))?.touchButtonEdges == [])
+        let shared = ingest(report(5, edge: 2, edgeButtons: 4, edgeTouch: 3))
+        #expect(shared?.buttonEdges == [Edge(button: .buttonA, isDown: true), Edge(button: .buttonA, isDown: false)])
+        #expect(shared?.touchButtonEdges == [left, right, leftUp, rightUp])
+    }
+
+    @Test func touchDiscontinuitiesAreSilent() {
+        var parser = RawInputV1Parser()
+        for bytes in [report(0, touch: 1), report(1, touch: 1), report(2, flags: 0x10, edge: 3, touch: 2, edgeTouch: 3),
+                      report(3, touch: 2), report(4, session: 8, touch: 1), report(5, session: 8, epoch: 9, touch: 2),
+                      report(6, flags: 8, session: 8, epoch: 9, touch: 3), report(7, touch: 1), report(8, touch: 1)] {
+            #expect(parser.ingest(reportID: 5, bytes: bytes)?.touchButtonEdges == [])
+        }
+    }
+
+    @Test func clickCountsDragPriorityAndRelease() {
+        var state = RawInputV1TouchButtonState()
+        func edge(_ button: RawInputV1Parser.TouchButton, _ down: Bool, _ now: Double, _ x: CGFloat = 0)
+            -> RawInputV1TouchButtonState.Click? {
+            state.handle(Touch(button: button, isDown: down), at: now, position: CGPoint(x: x, y: 0),
+                         doubleClickInterval: 0.4)
+        }
+        #expect(state.moveEventType.type == .mouseMoved && state.moveEventType.button == .left)
+        #expect(edge(.left, false, 0) == nil)
+        for (i, expected) in [1, 2, 3, 1].enumerated() {
+            let now = Double(i) * 0.1
+            let click = edge(.left, true, now, CGFloat(i * 4))
+            #expect(click?.clickState == Int64(expected))
+            #expect(click?.downType == .leftMouseDown && click?.upType == .leftMouseUp)
+            #expect(edge(.left, true, now) == nil)
+            #expect(state.moveEventType.type == .leftMouseDragged && state.moveEventType.button == .left)
+            #expect(edge(.left, false, now + 0.05, 50) == click)
+        }
+        #expect(edge(.left, true, 1, 12)?.clickState == 1)
+        #expect(edge(.left, false, 1)?.clickState == 1)
+        #expect(edge(.left, true, 1.1, 16.01)?.clickState == 1)
+        #expect(edge(.left, false, 1.1)?.clickState == 1)
+        let right = edge(.right, true, 1.2)
+        #expect(right?.downType == .rightMouseDown && right?.upType == .rightMouseUp)
+        #expect(state.moveEventType.type == .rightMouseDragged && state.moveEventType.button == .right)
+        #expect(edge(.right, false, 1.25) == right)
+        #expect(edge(.right, true, 1.3)?.clickState == 2)
+        #expect(edge(.left, true, 1.4)?.clickState == 1)
+        #expect(state.moveEventType.type == .leftMouseDragged)
+        let releases = state.releaseAll()
+        #expect(releases.map(\.button) == [.left, .right])
+        #expect(releases.map(\.clickState) == [1, 2])
+        #expect(state.moveEventType.type == .mouseMoved)
+        #expect(state.releaseAll().isEmpty)
+        #expect(edge(.left, true, 1.5)?.clickState == 1)
+    }
+
+    @MainActor @Test func touchDeliveryAndLeaseCleanup() {
+        let monitor = DeviceTelemetryMonitor()
+        monitor.updateOfficialClientStatus(false)
+        monitor.configureRawInput(featureResponse: [6, 1]) { _ in true }
+        var enabled = false
+        var state = RawInputV1TouchButtonState()
+        var batches: [[Touch]] = []
+        var releases: [RawInputV1Parser.TouchButton] = []
+        var movement: [Int] = []
+        monitor.isTouchpadEnabled = { enabled }
+        monitor.onRawTouchpadDelta = { dx, _ in movement.append(dx) }
+        monitor.onRawTouchpadButtons = { edges in
+            batches.append(edges)
+            for edge in edges { _ = state.handle(edge, at: 0, position: .zero, doubleClickInterval: 0.5) }
+        }
+        monitor.onRawTouchpadReset = { releases += state.releaseAll().map(\.button) }
+        func send(_ bytes: [UInt8]) { monitor.handleHIDInputReport(reportID: 5, bytes: bytes) }
+        send(report(0))
+        send(report(1, x: 1, edge: 1, edgeTouch: 1))
+        #expect(batches.isEmpty && movement.isEmpty)
+        enabled = true
+        send(report(2, x: 1, edge: 2, edgeTouch: 2))
+        #expect(batches == [[Touch(button: .right, isDown: true), Touch(button: .right, isDown: false)]])
+        send(report(3, x: 3, touch: 1))
+        #expect(movement == [2] && state.moveEventType.type == .leftMouseDragged)
+        send(report(4, flags: 0x10))
+        #expect(releases == [.left])
+        send(report(5, touch: 2))
+        send(report(6, session: 9))
+        #expect(releases == [.left, .right])
+        send(report(7, session: 9, touch: 3))
+        monitor.setRawInputLeaseWanted(false)
+        #expect(releases == [.left, .right, .left, .right])
+        monitor.setRawInputLeaseWanted(true)
+        send(report(8))
+        send(report(9, touch: 1))
+        monitor.stop()
+        #expect(releases == [.left, .right, .left, .right, .left])
+        #expect(state.moveEventType.type == .mouseMoved)
+    }
+
+    @MainActor @Test func cancelAndEpochRecoveryReleaseHeldTouch() {
+        for interruption in [report(2, flags: 0x08), report(2, epoch: 8)] {
+            let monitor = DeviceTelemetryMonitor()
+            monitor.updateOfficialClientStatus(false)
+            monitor.configureRawInput(featureResponse: [6, 1]) { _ in true }
+            var state = RawInputV1TouchButtonState()
+            var released: [RawInputV1Parser.TouchButton] = []
+            monitor.onRawTouchpadButtons = { edges in
+                for edge in edges { _ = state.handle(edge, at: 0, position: .zero, doubleClickInterval: 0.5) }
+            }
+            monitor.onRawTouchpadReset = { released += state.releaseAll().map(\.button) }
+            monitor.handleHIDInputReport(reportID: 5, bytes: report(0))
+            monitor.handleHIDInputReport(reportID: 5, bytes: report(1, touch: 3))
+            monitor.handleHIDInputReport(reportID: 5, bytes: interruption)
+            #expect(released == [.left, .right])
+            #expect(state.moveEventType.type == .mouseMoved)
+            monitor.stop()
+            #expect(released == [.left, .right])
+        }
+    }
+
+    private let display = CGRect(x: 0, y: 0, width: 2560, height: 1600)
+
+    @Test func pointerFractionalMotionAndGain() throws {
+        var tracker = RawInputV1PointerTracker()
+        for i in 0..<10 {
+            let target = tracker.move(dx: 1, dy: 0, at: Double(i) * 0.008,
+                                      observedSystemLocation: i == 0 ? .zero : nil, displayBounds: [display])
+            let point = try #require(target)
+            #expect(abs(point.x - 0.9 * Double(i + 1)) < 1e-8)
+        }
+        var previous = 9.0
+        var gain = 0.9
+        for i in 10..<20 {
+            #expect(!tracker.needsSystemResync(at: Double(i) * 0.008))
+            let target = tracker.move(dx: 20, dy: 0, at: Double(i) * 0.008,
+                                      observedSystemLocation: nil, displayBounds: [display])
+            let point = try #require(target)
+            let nextGain = (point.x - previous) / 20
+            #expect(nextGain >= gain - 1e-8 && nextGain <= 2.200001)
+            if i == 10 { #expect(nextGain > 0.9 && nextGain < 2.2) }
+            previous = point.x
+            gain = nextGain
+        }
+        #expect(abs(gain - 2.2) < 1e-8)
+        let target = tracker.move(dx: -1, dy: 0, at: 0.160, observedSystemLocation: nil,
+                                  displayBounds: [display])
+        let reverse = try #require(target)
+        #expect(reverse.x < previous)
+    }
+
+    @Test func pointerResyncAndButtonPlacement() throws {
+        var tracker = RawInputV1PointerTracker()
+        #expect(tracker.needsSystemResync(at: 0))
+        let target = tracker.move(dx: 20, dy: 0, at: 0, observedSystemLocation: .zero,
+                                  displayBounds: [display])
+        let first = try #require(target)
+        #expect(first.x == 44 && tracker.lastPostedPoint == first)
+        #expect(!tracker.needsSystemResync(at: 0.008))
+        #expect(!tracker.needsSystemResync(at: 0.120))
+        #expect(tracker.needsSystemResync(at: 0.121))
+        #expect(tracker.buttonLocation(at: 0.010, observedSystemLocation: CGPoint(x: 48, y: 0)) == first)
+        let moved = CGPoint(x: 48.1, y: 0)
+        #expect(tracker.buttonLocation(at: 0.020, observedSystemLocation: moved) == moved)
+        #expect(tracker.smoothedSpeed == 0)
+        let external = tracker.move(dx: 1, dy: 0, at: 0.028, observedSystemLocation: CGPoint(x: 10, y: 10),
+                                    displayBounds: [display])
+        #expect(external == CGPoint(x: 10.9, y: 10))
+        let resumed = tracker.move(dx: 1, dy: 0, at: 0.149, observedSystemLocation: .zero, displayBounds: [display])
+        #expect(resumed == CGPoint(x: 0.9, y: 0))
+        #expect(tracker.buttonLocation(at: 0.3, observedSystemLocation: .zero) == .zero)
+        tracker.reset()
+        #expect(tracker.position == nil && tracker.lastPostedPoint == nil && tracker.lastEventTimestamp == nil)
+        #expect(tracker.needsSystemResync(at: 0.301))
+    }
+
+    @Test func pointerCrossesSeamAndClampsOuterEdges() {
+        let bounds = [CGRect(x: -100, y: 0, width: 100, height: 100), display]
+        var tracker = RawInputV1PointerTracker()
+        _ = tracker.move(dx: 1, dy: 0, at: 0, observedSystemLocation: CGPoint(x: -1, y: 5), displayBounds: bounds)
+        _ = tracker.move(dx: 1, dy: 0, at: 0.008, observedSystemLocation: nil, displayBounds: bounds)
+        #expect(abs((tracker.position?.x ?? 0) - 0.8) < 1e-8)
+        _ = tracker.move(dx: -1, dy: 0, at: 0.016, observedSystemLocation: nil, displayBounds: bounds)
+        _ = tracker.move(dx: -200, dy: -20, at: 0.024, observedSystemLocation: nil, displayBounds: bounds)
+        #expect(tracker.position == CGPoint(x: -100, y: 0))
+        _ = tracker.move(dx: 1, dy: 1, at: 1, observedSystemLocation: CGPoint(x: 2559, y: 1599), displayBounds: bounds)
+        #expect(tracker.position == CGPoint(x: 2559, y: 1599))
     }
 
     @Test func sequenceAndCounterWrap() {
@@ -256,8 +457,8 @@ struct RawInputV1Tests {
 
     @Test func wheelPolarity() {
         for delta in [-1, 1, -2, 4, 0] {
-            #expect(Synth.wheelScrollLines(delta: delta, invertNormalWheel: false) == Int32(-delta))
-            #expect(Synth.wheelScrollLines(delta: delta, invertNormalWheel: true) == Int32(delta))
+            #expect(Synth.wheelScrollLines(delta: delta, invertNormalWheel: false) == Int32(delta))
+            #expect(Synth.wheelScrollLines(delta: delta, invertNormalWheel: true) == Int32(-delta))
         }
     }
 
@@ -457,12 +658,12 @@ struct RawInputV1Tests {
         let wheel = try #require(wheels.first)
         let sender = try #require(WhisPromptWheelSource.senderField)
         #expect(wheel.getIntegerValueField(sender) == 0)
-        #expect(wheel.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 1)
+        #expect(wheel.getIntegerValueField(.scrollWheelEventDeltaAxis1) == -1)
         let interceptor = HotkeyInterceptor()
         interceptor.isReverseNormalWheelEnabled = { true }
         interceptor.normalWheelSource = WhisPromptWheelSource { _ in true }
         #expect(interceptor.handleCGEvent(type: .scrollWheel, event: wheel) != nil)
-        #expect(wheel.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 1)
+        #expect(wheel.getIntegerValueField(.scrollWheelEventDeltaAxis1) == -1)
 
         monitor.updateOfficialClientStatus(true)
         monitor.handleHIDInputReport(reportID: 5, bytes: report(3, buttons: 4, wheel: 1))

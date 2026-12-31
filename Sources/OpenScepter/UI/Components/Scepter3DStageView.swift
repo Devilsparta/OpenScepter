@@ -432,7 +432,205 @@ public final class WebGL2StageCoordinator: NSObject, WKScriptMessageHandler {
 
 // MARK: - 100% Offline Self-Contained WebGL2 Engine (`BindingsDeviceStage` Spec)
 
-private enum ScepterWebGL2StageTemplate {
+enum ScepterWebGL2StageTemplate {
+    static let glbParserScript: String = #"""
+  const PART_NAMES = {
+    shell: '外壳',
+    screen: '屏幕',
+    glass: 'AG玻璃',
+    touch: '触控版',
+    A: '按键1',
+    B: '按键2',
+    C: '按键3',
+    wheel: '金属滑轮',
+    acoustic: '声学网',
+    typec: 'typec接口金属边缘',
+  };
+
+  const M4 = {
+    identity: () => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+    mul(a, b, ArrayType = Float32Array) {
+      const o = new ArrayType(16);
+      for (let c = 0; c < 4; c++) {
+        for (let r = 0; r < 4; r++) {
+          o[c*4+r] = a[0*4+r]*b[c*4+0] + a[1*4+r]*b[c*4+1] + a[2*4+r]*b[c*4+2] + a[3*4+r]*b[c*4+3];
+        }
+      }
+      return o;
+    },
+  };
+
+  const KNOWN_PART_NAMES = new Set([...Object.values(PART_NAMES), '按键内腔']);
+
+  function decodeUTF8(bytes) {
+    if (typeof TextDecoder !== 'undefined') return new TextDecoder().decode(bytes);
+    // Standalone JavaScriptCore lacks the browser's TextDecoder.
+    return decodeURIComponent(Array.from(bytes, b => '%' + b.toString(16).padStart(2, '0')).join(''));
+  }
+
+  function localMatrix(node) {
+    if (node.matrix?.length === 16) return node.matrix;
+    const [tx, ty, tz] = node.translation || [0, 0, 0];
+    const [sx, sy, sz] = node.scale || [1, 1, 1];
+    const q = node.rotation || [0, 0, 0, 1];
+    const length = Math.hypot(...q) || 1;
+    const [x, y, z, w] = q.map(v => v / length);
+    // Column-major T * R * S, with each rotation column scaled independently.
+    return [
+      (1-2*(y*y+z*z))*sx, 2*(x*y+w*z)*sx, 2*(x*z-w*y)*sx, 0,
+      2*(x*y-w*z)*sy, (1-2*(x*x+z*z))*sy, 2*(y*z+w*x)*sy, 0,
+      2*(x*z+w*y)*sz, 2*(y*z-w*x)*sz, (1-2*(x*x+y*y))*sz, 0,
+      tx, ty, tz, 1
+    ];
+  }
+
+  function transformGeometry(m, positions, normals, indices) {
+    // Cofactor columns in double precision. Normalization cancels |det|,
+    // avoiding division by a tiny determinant on quantized meshes.
+    const [a,b,c,, d,e,f,, g,h,i] = m;
+    const nx = [e*i-f*h, f*g-d*i, d*h-e*g];
+    const ny = [h*c-i*b, i*a-g*c, g*b-h*a];
+    const nz = [b*f-c*e, c*d-a*f, a*e-b*d];
+    const det = a*nx[0] + b*nx[1] + c*nx[2];
+    if (det < 0) {
+      for (let k = 0; k < indices.length; k += 3) {
+        const tmp = indices[k+1];
+        indices[k+1] = indices[k+2];
+        indices[k+2] = tmp;
+      }
+    }
+    for (let k = 0; k < positions.length; k += 3) {
+      const x = positions[k], y = positions[k+1], z = positions[k+2];
+      positions[k]   = a*x + d*y + g*z + m[12];
+      positions[k+1] = b*x + e*y + h*z + m[13];
+      positions[k+2] = c*x + f*y + i*z + m[14];
+      if (!normals) continue;
+      const u = normals[k], v = normals[k+1], w = normals[k+2];
+      const X = nx[0]*u + ny[0]*v + nz[0]*w;
+      const Y = nx[1]*u + ny[1]*v + nz[1]*w;
+      const Z = nx[2]*u + ny[2]*v + nz[2]*w;
+      const factor = (det < 0 ? -1 : 1) / (Math.hypot(X, Y, Z) || 1);
+      normals[k] = X*factor;
+      normals[k+1] = Y*factor;
+      normals[k+2] = Z*factor;
+    }
+    return { positions, normals: normals || computeNormals(positions, indices), indices };
+  }
+
+  function mergeGeometry({ name, chunks }) {
+    if (chunks.length === 1) return { name, ...chunks[0] };
+    const positions = new Float32Array(chunks.reduce((sum, c) => sum + c.positions.length, 0));
+    const normals = new Float32Array(positions.length);
+    const indices = new Uint32Array(chunks.reduce((sum, c) => sum + c.indices.length, 0));
+    let offset = 0, index = 0;
+    for (const chunk of chunks) {
+      positions.set(chunk.positions, offset);
+      normals.set(chunk.normals, offset);
+      for (const i of chunk.indices) indices[index++] = i + offset / 3;
+      offset += chunk.positions.length;
+    }
+    return { name, positions, normals, indices };
+  }
+
+  function parseGLB(arrayBuffer) {
+    const dv = new DataView(arrayBuffer);
+    if (dv.byteLength < 20 || dv.getUint32(0, true) !== 0x46546C67 || dv.getUint32(4, true) !== 2) {
+      throw new Error('Invalid GLB header');
+    }
+    const jsonLen = dv.getUint32(12, true);
+    const gltf = JSON.parse(decodeUTF8(new Uint8Array(arrayBuffer, 20, jsonLen)));
+    const binHeader = 20 + jsonLen;
+    const bin = new DataView(arrayBuffer, binHeader + 8, dv.getUint32(binHeader, true));
+    const formats = {
+      5120: [1, 'getInt8',   v => Math.max(v / 127, -1)],
+      5121: [1, 'getUint8',  v => v / 255],
+      5122: [2, 'getInt16',  v => Math.max(v / 32767, -1)],
+      5123: [2, 'getUint16', v => v / 65535],
+      5125: [4, 'getUint32'],
+      5126: [4, 'getFloat32']
+    };
+
+    function readAccessor(accIndex, asIndex = false) {
+      const acc = gltf.accessors[accIndex];
+      const view = gltf.bufferViews[acc.bufferView];
+      const [size, getter, normalize] = formats[acc.componentType];
+      const width = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[acc.type];
+      if (!width || (asIndex && (width !== 1 || ![5121, 5123, 5125].includes(acc.componentType)))) {
+        throw new Error('Invalid accessor type');
+      }
+      const stride = view.byteStride || size * width;
+      const start = (view.byteOffset || 0) + (acc.byteOffset || 0);
+      const end = start + (acc.count - 1) * stride + size * width;
+      if (stride < size * width || end > bin.byteLength || end > (view.byteOffset || 0) + view.byteLength) {
+        throw new Error('Accessor exceeds buffer view');
+      }
+      const out = asIndex ? new Uint32Array(acc.count) : new Float32Array(acc.count * width);
+      const convert = !asIndex && acc.normalized && normalize;
+      for (let i = 0; i < acc.count; i++) {
+        for (let c = 0; c < width; c++) {
+          const value = bin[getter](start + i * stride + c * size, true);
+          out[i * width + c] = convert ? convert(value) : value;
+        }
+      }
+      return out;
+    }
+
+    const groups = new Map();
+    function visit(nodeIndex, parentMat, inheritedSemantic) {
+      const node = gltf.nodes[nodeIndex];
+      const world = M4.mul(parentMat, localMatrix(node), Float64Array);
+      const mesh = node.mesh === undefined ? null : gltf.meshes[node.mesh];
+      const name = KNOWN_PART_NAMES.has(node.name) ? node.name
+        : KNOWN_PART_NAMES.has(inheritedSemantic) ? inheritedSemantic
+        : node.name || inheritedSemantic || mesh?.name || '';
+      if (mesh) {
+        const key = name || Symbol();
+        if (!groups.has(key)) groups.set(key, { name, chunks: [] });
+        for (const prim of mesh.primitives) {
+          const positions = readAccessor(prim.attributes.POSITION);
+          const normals = prim.attributes.NORMAL === undefined ? null : readAccessor(prim.attributes.NORMAL);
+          const indices = prim.indices === undefined
+            ? new Uint32Array(positions.length / 3).map((_, i) => i)
+            : readAccessor(prim.indices, true);
+          groups.get(key).chunks.push(transformGeometry(world, positions, normals, indices));
+        }
+      }
+      for (const child of node.children || []) visit(child, world, name);
+    }
+
+    let roots = gltf.scenes?.[gltf.scene || 0]?.nodes;
+    if (!roots) {
+      // Without an explicit scene, avoid visiting child meshes twice.
+      const children = new Set(gltf.nodes.flatMap(n => n.children || []));
+      roots = gltf.nodes.map((_, i) => i).filter(i => !children.has(i));
+    }
+    for (const root of roots) visit(root, M4.identity(), '');
+    return Array.from(groups.values(), mergeGeometry);
+  }
+
+  function computeNormals(pos, idx) {
+    const n = new Float32Array(pos.length);
+    const triCount = idx ? idx.length / 3 : pos.length / 9;
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idx ? idx[t*3] : t*3;
+      const i1 = idx ? idx[t*3+1] : t*3+1;
+      const i2 = idx ? idx[t*3+2] : t*3+2;
+      const ax = pos[i0*3], ay = pos[i0*3+1], az = pos[i0*3+2];
+      const bx = pos[i1*3], by = pos[i1*3+1], bz = pos[i1*3+2];
+      const cx = pos[i2*3], cy = pos[i2*3+1], cz = pos[i2*3+2];
+      const ux = bx-ax, uy = by-ay, uz = bz-az;
+      const vx = cx-ax, vy = cy-ay, vz = cz-az;
+      const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+      for (const k of [i0, i1, i2]) { n[k*3] += nx; n[k*3+1] += ny; n[k*3+2] += nz; }
+    }
+    for (let i = 0; i < n.length; i += 3) {
+      const l = Math.hypot(n[i], n[i+1], n[i+2]) || 1;
+      n[i] /= l; n[i+1] /= l; n[i+2] /= l;
+    }
+    return n;
+  }
+"""#
+
     static let html: String = #"""
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -517,18 +715,7 @@ private enum ScepterWebGL2StageTemplate {
   const TOUCH_OUTLINE_HEX = { orange: 0xFFAEAB, rock: 0x858585, night: 0x999999, white: 0x999999 };
   const WIPE_GLOW_HEX     = { white: 0xB9C9D8, rock: 0x6671AD, orange: 0xFF4916, night: 0x86A0D8 };
 
-  const PART_NAMES = {
-    shell: '外壳',
-    screen: '屏幕',
-    glass: 'AG玻璃',
-    touch: '触控版',
-    A: '按键1',
-    B: '按键2',
-    C: '按键3',
-    wheel: '金属滑轮',
-    acoustic: '声学网',
-    typec: 'typec接口金属边缘',
-  };
+\#(glbParserScript)
 
   const CONTROL_NORMALS = {
     A: [-1, 0, 0],
@@ -569,17 +756,7 @@ private enum ScepterWebGL2StageTemplate {
   // =========================================================================
   // 2. Minimal Fast 4x4 Matrix & Vector Math (Column-Major WebGL)
   // =========================================================================
-  const M4 = {
-    identity: () => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
-    mul(a, b) {
-      const o = new Float32Array(16);
-      for (let c = 0; c < 4; c++) {
-        for (let r = 0; r < 4; r++) {
-          o[c*4+r] = a[0*4+r]*b[c*4+0] + a[1*4+r]*b[c*4+1] + a[2*4+r]*b[c*4+2] + a[3*4+r]*b[c*4+3];
-        }
-      }
-      return o;
-    },
+  Object.assign(M4, {
     perspective(fovDeg, aspect, near, far) {
       const f = 1 / Math.tan(deg2rad(fovDeg) * 0.5);
       const nf = 1 / (near - far);
@@ -672,109 +849,7 @@ private enum ScepterWebGL2StageTemplate {
       inv[14]=(a31*b01-a30*b03-a32*b00)*det; inv[15]=(a20*b03-a21*b01+a22*b00)*det;
       return inv;
     }
-  };
-
-  // =========================================================================
-  // 3. Offline glTF 2.0 Binary (.glb) Parser
-  // =========================================================================
-  function parseGLB(arrayBuffer) {
-    const dv = new DataView(arrayBuffer);
-    if (dv.byteLength < 20 || dv.getUint32(0, true) !== 0x46546C67) {
-      throw new Error('Invalid GLB magic');
-    }
-    const jsonLen = dv.getUint32(12, true);
-    const jsonStr = new TextDecoder('utf-8').decode(new Uint8Array(arrayBuffer, 20, jsonLen));
-    const gltf = JSON.parse(jsonStr);
-    const binHeaderOff = 20 + jsonLen;
-    const binLen = dv.getUint32(binHeaderOff, true);
-    const binStart = binHeaderOff + 8;
-    const binBytes = new Uint8Array(arrayBuffer, binStart, binLen);
-
-    const readAccessor = (accIndex) => {
-      const acc = gltf.accessors[accIndex];
-      const bv = gltf.bufferViews[acc.bufferView];
-      const byteOff = (bv.byteOffset || 0) + (acc.byteOffset || 0);
-      const comps = acc.type === 'VEC3' ? 3 : acc.type === 'VEC2' ? 2 : 1;
-      const stride = bv.byteStride || 0;
-      const count = acc.count;
-      const compType = acc.componentType;
-
-      if (stride === 0 || stride === comps * (compType === 5126 || compType === 5125 ? 4 : 2)) {
-        if (compType === 5126) {
-          const out = new Float32Array(count * comps);
-          const src = new DataView(binBytes.buffer, binBytes.byteOffset + byteOff, count * comps * 4);
-          for (let i = 0; i < count * comps; i++) out[i] = src.getFloat32(i * 4, true);
-          return out;
-        }
-        if (compType === 5125) {
-          const out = new Uint32Array(count * comps);
-          const src = new DataView(binBytes.buffer, binBytes.byteOffset + byteOff, count * comps * 4);
-          for (let i = 0; i < count * comps; i++) out[i] = src.getUint32(i * 4, true);
-          return out;
-        }
-        if (compType === 5123) {
-          const out = new Uint32Array(count * comps);
-          const src = new DataView(binBytes.buffer, binBytes.byteOffset + byteOff, count * comps * 2);
-          for (let i = 0; i < count * comps; i++) out[i] = src.getUint16(i * 2, true);
-          return out;
-        }
-      }
-      // Strided fallback
-      const out = compType === 5126 ? new Float32Array(count * comps) : new Uint32Array(count * comps);
-      const src = new DataView(binBytes.buffer, binBytes.byteOffset + byteOff);
-      for (let i = 0; i < count; i++) {
-        for (let c = 0; c < comps; c++) {
-          const o = i * stride + c * (compType === 5123 ? 2 : 4);
-          out[i * comps + c] = compType === 5126 ? src.getFloat32(o, true)
-            : compType === 5125 ? src.getUint32(o, true) : src.getUint16(o, true);
-        }
-      }
-      return out;
-    };
-
-    const parts = [];
-    const sceneNodes = (gltf.scenes && gltf.scenes[0] && gltf.scenes[0].nodes) || gltf.nodes.map((_, i) => i);
-    for (const ni of sceneNodes) {
-      const node = gltf.nodes[ni];
-      if (node.mesh === undefined) continue;
-      const mesh = gltf.meshes[node.mesh];
-      const prim = mesh.primitives[0];
-      const pos = readAccessor(prim.attributes.POSITION);
-      const norm = prim.attributes.NORMAL !== undefined ? readAccessor(prim.attributes.NORMAL) : computeNormals(pos, null);
-      const idx = prim.indices !== undefined ? readAccessor(prim.indices) : null;
-      const scale = node.scale || [1, 1, 1];
-      const trans = node.translation || [0, 0, 0];
-      for (let i = 0; i < pos.length; i += 3) {
-        pos[i]     = pos[i]     * scale[0] + trans[0];
-        pos[i + 1] = pos[i + 1] * scale[1] + trans[1];
-        pos[i + 2] = pos[i + 2] * scale[2] + trans[2];
-      }
-      parts.push({ name: node.name || mesh.name, positions: pos, normals: norm, indices: idx });
-    }
-    return parts;
-  }
-
-  function computeNormals(pos, idx) {
-    const n = new Float32Array(pos.length);
-    const triCount = idx ? idx.length / 3 : pos.length / 9;
-    for (let t = 0; t < triCount; t++) {
-      const i0 = idx ? idx[t*3] : t*3;
-      const i1 = idx ? idx[t*3+1] : t*3+1;
-      const i2 = idx ? idx[t*3+2] : t*3+2;
-      const ax = pos[i0*3], ay = pos[i0*3+1], az = pos[i0*3+2];
-      const bx = pos[i1*3], by = pos[i1*3+1], bz = pos[i1*3+2];
-      const cx = pos[i2*3], cy = pos[i2*3+1], cz = pos[i2*3+2];
-      const ux = bx-ax, uy = by-ay, uz = bz-az;
-      const vx = cx-ax, vy = cy-ay, vz = cz-az;
-      const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
-      for (const k of [i0, i1, i2]) { n[k*3] += nx; n[k*3+1] += ny; n[k*3+2] += nz; }
-    }
-    for (let i = 0; i < n.length; i += 3) {
-      const l = Math.hypot(n[i], n[i+1], n[i+2]) || 1;
-      n[i] /= l; n[i+1] /= l; n[i+2] /= l;
-    }
-    return n;
-  }
+  });
 
   // =========================================================================
   // 4. 10-Part Chamfered Procedural CAD Fallback Mesh (Same 10 Official Names)
@@ -1958,18 +2033,16 @@ private enum ScepterWebGL2StageTemplate {
     };
 
     // Opaque pass first
-    let deferredTouch = null;
+    const deferredTouches = [];
     for (const m of renderMeshes) {
       if (m.role === 'touch' && !state.touchEnabled) {
-        deferredTouch = m;
+        deferredTouches.push(m);
         continue;
       }
       drawPart(m, 1.0);
     }
     // Semi-transparent dimmed touchpad when disabled (opacity 0.28)
-    if (deferredTouch) {
-      drawPart(deferredTouch, 0.28);
-    }
+    for (const touch of deferredTouches) drawPart(touch, 0.28);
     gl.disable(gl.POLYGON_OFFSET_FILL);
 
     // Touchpad 28-degree crease outline pass
