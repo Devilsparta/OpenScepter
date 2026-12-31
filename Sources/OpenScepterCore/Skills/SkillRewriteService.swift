@@ -130,6 +130,7 @@ public final class SkillRewriteService {
         bundleID: String,
         customVocabulary: [String],
         globalExtraRule: String = "",
+        onExecutionMetadata: (@Sendable (LLMExecutionMetadata) -> Void)? = nil,
         onAccumulatedText: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
         let systemPrompt = Self.buildSystemPrompt(skill: skill, globalExtraRule: globalExtraRule)
@@ -140,7 +141,7 @@ public final class SkillRewriteService {
             customVocabulary: customVocabulary
         )
 
-        return try await service.stream(onAccumulatedText: onAccumulatedText) { configuration in
+        return try await service.stream(onExecutionMetadata: onExecutionMetadata, onAccumulatedText: onAccumulatedText) { configuration in
             MouthpieceRequestBuilder.body(configuration: configuration, messages: [
                 .init(role: "system", content: systemPrompt),
                 .init(role: "user", content: userPrompt)

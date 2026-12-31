@@ -370,6 +370,7 @@ public final class MouthpieceService: Sendable {
     public func execute(
         _ plan: MouthpieceExecutionPlan, appName: String, bundleID: String,
         customVocabulary: [String], globalExtraRule: String,
+        onExecutionMetadata: (@Sendable (LLMExecutionMetadata) -> Void)? = nil,
         onAccumulatedText: @escaping @Sendable (String) async -> Void
     ) async throws -> String? {
         func context(_ source: String?, _ instruction: String) -> MouthpieceContext {
@@ -382,24 +383,27 @@ public final class MouthpieceService: Sendable {
         case .applySkillToSource(let skill, let text), .applySkillToSpeech(let skill, let text):
             return try await SkillRewriteService(router: router, session: session).streamApply(
                 skill: skill, transcript: text, appName: appName, bundleID: bundleID,
-                customVocabulary: customVocabulary, globalExtraRule: globalExtraRule, onAccumulatedText: onAccumulatedText
+                customVocabulary: customVocabulary, globalExtraRule: globalExtraRule,
+                onExecutionMetadata: onExecutionMetadata, onAccumulatedText: onAccumulatedText
             )
         case .modifySourceWithSkill(let skill, let source, let instruction):
             let requestContext = context(source, instruction)
-            return try await stream(onAccumulatedText: onAccumulatedText) { config in
+            return try await stream(onExecutionMetadata: onExecutionMetadata, onAccumulatedText: onAccumulatedText) { config in
                 MouthpieceRequestBuilder.buildRequestBody(configuration: config, context: requestContext,
                                                            skill: skill, globalExtraRule: globalExtraRule)
             }
         case .freeformMouthpiece(let source, let instruction):
-            return try await streamRewrite(context: context(source, instruction), onAccumulatedText: onAccumulatedText)
+            return try await streamRewrite(context: context(source, instruction),
+                                           onExecutionMetadata: onExecutionMetadata, onAccumulatedText: onAccumulatedText)
         }
     }
 
     public func streamRewrite(
         context: MouthpieceContext,
+        onExecutionMetadata: (@Sendable (LLMExecutionMetadata) -> Void)? = nil,
         onAccumulatedText: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
-        try await stream(onAccumulatedText: onAccumulatedText) { config in
+        try await stream(onExecutionMetadata: onExecutionMetadata, onAccumulatedText: onAccumulatedText) { config in
             MouthpieceRequestBuilder.buildRequestBody(configuration: config, context: context)
         }
     }
@@ -419,10 +423,11 @@ public final class MouthpieceService: Sendable {
         return request
     }
 
-    func stream(onAccumulatedText: @escaping @Sendable (String) async -> Void,
+    func stream(onExecutionMetadata: (@Sendable (LLMExecutionMetadata) -> Void)? = nil,
+                onAccumulatedText: @escaping @Sendable (String) async -> Void,
                 build: @escaping @Sendable (MouthpieceConfiguration) -> MouthpieceRequestBuilder.ChatCompletionBody
     ) async throws -> String {
-        try await router.route(reset: { await onAccumulatedText("") }) { [self] config, timeout in
+        try await router.route(reset: { await onAccumulatedText("") }, onExecutionMetadata: onExecutionMetadata) { [self] config, timeout in
             let request = try request(config, timeout: timeout, body: build(config))
             let (bytes, response) = try await session.bytes(for: request)
             defer { bytes.task.cancel() }

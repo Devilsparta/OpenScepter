@@ -150,8 +150,16 @@ struct ProfileTransferTests {
         try store.save()
         let archived = store.credentials
         let historyURL = root.appendingPathComponent("history.json")
-        let history = Data("private-history".utf8)
-        try history.write(to: historyURL)
+        HistoryStore(baseDirectory: root).append(
+            HistoryRecord(kind: .dictation, appName: "Test", resultText: "private-history", llmRoute: "backup",
+                          llmModel: "private-history-model", llmLatencyMs: 45, llmFailoverReason: "timeout")
+        )
+        let history = try Data(contentsOf: historyURL)
+        let exported = try Service.exportData(config: store.config, candidates: memory.pendingCandidates, appVersion: version)
+        let json = String(decoding: exported, as: UTF8.self)
+        for field in ["history.json", "private-history", "resultText", "llmRoute", "llmLatencyMs", "llmFailoverReason"] {
+            #expect(!json.contains(field))
+        }
         let original = try Data(contentsOf: store.credentialsFileURL) + Data("\n".utf8)
         try original.write(to: store.credentialsFileURL)
         let suggestion = candidate("pending")

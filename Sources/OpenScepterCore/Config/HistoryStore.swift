@@ -14,6 +14,10 @@ public struct HistoryRecord: Identifiable, Codable, Equatable, Sendable {
     public let voiceInstruction: String?
     public let resultText: String
     public let appliedSkillName: String?
+    public let llmRoute: String?
+    public let llmModel: String?
+    public let llmLatencyMs: Int?
+    public let llmFailoverReason: String?
 
     public init(
         id: UUID = UUID(),
@@ -23,7 +27,11 @@ public struct HistoryRecord: Identifiable, Codable, Equatable, Sendable {
         sourceText: String? = nil,
         voiceInstruction: String? = nil,
         resultText: String,
-        appliedSkillName: String? = nil
+        appliedSkillName: String? = nil,
+        llmRoute: String? = nil,
+        llmModel: String? = nil,
+        llmLatencyMs: Int? = nil,
+        llmFailoverReason: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -33,6 +41,75 @@ public struct HistoryRecord: Identifiable, Codable, Equatable, Sendable {
         self.voiceInstruction = voiceInstruction
         self.resultText = resultText
         self.appliedSkillName = appliedSkillName
+        self.llmRoute = llmRoute.flatMap(LLMRouteKind.init(rawValue:))?.rawValue
+        self.llmModel = llmModel.flatMap(DualCloudLLMRouter.sanitizedModel)
+        self.llmLatencyMs = llmLatencyMs
+        self.llmFailoverReason = llmFailoverReason.map(DualCloudLLMRouter.validatedReason)
+    }
+
+    // Apply the same attribution checks when loading older or manually edited local files.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            id: values.decode(UUID.self, forKey: .id),
+            timestamp: values.decode(Date.self, forKey: .timestamp),
+            kind: values.decode(HistoryRecordKind.self, forKey: .kind),
+            appName: values.decode(String.self, forKey: .appName),
+            sourceText: values.decodeIfPresent(String.self, forKey: .sourceText),
+            voiceInstruction: values.decodeIfPresent(String.self, forKey: .voiceInstruction),
+            resultText: values.decode(String.self, forKey: .resultText),
+            appliedSkillName: values.decodeIfPresent(String.self, forKey: .appliedSkillName),
+            llmRoute: values.decodeIfPresent(String.self, forKey: .llmRoute),
+            llmModel: values.decodeIfPresent(String.self, forKey: .llmModel),
+            llmLatencyMs: values.decodeIfPresent(Int.self, forKey: .llmLatencyMs),
+            llmFailoverReason: values.decodeIfPresent(String.self, forKey: .llmFailoverReason)
+        )
+    }
+
+    public init(kind: HistoryRecordKind, appName: String, sourceText: String? = nil,
+                voiceInstruction: String? = nil, resultText: String, appliedSkillName: String? = nil,
+                execution: LLMExecutionMetadata?) {
+        self.init(kind: kind, appName: appName, sourceText: sourceText, voiceInstruction: voiceInstruction,
+                  resultText: resultText, appliedSkillName: appliedSkillName, llmRoute: execution?.route.rawValue,
+                  llmModel: execution?.route == .fallbackRaw ? nil : execution?.model,
+                  llmLatencyMs: execution?.latencyMs, llmFailoverReason: execution?.failoverReason)
+    }
+
+    public var hasLLMAttribution: Bool { routeKind != nil }
+
+    private var routeKind: LLMRouteKind? { llmRoute.flatMap(LLMRouteKind.init(rawValue:)) }
+
+    public var llmAttributionDisplayText: String? {
+        guard let routeKind else { return nil }
+        var pieces = [String]()
+        switch routeKind {
+        case .primary: pieces.append("主路")
+        case .backup: pieces.append("备路接管")
+        case .fallbackRaw: pieces.append("原声兜底")
+        }
+        if routeKind != .fallbackRaw {
+            if let model = llmModel, !model.isEmpty { pieces.append(model) }
+            if let ms = llmLatencyMs, ms >= 0 { pieces.append("\(ms)ms") }
+        }
+        var label = pieces.joined(separator: " · ")
+        if routeKind != .primary, let reason = humanReason { label += "（\(reason)）" }
+        return label
+    }
+
+    private var humanReason: String? {
+        guard let llmFailoverReason else { return nil }
+        switch DualCloudLLMRouter.validatedReason(llmFailoverReason) {
+        case "timeout": return "主路超时"
+        case "circuit_open": return "主路熔断"
+        case "network_error": return "主路断网"
+        case "empty_response": return "主路空响应"
+        case "primary_unconfigured": return "主路未配置"
+        case "missing_api_key": return "未配置密钥"
+        case "invalid_base_url": return "接口地址无效"
+        case "http_429": return "主路限流 429"
+        case let code where code.hasPrefix("http_"): return "主路 HTTP \(code.dropFirst(5))"
+        default: return nil
+        }
     }
 
     public var characterCount: Int {

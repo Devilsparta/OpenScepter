@@ -2,6 +2,7 @@ import AVFoundation
 import Cocoa
 import Combine
 import OpenScepterCore
+import os
 
 public struct HardwareKeyPulse: Equatable {
     public let keyCode: UInt16
@@ -2356,6 +2357,7 @@ public final class AppCoordinator: ObservableObject {
                 )
 
                 let skillService = SkillRewriteService(router: self.llmRouter)
+                let execution = OSAllocatedUnfairLock<LLMExecutionMetadata?>(initialState: nil)
 
                 do {
                     let rewritten = try await skillService.streamApply(
@@ -2364,7 +2366,8 @@ public final class AppCoordinator: ObservableObject {
                         appName: targetApp.name,
                         bundleID: targetApp.bundleIdentifier,
                         customVocabulary: VocabularyCorrector.hotwords(from: cfg.customVocabulary),
-                        globalExtraRule: cfg.globalSkillExtraRule
+                        globalExtraRule: cfg.globalSkillExtraRule,
+                        onExecutionMetadata: { metadata in execution.withLock { $0 = metadata } }
                     ) { [weak self] partial in
                         await MainActor.run { [weak self] in
                             guard let self, !Task.isCancelled, self.audioSessionGeneration == drainGeneration,
@@ -2384,7 +2387,8 @@ public final class AppCoordinator: ObservableObject {
                             appName: targetApp.name,
                             sourceText: finalText,
                             resultText: rewritten,
-                            appliedSkillName: skill.name
+                            appliedSkillName: skill.name,
+                            execution: execution.withLock { $0 }
                         )
                     )
 
@@ -2398,7 +2402,9 @@ public final class AppCoordinator: ObservableObject {
                 } catch {
                     guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                     let fallback = CloudRewriteFallback(mode: .generate, transcript: rawFinal)
-                    self.historyStore.append(HistoryRecord(kind: .dictation, appName: targetApp.name, resultText: rawFinal))
+                    self.historyStore.append(HistoryRecord(
+                        kind: .dictation, appName: targetApp.name, resultText: rawFinal, execution: execution.withLock { $0 }
+                    ))
                     await self.deliverTextToFocus(rawFinal, targetPID: targetApp.processIdentifier,
                                                   replaceWholeField: false, successToastMessage: fallback.toast)
                 }
@@ -2634,12 +2640,14 @@ public final class AppCoordinator: ObservableObject {
                                                             selectedSkill: selectedSkill)
                 let cfg = self.configStore.config
                 let service = MouthpieceService(router: self.llmRouter)
+                let execution = OSAllocatedUnfairLock<LLMExecutionMetadata?>(initialState: nil)
                 let rewritten: String
                 do {
                     let output = try await service.execute(
                         plan, appName: captured.app.name, bundleID: captured.app.bundleIdentifier,
                         customVocabulary: VocabularyCorrector.hotwords(from: cfg.customVocabulary),
-                        globalExtraRule: cfg.globalSkillExtraRule
+                        globalExtraRule: cfg.globalSkillExtraRule,
+                        onExecutionMetadata: { metadata in execution.withLock { $0 = metadata } }
                     ) { [weak self] partial in
                         await MainActor.run { [weak self] in
                             guard let self, !Task.isCancelled, self.audioSessionGeneration == drainGeneration,
@@ -2662,7 +2670,9 @@ public final class AppCoordinator: ObservableObject {
                     let fallback = plan.fallback(rawInstruction: rawInstruction)
                     switch fallback {
                     case .insert(let text):
-                        self.historyStore.append(HistoryRecord(kind: .dictation, appName: captured.app.name, resultText: text))
+                        self.historyStore.append(HistoryRecord(
+                            kind: .dictation, appName: captured.app.name, resultText: text, execution: execution.withLock { $0 }
+                        ))
                         await self.deliverTextToFocus(text, targetPID: captured.app.processIdentifier,
                                                       replaceWholeField: false, successToastMessage: fallback.toast)
                     case .preserve:
@@ -2680,7 +2690,8 @@ public final class AppCoordinator: ObservableObject {
                     sourceText: captured.sourceText,
                     voiceInstruction: instruction.isEmpty ? nil : instruction,
                     resultText: rewritten,
-                    appliedSkillName: selectedSkill?.name
+                    appliedSkillName: selectedSkill?.name,
+                    execution: execution.withLock { $0 }
                 )
                 self.historyStore.append(newRecord)
                 self.vocabMemoryStore.ingestRecords(

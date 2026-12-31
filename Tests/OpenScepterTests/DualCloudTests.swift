@@ -9,6 +9,7 @@ private final class CloudProtocol: URLProtocol {
         var stalled = false
         var stopped = false
         var primaryStatus = 503
+        var backupStatus = 200
     }
     static let state = OSAllocatedUnfairLock(initialState: State())
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -33,7 +34,7 @@ private final class CloudProtocol: URLProtocol {
             $0.requests.append(captured)
             return $0
         }
-        let status = primary && !state.stalled ? state.primaryStatus : 200
+        let status = primary ? (state.stalled ? 200 : state.primaryStatus) : state.backupStatus
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         if primary && state.stalled {
@@ -389,13 +390,19 @@ struct DualCloudTests {
         CloudProtocol.state.withLock { $0.stalled = true }
         let router = DualCloudLLMRouter(primary: primary, backup: backup, primaryTimeout: 2)
         let previews = OSAllocatedUnfairLock(initialState: [String]())
+        let capture = RoutingCapture()
         let start = ContinuousClock.now
-        let result = try await MouthpieceService(router: router, session: session).streamRewrite(context: context) { text in
+        let result = try await MouthpieceService(router: router, session: session).streamRewrite(
+            context: context, onExecutionMetadata: capture.observe
+        ) { text in
             previews.withLock { $0.append(text) }
         }
         let elapsed = start.duration(to: .now)
         #expect(elapsed >= .milliseconds(1900) && elapsed < .seconds(4))
         #expect(result == "OK")
+        let metadata = try #require(capture.executions.first)
+        #expect(metadata.route == .backup && metadata.failoverReason == "timeout")
+        #expect(metadata.latencyMs >= 1900 && metadata.model == backup.model)
         #expect(CloudProtocol.state.withLock { $0.stopped })
         #expect(calls.map(\.timeoutInterval) == [2, 12])
         #expect(previews.withLock { $0 } == ["partial", "", "", "OK"])
@@ -418,8 +425,9 @@ struct DualCloudTests {
     @Test func callerCancellationDoesNotRetry() async {
         let router = DualCloudLLMRouter(primary: primary, backup: backup)
         let (events, signal) = AsyncStream<Void>.makeStream()
+        let capture = RoutingCapture()
         let task = Task {
-            try await router.route(reset: { Issue.record("Unexpected retry") }) { [primary] config, _ in
+            try await router.route(reset: { Issue.record("Unexpected retry") }, onExecutionMetadata: capture.observe) { [primary] config, _ in
                 #expect(config == primary)
                 signal.yield()
                 try await Task.sleep(for: .seconds(5))
@@ -431,6 +439,7 @@ struct DualCloudTests {
         task.cancel()
         await #expect(throws: CancellationError.self) { _ = try await task.value }
         #expect(router.breaker.consecutiveFailures == 0)
+        #expect(capture.executions.isEmpty)
     }
 
     @Test func verbatimFallback() {
@@ -445,15 +454,54 @@ struct DualCloudTests {
 }
 
 extension DualCloudTests {
+    @Test func skillAndMouthpieceSharePrivateAttributionOnSuccessAndExhaustion() async throws {
+        let speech = "PRIVATE_SPEECH_SENTINEL_XYZ"
+        let key = "sk-secret-do-not-log-99999"
+        let primary = MouthpieceConfiguration(baseURL: self.primary.baseURL, apiKey: key)
+        let capture = RoutingCapture()
+        let router = DualCloudLLMRouter(primary: primary, backup: backup, logSink: capture.sink)
+        let skill = VoiceSkill(name: "Test", systemPrompt: "Translate")
+        let service = SkillRewriteService(router: router, session: session)
+        func dictate() async throws -> String {
+            try await service.streamApply(skill: skill, transcript: speech, appName: "Test", bundleID: "test",
+                                          customVocabulary: [], onExecutionMetadata: capture.observe) { _ in }
+        }
+        let result = try await dictate()
+        #expect(result == "OK")
+        #expect(capture.executions.first?.route == .backup && capture.executions.first?.failoverReason == "http_503")
+        CloudProtocol.state.withLock { $0.backupStatus = 502 }
+        await #expect(throws: MouthpieceError.self) { _ = try await dictate() }
+
+        let mouthpiece = MouthpieceService(router: router, session: session)
+        for source in [nil, "original"] {
+            router.breaker.reset()
+            let plan = MouthpieceExecutionPlan.freeformMouthpiece(sourceText: source, instruction: speech)
+            await #expect(throws: MouthpieceError.self) {
+                _ = try await mouthpiece.execute(plan, appName: "Test", bundleID: "test", customVocabulary: [],
+                                                  globalExtraRule: "", onExecutionMetadata: capture.observe) { _ in }
+            }
+            #expect(plan.fallback(rawInstruction: speech) == (source == nil ? .insert(speech) : .preserve))
+        }
+        #expect(calls.count == 8)
+        #expect(capture.executions.count == 4)
+        #expect(capture.executions.dropFirst().allSatisfy { $0.route == .fallbackRaw && $0.failoverReason == "http_502" })
+        #expect(capture.lines.filter { $0.contains("route=fallback_raw") }.count == 3)
+        for value in [speech, key, backup.apiKey, "Authorization", "Bearer", "invalid credentials", "original", "OK"] {
+            #expect(!capture.lines.contains { $0.contains(value) })
+            #expect(!String(describing: capture.executions).contains(value))
+        }
+    }
+
     @Test func mouthpiecePlansRouteShortTextAndSkipSilentRequests() async throws {
         let service = MouthpieceService(configuration: backup, session: session)
         let skill = VoiceSkill(name: "Test", systemPrompt: "Skill persona", minCharacterCountForRewrite: 50)
+        let capture = RoutingCapture()
         func run(_ plan: MouthpieceExecutionPlan) async throws -> String? {
             try await service.execute(plan, appName: "Test", bundleID: "test", customVocabulary: ["Acme"],
-                                      globalExtraRule: "Extra rule") { _ in }
+                                      globalExtraRule: "Extra rule", onExecutionMetadata: capture.observe) { _ in }
         }
         let dismissal = try await run(.dismissSilently)
-        #expect(dismissal == nil && calls.isEmpty)
+        #expect(dismissal == nil && calls.isEmpty && capture.executions.isEmpty)
         for plan in [MouthpieceExecutionPlan.applySkillToSource(skill: skill, sourceText: "A"),
                      .applySkillToSpeech(skill: skill, transcript: "B"),
                      .modifySourceWithSkill(skill: skill, sourceText: "C", instruction: "D"),
@@ -462,6 +510,8 @@ extension DualCloudTests {
             let text = try await run(plan)
             #expect(text == "OK")
         }
+        #expect(capture.executions.count == 5)
+        #expect(capture.executions.allSatisfy { $0.route == .primary && $0.model == backup.model })
         let bodies = try calls.map { request in
             try JSONDecoder().decode(MouthpieceRequestBuilder.ChatCompletionBody.self, from: #require(request.httpBody))
         }

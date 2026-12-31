@@ -229,7 +229,7 @@ struct HistoryAndVocabPageView: View {
         let isHovered = hoveredRecordID == record.id
         let isCopied = copiedRecordID == record.id
         let hasSkillSource = (record.appliedSkillName != nil && !(record.sourceText?.isEmpty ?? true))
-        let canExpand = (record.kind == .mouthpiece) || hasSkillSource
+        let canExpand = (record.kind == .mouthpiece) || hasSkillSource || record.hasLLMAttribution
 
         return PorcelainCard(background: .white, borderColor: OSTheme.cardBorder, padding: 16) {
             VStack(alignment: .leading, spacing: 10) {
@@ -276,6 +276,9 @@ struct HistoryAndVocabPageView: View {
                             if record.kind == .mouthpiece {
                                 return isExpanded ? "收起过程" : "查看改写过程"
                             }
+                            if record.sourceText?.isEmpty ?? true {
+                                return isExpanded ? "收起详情" : "查看详情"
+                            }
                             return isExpanded ? "收起原话" : "查看口述原话"
                         }()
                         Button(expandLabel) {
@@ -319,6 +322,9 @@ struct HistoryAndVocabPageView: View {
 
                 if canExpand && isExpanded {
                     VStack(alignment: .leading, spacing: 8) {
+                        if let badge = record.llmAttributionDisplayText {
+                            attributionPill(badge, route: record.llmRoute)
+                        }
                         if let src = record.sourceText, !src.isEmpty {
                             detailBlock(
                                 title: record.kind == .mouthpiece ? "修改前原文" : "口述原话",
@@ -336,6 +342,20 @@ struct HistoryAndVocabPageView: View {
         .onHover { hovering in
             hoveredRecordID = hovering ? record.id : (hoveredRecordID == record.id ? nil : hoveredRecordID)
         }
+    }
+
+    private func attributionPill(_ badge: String, route: String?) -> some View {
+        let backup = route == LLMRouteKind.backup.rawValue
+        let symbol = backup ? "arrow.triangle.swap" : (route == LLMRouteKind.fallbackRaw.rawValue ? "waveform" : "cpu")
+        return Label(badge, systemImage: symbol)
+            .font(.system(size: 10.5, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(backup ? OSTheme.brandOrangeDeep : OSTheme.inkSecondary)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(backup ? OSTheme.brandOrangeSoftBg : OSTheme.cardSubtleBg, in: Capsule())
+            .overlay(Capsule().strokeBorder(backup ? OSTheme.coralButtonBorder : OSTheme.cardBorder, lineWidth: 0.8))
     }
 
     private func detailBlock(title: String, content: String) -> some View {
