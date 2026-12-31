@@ -9,10 +9,18 @@ private enum HistoryFilterTab: String, CaseIterable, Identifiable {
     case vocabulary = "个人热词库"
 
     var id: String { rawValue }
+
+    var recordKind: HistoryRecordKind? {
+        switch self {
+        case .all, .vocabulary: nil
+        case .dictation: .dictation
+        case .mouthpiece: .mouthpiece
+        }
+    }
 }
 
 struct HistoryAndVocabPageView: View {
-    @ObservedObject var coordinator: AppCoordinator
+    let coordinator: AppCoordinator
     @ObservedObject var configStore: ConfigStore
     @ObservedObject var historyStore: HistoryStore
     @ObservedObject var vocabMemoryStore: VocabularyMemoryStore
@@ -20,9 +28,7 @@ struct HistoryAndVocabPageView: View {
     @State private var selectedTab: HistoryFilterTab = .all
     @State private var searchQuery: String = ""
     @State private var newWordInput: String = ""
-    @State private var expandedRecordIDs: Set<UUID> = []
-    @State private var copiedRecordID: UUID?
-    @State private var hoveredRecordID: UUID?
+    @State private var pagination = HistoryPagination()
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -116,6 +122,11 @@ struct HistoryAndVocabPageView: View {
                 historyListContent
             }
         }
+        .onChange(of: selectedTab) { pagination.reset() }
+        .onChange(of: searchQuery) { pagination.reset() }
+        .onChange(of: historyStore.records.isEmpty) { _, isEmpty in
+            if isEmpty { pagination.reset() }
+        }
         .onAppear {
             vocabMemoryStore.ingestRecords(
                 historyStore.records,
@@ -127,35 +138,22 @@ struct HistoryAndVocabPageView: View {
     // MARK: - History List
 
     private var filteredRecords: [HistoryRecord] {
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return historyStore.records.filter { rec in
-            switch selectedTab {
-            case .dictation:
-                guard rec.kind == .dictation else { return false }
-            case .mouthpiece:
-                guard rec.kind == .mouthpiece else { return false }
-            case .all, .vocabulary:
-                break
-            }
-            guard !query.isEmpty else { return true }
-            return rec.resultText.lowercased().contains(query)
-                || (rec.sourceText?.lowercased().contains(query) ?? false)
-                || (rec.voiceInstruction?.lowercased().contains(query) ?? false)
-                || (rec.appliedSkillName?.lowercased().contains(query) ?? false)
-                || rec.appName.lowercased().contains(query)
-        }
+        HistoryRecord.filtered(historyStore.records, kind: selectedTab.recordKind, query: searchQuery)
     }
 
     private var historyListContent: some View {
-        ScrollView {
-            VStack(spacing: 12) {
+        let matches = filteredRecords
+        let visible = pagination.visibleSlice(of: matches)
+        let total = matches.count
+        return ScrollView {
+            LazyVStack(spacing: 12) {
                 // Quick orange banner on All / Mouthpiece tabs when pending vocabulary candidates exist
                 if (selectedTab == .all || selectedTab == .mouthpiece),
                    !vocabMemoryStore.pendingCandidates.isEmpty {
                     pendingVocabQuickBanner(count: vocabMemoryStore.pendingCandidates.count)
                 }
 
-                if filteredRecords.isEmpty {
+                if matches.isEmpty {
                     PorcelainCard(background: OSTheme.cardSubtleBg, borderColor: OSTheme.cardBorder, padding: 36) {
                         VStack(spacing: 10) {
                             Image(systemName: "tray")
@@ -171,8 +169,24 @@ struct HistoryAndVocabPageView: View {
                         .frame(maxWidth: .infinity)
                     }
                 } else {
-                    ForEach(filteredRecords) { record in
-                        historyCard(record)
+                    ForEach(visible) { record in
+                        HistoryRecordRowView(record: record)
+                    }
+
+                    if pagination.hasMore(total: total) {
+                        let remaining = pagination.remainingCount(total: total)
+                        // Keep the one-point trigger and button in the same lazy row during fast scrolling.
+                        VStack(spacing: 12) {
+                            Color.clear
+                                .frame(height: 1)
+                                .onAppear { pagination.loadMore(total: total) }
+
+                            Button("加载更多（剩余 \(remaining) 条）") {
+                                pagination.loadMore(total: total)
+                            }
+                            .buttonStyle(CoralPillButtonStyle())
+                        }
+                        .id(visible.count)
                     }
 
                     HStack {
@@ -223,11 +237,17 @@ struct HistoryAndVocabPageView: View {
                 .strokeBorder(OSTheme.coralButtonBorder, lineWidth: 1)
         )
     }
+}
 
-    private func historyCard(_ record: HistoryRecord) -> some View {
-        let isExpanded = expandedRecordIDs.contains(record.id)
-        let isHovered = hoveredRecordID == record.id
-        let isCopied = copiedRecordID == record.id
+private struct HistoryRecordRowView: View {
+    let record: HistoryRecord
+
+    @State private var isHovered = false
+    @State private var isCopied = false
+    @State private var isExpanded = false
+    @State private var copyResetTask: Task<Void, Never>?
+
+    var body: some View {
         let hasSkillSource = (record.appliedSkillName != nil && !(record.sourceText?.isEmpty ?? true))
         let canExpand = (record.kind == .mouthpiece) || hasSkillSource || record.hasLLMAttribution
 
@@ -265,7 +285,7 @@ struct HistoryAndVocabPageView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(OSTheme.inkSecondary)
 
-                    Text("· \(Self.timeFormatter.string(from: record.timestamp))")
+                    Text("· \(historyTimeFormatter.string(from: record.timestamp))")
                         .font(.system(size: 11.5))
                         .foregroundStyle(OSTheme.inkMuted)
 
@@ -283,11 +303,7 @@ struct HistoryAndVocabPageView: View {
                         }()
                         Button(expandLabel) {
                             withAnimation(.easeInOut(duration: 0.16)) {
-                                if isExpanded {
-                                    expandedRecordIDs.remove(record.id)
-                                } else {
-                                    expandedRecordIDs.insert(record.id)
-                                }
+                                isExpanded.toggle()
                             }
                         }
                         .buttonStyle(.plain)
@@ -300,11 +316,13 @@ struct HistoryAndVocabPageView: View {
                             let pb = NSPasteboard.general
                             pb.clearContents()
                             pb.setString(record.resultText, forType: .string)
-                            copiedRecordID = record.id
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                                if copiedRecordID == record.id {
-                                    copiedRecordID = nil
-                                }
+                            copyResetTask?.cancel()
+                            isCopied = true
+                            copyResetTask = Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(1400))
+                                guard !Task.isCancelled else { return }
+                                isCopied = false
+                                copyResetTask = nil
                             }
                         } label: {
                             Label(isCopied ? "已复制" : "复制", systemImage: isCopied ? "checkmark" : "doc.on.doc")
@@ -339,8 +357,12 @@ struct HistoryAndVocabPageView: View {
                 }
             }
         }
-        .onHover { hovering in
-            hoveredRecordID = hovering ? record.id : (hoveredRecordID == record.id ? nil : hoveredRecordID)
+        .onHover { isHovered = $0 }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            isCopied = false
+            isHovered = false
         }
     }
 
@@ -372,10 +394,12 @@ struct HistoryAndVocabPageView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(OSTheme.cardSubtleBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
+}
 
-    // MARK: - Personal Vocabulary Pill Cloud & Daily Memory Summary
+// MARK: - Personal Vocabulary Pill Cloud & Daily Memory Summary
 
-    private var vocabularyContent: some View {
+private extension HistoryAndVocabPageView {
+    var vocabularyContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 vocabDailySummaryCard
@@ -533,7 +557,7 @@ struct HistoryAndVocabPageView: View {
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(OSTheme.inkPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text("分析 \(report.analyzedCount) 条记录 · 更新于 \(Self.timeFormatter.string(from: report.generatedAt))")
+                            Text("分析 \(report.analyzedCount) 条记录 · 更新于 \(historyTimeFormatter.string(from: report.generatedAt))")
                                 .font(.system(size: 11))
                                 .foregroundStyle(OSTheme.inkMuted)
                         } else {
@@ -728,10 +752,10 @@ struct HistoryAndVocabPageView: View {
         configStore.config.customVocabulary.append(word)
         coordinator.saveConfiguration()
     }
-
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f
-    }()
 }
+
+private let historyTimeFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "MM-dd HH:mm"
+    return formatter
+}()

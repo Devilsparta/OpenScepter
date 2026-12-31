@@ -223,7 +223,7 @@ public struct DualCloudLLMRouter: Sendable {
 
     private func log(_ line: String) {
         if let logSink { logSink(line) }
-        else { Self.logger.info("\(line, privacy: .public)") }
+        else { Self.logger.notice("\(line, privacy: .public)") }
     }
 
     private func metadata(_ route: LLMRouteKind, endpoint: MouthpieceConfiguration?, latencyMs: Int,

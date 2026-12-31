@@ -124,6 +124,14 @@ struct RoutingObservabilityTests {
         #expect(recovered.circuitState == "closed" && breaker.consecutiveFailures == 0)
         #expect(capture.lines.filter { $0 == "event=probe route=primary breaker=half_open" }.count == 2)
         #expect(capture.lines.contains("event=recovery route=primary breaker=closed"))
+        let events = capture.lines.map { $0.prefix { $0 != " " } }
+        #expect(events == [
+            "event=failover", "event=success",
+            "event=failover", "event=circuit_open", "event=success",
+            "event=bypass", "event=success",
+            "event=probe", "event=failover", "event=circuit_open", "event=success",
+            "event=probe", "event=recovery", "event=success"
+        ])
         checkPrivacy(capture)
     }
 

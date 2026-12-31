@@ -115,6 +115,57 @@ public struct HistoryRecord: Identifiable, Codable, Equatable, Sendable {
     public var characterCount: Int {
         resultText.count
     }
+
+    public static func filtered(_ records: [HistoryRecord], kind: HistoryRecordKind?, query: String) -> [HistoryRecord] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard kind != nil || !term.isEmpty else { return records }
+        return records.filter { record in
+            if let kind, record.kind != kind { return false }
+            return term.isEmpty
+                || record.resultText.lowercased().contains(term)
+                || record.sourceText?.lowercased().contains(term) == true
+                || record.voiceInstruction?.lowercased().contains(term) == true
+                || record.appliedSkillName?.lowercased().contains(term) == true
+                || record.appName.lowercased().contains(term)
+        }
+    }
+}
+
+public struct HistoryPagination: Equatable, Sendable {
+    public static let defaultPageSize = 40
+    public let pageSize: Int
+    public private(set) var visibleLimit: Int
+
+    public init(pageSize: Int = Self.defaultPageSize) {
+        self.pageSize = max(1, pageSize)
+        visibleLimit = self.pageSize
+    }
+
+    public func visibleCount(total: Int) -> Int {
+        min(max(0, total), visibleLimit)
+    }
+
+    public func visibleSlice<T>(of items: [T]) -> ArraySlice<T> {
+        items.prefix(visibleCount(total: items.count))
+    }
+
+    public func remainingCount(total: Int) -> Int {
+        max(0, total - visibleCount(total: total))
+    }
+
+    public func hasMore(total: Int) -> Bool {
+        remainingCount(total: total) > 0
+    }
+
+    public mutating func loadMore(total: Int) {
+        let remaining = remainingCount(total: total)
+        guard remaining > 0 else { return }
+        visibleLimit += min(pageSize, remaining)
+    }
+
+    public mutating func reset() {
+        visibleLimit = pageSize
+    }
 }
 
 /// Persists dictation & mouthpiece history records in `~/Library/Application Support/OpenScepter/history.json`

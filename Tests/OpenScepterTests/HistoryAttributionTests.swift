@@ -63,3 +63,69 @@ struct HistoryAttributionTests {
         #expect(label("fallback_raw", reason: "http_502 SECRET") == "原声兜底")
     }
 }
+
+@Suite("History pagination and search")
+struct HistoryPaginationTests {
+    @Test(arguments: [0, 1, 39, 40, 41])
+    func firstPageBoundaries(total: Int) {
+        var pagination = HistoryPagination()
+        let items = Array(0..<total)
+        let count = min(total, 40)
+        #expect(pagination.pageSize == 40)
+        #expect(pagination.visibleLimit == 40)
+        #expect(pagination.visibleCount(total: total) == count)
+        #expect(pagination.visibleSlice(of: items) == items.prefix(count))
+        #expect(pagination.remainingCount(total: total) == total - count)
+        #expect(pagination.hasMore(total: total) == (total > 40))
+        pagination.loadMore(total: total)
+        #expect(pagination.visibleLimit == max(40, total))
+        #expect(pagination.visibleCount(total: total) == total)
+        #expect(pagination.remainingCount(total: total) == 0)
+        #expect(!pagination.hasMore(total: total))
+    }
+
+    @Test func fullHistoryLoadsInOrderAndStopsAtLastPartialPage() {
+        var pagination = HistoryPagination()
+        let items = Array(0..<500)
+        for expected in Array(stride(from: 40, through: 480, by: 40)) + [500] {
+            #expect(pagination.visibleLimit == expected)
+            #expect(pagination.visibleCount(total: items.count) == expected)
+            #expect(pagination.visibleSlice(of: items) == items.prefix(expected))
+            #expect(pagination.remainingCount(total: items.count) == 500 - expected)
+            #expect(pagination.hasMore(total: items.count) == (expected < 500))
+            pagination.loadMore(total: items.count)
+        }
+        #expect(pagination.visibleLimit == 500)
+        pagination.reset()
+        #expect(pagination == HistoryPagination())
+        #expect(pagination.visibleLimit == 40)
+    }
+
+    @Test(arguments: [0, -1, Int.min])
+    func invalidSizesAndTotalsAreSafe(pageSize: Int) {
+        var pagination = HistoryPagination(pageSize: pageSize)
+        #expect(pagination.pageSize == 1)
+        #expect(pagination.visibleLimit == 1)
+        #expect(pagination.visibleCount(total: -1) == 0)
+        #expect(pagination.remainingCount(total: Int.min) == 0)
+        #expect(!pagination.hasMore(total: -1))
+        pagination.loadMore(total: 2)
+        #expect(pagination.visibleLimit == 2)
+        pagination.reset()
+        #expect(pagination.visibleLimit == 1)
+    }
+
+    @Test func searchCoversEveryFieldBeforePagination() {
+        var records = (0..<499).map { HistoryRecord(kind: .dictation, appName: "Notes", resultText: "\($0)") }
+        let last = HistoryRecord(kind: .mouthpiece, appName: "Mail", sourceText: "原文",
+                                 voiceInstruction: "更简短", resultText: "Hello", appliedSkillName: "Polish")
+        records.append(last)
+        for query in [" MAIL\n", "原文", "简短", "heLLo", "polish"] {
+            let matches = HistoryRecord.filtered(records, kind: nil, query: query)
+            #expect(Array(HistoryPagination().visibleSlice(of: matches)) == [last])
+        }
+        #expect(HistoryRecord.filtered(records, kind: .dictation, query: "Hello").isEmpty)
+        #expect(HistoryRecord.filtered(records, kind: .mouthpiece, query: "  ") == [last])
+        #expect(HistoryRecord.filtered(records, kind: nil, query: "") == records)
+    }
+}
