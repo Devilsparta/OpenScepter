@@ -281,15 +281,25 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     @Published public private(set) var lastGestureEvent: ScepterKeyGestureEvent?
     @Published public private(set) var lastGestureToken: UUID = UUID()
 
-    /// Fires on the main thread whenever a Protocol v2 `Report ID 0x04` hardware button gesture arrives.
+    @Published public private(set) var isRawInputV1Active = false
+    public var shouldEmitImmediateSingleTap: ((ScepterHardwareButton) -> Bool)?
+    public var shouldInvertNormalWheel: (() -> Bool)?
+    public var isTouchpadEnabled: (() -> Bool)?
+    public var onRawTouchpadDelta: ((Int, Int) -> Void)?
+    public var onRawInputReset: (() -> Void)?
+    public var rawInputHoldThresholdSeconds: TimeInterval {
+        get { rawInputGestureClassifier.holdThresholdSeconds }
+        set { rawInputGestureClassifier.holdThresholdSeconds = newValue }
+    }
+
+    /// Both firmware generations deliver physical gestures on the main run loop.
     public var onHardwareGesture: ((ScepterKeyGestureEvent) -> Void)?
 
     /// Thread-safe fast gate checked directly on the IOHID callback thread before parsing `Report ID 0x02`.
     /// When `false` (switcher hidden), `0x02` mouse/wheel reports are ignored with 0% idle overhead.
     public var isWheelCaptureActive: (() -> Bool)?
 
-    /// Fires on the main thread with a strictly normalized hardware wheel detent step (`+1` down, `-1` up)
-    /// extracted from Protocol v2 `Report ID 0x02` while `isWheelCaptureActive?() == true`.
+    /// Captured hardware wheel steps use +1 down, -1 up on both firmware generations.
     public var onHardwareWheelStep: ((Int) -> Void)?
 
     /// Called after the official client is gracefully terminated so `AppCoordinator` can
@@ -307,6 +317,12 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     private let hidReportBuffer: UnsafeMutablePointer<UInt8>
     private let hidReportBufferCapacity = 64
     private var querySequence: UInt16 = 1
+    private var rawInputLeaseWanted = true
+    private var rawInputLease: RawInputV1Lease?
+    private var rawInputParser = RawInputV1Parser()
+    private let rawInputGestureClassifier = RawInputV1GestureClassifier()
+    private var lastRawBatteryQuery: Date?
+    var postRawWheelEvent: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
 
     private var pollTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -327,6 +343,10 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     public init() {
         self.hidReportBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: hidReportBufferCapacity)
         self.hidReportBuffer.initialize(repeating: 0, count: hidReportBufferCapacity)
+        rawInputGestureClassifier.shouldEmitImmediateSingleTap = { [weak self] button in
+            self?.shouldEmitImmediateSingleTap?(button) ?? false
+        }
+        rawInputGestureClassifier.onGesture = { [weak self] event in self?.publishGesture(event) }
         refreshOfficialClientStatus()
     }
 
@@ -484,17 +504,17 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     public func refreshOfficialClientStatus() -> Bool {
         let running = !matchingOfficialClientApps().isEmpty
         if Thread.isMainThread {
-            if isOfficialClientRunning != running {
-                isOfficialClientRunning = running
-            }
+            updateOfficialClientStatus(running)
         } else {
-            DispatchQueue.main.async {
-                if self.isOfficialClientRunning != running {
-                    self.isOfficialClientRunning = running
-                }
-            }
+            DispatchQueue.main.async { self.updateOfficialClientStatus(running) }
         }
         return running
+    }
+
+    func updateOfficialClientStatus(_ running: Bool) {
+        guard isOfficialClientRunning != running else { return }
+        isOfficialClientRunning = running
+        reconcileRawInputLease()
     }
 
     private func matchingOfficialClientApps() -> [NSRunningApplication] {
@@ -573,6 +593,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     func resume(_ reason: Suspension) {
         suspensions.remove(reason)
         refreshOfficialClientStatus()
+        reconcileRawInputLease()
     }
 
     private func periodicPoll() {
@@ -1182,6 +1203,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     }
 
     private func stopHIDManager() {
+        clearRawInputDevice(disconnected: false)
         lastHandsetActivityAt = nil
         lastBatteryTelemetryAt = nil
         if let dev = activeHIDDevice {
@@ -1219,6 +1241,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             { ctx, result, _, _, reportID, reportPtr, reportLength in
                 guard let ctx, result == kIOReturnSuccess, reportLength > 0 else { return }
                 let monitor = Unmanaged<DeviceTelemetryMonitor>.fromOpaque(ctx).takeUnretainedValue()
+                guard monitor.isStarted else { return }
                 let raw = Array(UnsafeBufferPointer(start: reportPtr, count: Int(reportLength)))
                 monitor.handleHIDInputReport(reportID: reportID, bytes: raw)
             },
@@ -1228,6 +1251,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         // IOHID callbacks run on the main run loop. Clear a previous host's lease
         // before asking the USB receiver for its own link state. No RF probe here.
         releaseHIDHostKeepalive()
+        probeRawInput(device)
         isHIDTelemetryConnected = true
         isHIDPermissionDenied = false
         hidOpenNeedsRestart = false
@@ -1239,6 +1263,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
 
     private func handleHIDDeviceRemoved(_ device: IOHIDDevice) {
         guard let active = activeHIDDevice, CFEqual(active, device) else { return }
+        clearRawInputDevice(disconnected: true)
         IOHIDDeviceRegisterInputReportCallback(active, hidReportBuffer, hidReportBufferCapacity, nil, nil)
         activeHIDDevice = nil
         lastHandsetActivityAt = nil
@@ -1249,13 +1274,132 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         telemetry = HardwareTelemetrySnapshot()
     }
 
-    private func handleHIDInputReport(reportID: UInt32, bytes: [UInt8]) {
-        guard isStarted else { return }
-        // 0. Report ID 0x02: Protocol v2 Mouse + Wheel composite report.
-        // Checked first with zero idle overhead when switcher is hidden; never falls through to 0x03 telemetry.
+    // MARK: - Raw input v1 (main run loop)
+
+    private func probeRawInput(_ device: IOHIDDevice) {
+        let id = CFIndex(RawInputV1.reportIDFeatureLease)
+        var buffer = [UInt8](repeating: 0, count: 17)
+        buffer[0] = RawInputV1.reportIDFeatureLease
+        var length = buffer.count
+        let status = IOHIDDeviceGetReport(device, kIOHIDReportTypeFeature, id, &buffer, &length)
+        guard status == kIOReturnSuccess else { return }
+        configureRawInput(featureResponse: Array(buffer.prefix(max(0, length)))) { frame in
+            IOHIDDeviceSetReport(device, kIOHIDReportTypeFeature, id, frame, frame.count) == kIOReturnSuccess
+        }
+    }
+
+    func configureRawInput(featureResponse: [UInt8], send: @escaping ([UInt8]) -> Bool) {
+        guard RawInputV1.isSupportedFeatureResponse(featureResponse) else { return }
+        rawInputParser.reset()
+        rawInputGestureClassifier.cancelAll()
+        rawInputLease = RawInputV1Lease(send: send) { [weak self] in
+            guard let self else { return }
+            self.rawInputParser.reset()
+            self.rawInputGestureClassifier.cancelAll()
+            self.lastRawBatteryQuery = nil
+            self.onRawInputReset?()
+        }
+        isRawInputV1Active = true
+        reconcileRawInputLease()
+    }
+
+    private func clearRawInputDevice(disconnected: Bool) {
+        rawInputLease?.stop(disconnected: disconnected)
+        rawInputLease = nil
+        if isRawInputV1Active { isRawInputV1Active = false }
+    }
+
+    public func setRawInputLeaseWanted(_ wanted: Bool) {
+        rawInputLeaseWanted = wanted
+        reconcileRawInputLease()
+    }
+
+    private var shouldClaimRawInputLease: Bool {
+        isRawInputV1Active && rawInputLeaseWanted && !isHostSessionSuspended && !isOfficialClientRunning
+    }
+
+    private func reconcileRawInputLease() {
+        if shouldClaimRawInputLease {
+            rawInputLease?.start()
+        } else {
+            rawInputLease?.stop()
+        }
+    }
+
+    private func handleRawInputReport(reportID: UInt32, bytes: [UInt8]) {
+        guard shouldClaimRawInputLease, let lease = rawInputLease, lease.isClaimed,
+              let update = rawInputParser.ingest(reportID: reportID, bytes: bytes) else { return }
+        if update.isCancelled || update.epochChanged {
+            lease.recover()
+            return
+        }
+        if update.isBaseline {
+            // A session change can discard a matching key-up. Also clear the
+            // router's pre-roll or held recording, without emitting a gesture.
+            if rawInputGestureClassifier.hasPendingGestures {
+                rawInputGestureClassifier.cancelAll()
+                onRawInputReset?()
+            }
+            return
+        }
+        guard !update.buttonEdges.isEmpty || update.wheelDelta != 0 || update.dx != 0 || update.dy != 0 else { return }
+
+        let now = Date()
+        lastHandsetActivityAt = now
+        // Cursor reports can arrive at high frequency. Avoid publishing a UI
+        // refresh or making synchronous RF requests on every movement.
+        if !telemetry.isReceiverConnected || telemetry.isHandsetOnline != true {
+            markHandsetOnline(at: now)
+        }
+        for edge in update.buttonEdges {
+            rawInputGestureClassifier.handle(button: edge.button, isDown: edge.isDown)
+        }
+        if update.wheelDelta != 0 {
+            if isWheelCaptureActive?() == true {
+                onHardwareWheelStep?(update.wheelDelta)
+            } else {
+                let lines = RawInputV1EventSynthesizer.wheelScrollLines(
+                    delta: update.wheelDelta, invertNormalWheel: shouldInvertNormalWheel?() ?? false
+                )
+                if let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                                       wheel1: lines, wheel2: 0, wheel3: 0) {
+                    postRawWheelEvent(event)
+                }
+            }
+        }
+        if (update.dx != 0 || update.dy != 0), isTouchpadEnabled?() != false {
+            onRawTouchpadDelta?(update.dx, update.dy)
+        }
+        if telemetry.battery == nil, lastRawBatteryQuery.map({ now.timeIntervalSince($0) >= 3 }) ?? true {
+            lastRawBatteryQuery = now
+            queryHIDReadOnly()
+        }
+    }
+
+    private func markHandsetOnline(at now: Date) {
+        var updated = telemetry
+        updated.isReceiverConnected = true
+        updated.isHandsetOnline = true
+        updated.lastUpdatedAt = now
+        telemetry = updated
+    }
+
+    private func publishGesture(_ event: ScepterKeyGestureEvent) {
+        lastGestureEvent = event
+        lastGestureToken = UUID()
+        onHardwareGesture?(event)
+    }
+
+    func handleHIDInputReport(reportID: UInt32, bytes: [UInt8]) {
+        if reportID == RawInputV1.reportIDInput || (reportID == 0 && bytes.first == RawInputV1.reportIDInput) {
+            handleRawInputReport(reportID: reportID, bytes: bytes)
+            return
+        }
+
+        // Only legacy receivers use 0x02 and 0x04 for input. Both use 0x03 for telemetry.
         if reportID == UInt32(Self.v2MouseWheelReportID)
             || (reportID == 0 && bytes.first == Self.v2MouseWheelReportID) {
-            if !isHostSessionSuspended, isWheelCaptureActive?() == true,
+            if !isRawInputV1Active, !isHostSessionSuspended, isWheelCaptureActive?() == true,
                let step = Self.parseV2WheelDetent(reportID: reportID, rawBytes: bytes) {
                 DispatchQueue.main.async {
                     self.onHardwareWheelStep?(step)
@@ -1266,6 +1410,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
 
         // 1. Report ID 0x04: Protocol v2 Hardware Button Gesture Stream
         if reportID == UInt32(Self.v2KeyGestureReportID) || bytes.first == Self.v2KeyGestureReportID {
+            guard !isRawInputV1Active else { return }
             let normalized: [UInt8] = (bytes.first == Self.v2KeyGestureReportID)
                 ? bytes
                 : ([Self.v2KeyGestureReportID] + bytes)
@@ -1273,15 +1418,9 @@ public final class DeviceTelemetryMonitor: ObservableObject {
 
             let now = Date()
             lastHandsetActivityAt = now
-            var updated = telemetry
-            updated.isReceiverConnected = true
-            updated.isHandsetOnline = true
-            updated.lastUpdatedAt = now
-            telemetry = updated
-            lastGestureEvent = gestureEvent
-            lastGestureToken = UUID()
-            onHardwareGesture?(gestureEvent)
-            if updated.battery == nil { queryHIDReadOnly() }
+            markHandsetOnline(at: now)
+            publishGesture(gestureEvent)
+            if telemetry.battery == nil { queryHIDReadOnly() }
             return
         }
 
@@ -1352,6 +1491,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     }
 
     public func releaseHostPowerLeases() {
+        rawInputLease?.stop()
         guard activeHIDDevice != nil else { return }
         setVoiceSleepInhibit(active: false)
         releaseHIDHostKeepalive()

@@ -1,7 +1,7 @@
 import Testing
 @testable import OpenScepterCore
 
-private final class MockHotkeyScheduler: HotkeyScheduler {
+final class MockHotkeyScheduler: HotkeyScheduler {
     final class ScheduledEntry: HotkeyTimerToken {
         let fireAtMs: Int
         let action: () -> Void

@@ -679,6 +679,11 @@ public final class AppCoordinator: ObservableObject {
             resetPendingInput()
         }
         lastKeyboardMode = keyboard
+        // 240 ms is the legacy keyboard default. Raw input defaults to 260 ms.
+        telemetryMonitor.rawInputHoldThresholdSeconds = cfg.holdThresholdMs == 240
+            ? RawInputV1GestureClassifier.longPressThreshold
+            : Double(max(80, cfg.holdThresholdMs)) / 1000
+        telemetryMonitor.setRawInputLeaseWanted(cfg.isEnabled && !keyboard)
         setWheelDirectionFlags(cfg)
         if deviceManager.preferredKeyword != cfg.preferredMicrophoneKeyword {
             deviceManager.preferredKeyword = cfg.preferredMicrophoneKeyword
@@ -1010,9 +1015,36 @@ public final class AppCoordinator: ObservableObject {
             self?.audioCapture.stop(flushRemaining: true)
         }
 
+        telemetryMonitor.shouldEmitImmediateSingleTap = { [weak self] button in
+            guard let self else { return false }
+            return switcherViewModel.isVisible || menuBarState == .mouthpiece || isSkillPreselectActive
+                || toastGate.captures || configStore.config.bindings(for: button).double == .none
+        }
+        telemetryMonitor.shouldInvertNormalWheel = { [weak self] in
+            guard let self else { return false }
+            return configStore.config.shouldReverseNormalWheel(isHardwareConnected: isWhisPromptHardwareConnected)
+        }
+        telemetryMonitor.isTouchpadEnabled = { [weak self] in self?.configStore.config.touchpadEnabled ?? false }
+        telemetryMonitor.onRawTouchpadDelta = { [weak self] dx, dy in self?.moveRawCursor(dx: dx, dy: dy) }
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in self?.rawDisplayBounds = nil }
+            .store(in: &cancellables)
+
+        telemetryMonitor.onRawInputReset = { [weak self] in
+            guard let self else { return }
+            toastPress.removeAll()
+            // Losing the lease can swallow the release of a recording button.
+            if v2GestureRouter.isPreRollArmed || v2GestureRouter.activeButton != nil {
+                resetPendingInput()
+            }
+        }
         telemetryMonitor.onHardwareGesture = { [weak self] event in
-            Task { @MainActor [weak self] in
+            // Raw edges and lease resets share the main queue. Finish routing each
+            // edge before a cancellation or a subsequent report can overtake it.
+            if self?.telemetryMonitor.isRawInputV1Active == true {
                 self?.handleProtocolV2Gesture(event)
+            } else {
+                Task { @MainActor [weak self] in self?.handleProtocolV2Gesture(event) }
             }
         }
 
@@ -1327,6 +1359,29 @@ public final class AppCoordinator: ObservableObject {
     private func applyToastStep(_ step: Int) {
         guard step != 0 else { return }
         completionPanel.model.wheel(configStore.config.reverseSwitcherWheelDirection ? -step : step)
+    }
+
+    private var rawDisplayBounds: [CGRect]?
+
+    private func moveRawCursor(dx: Int, dy: Int) {
+        guard let current = CGEvent(source: nil)?.location else { return }
+        if rawDisplayBounds == nil {
+            // Quartz cursor coordinates use the top-left origin, unlike NSScreen.frame.
+            rawDisplayBounds = NSScreen.screens.compactMap { screen in
+                guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                else { return nil }
+                return CGDisplayBounds(id.uint32Value)
+            }
+        }
+        guard let bounds = rawDisplayBounds, !bounds.isEmpty else { return }
+        let target = RawInputV1EventSynthesizer.nextCursorPoint(
+            current: current, dx: dx, dy: dy, displayBounds: bounds
+        )
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                                  mouseCursorPosition: target, mouseButton: .left) else { return }
+        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
+        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
+        event.post(tap: .cghidEventTap)
     }
 
     private func handleHardwareHIDWheelStep(_ rawStep: Int) {
