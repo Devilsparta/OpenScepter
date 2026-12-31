@@ -5,6 +5,7 @@ import IOKit
 import IOKit.hid
 import IOKit.serial
 import IOKit.usb
+import os
 
 // MARK: - Protocol v2 Hardware Button & Gesture Models (Report ID 0x04)
 
@@ -252,6 +253,33 @@ struct HapticGate {
     }
 }
 
+/// One cancellation token per receiver attachment. Only the flag is shared
+/// with the main thread. Never hold the lock while sleeping or accessing HID.
+final class RawPointerGainQuery: Sendable {
+    private let cancelled = OSAllocatedUnfairLock(initialState: false)
+    var isCancelled: Bool { cancelled.withLock { $0 } }
+    func cancel() { cancelled.withLock { $0 = true } }
+
+    func resolve(sequence: UInt16, send: ([UInt8]) -> Bool, read: () -> [UInt8],
+                 wait: (UInt32) -> Void = { usleep($0) }) -> RawInputV1PointerGain? {
+        let request = RawInputV1.makePointerGainGetRequest(sequence: sequence)
+        guard !isCancelled, send(request) else { return nil }
+        for attempt in 0..<4 {
+            guard !isCancelled else { return nil }
+            wait(attempt == 0 ? 20_000 : 25_000)
+            guard !isCancelled else { return nil }
+            let bytes = read()
+            guard !isCancelled else { return nil }
+            switch RawInputV1.parsePointerGainGetResponse(bytes, expectedSequence: sequence) {
+            case .gain(let gain): return gain
+            case .unsupported: return nil
+            case .unmatched: continue
+            }
+        }
+        return nil
+    }
+}
+
 // MARK: - Receiver telemetry and host power leases
 
 /// CDC only reads receiver diagnostics. Vendor HID delivers asynchronous handset events
@@ -282,6 +310,9 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     @Published public private(set) var lastGestureToken: UUID = UUID()
 
     @Published public private(set) var isRawInputV1Active = false
+    @Published public private(set) var rawInputPointerGain: RawInputV1PointerGain = .default
+    public var onRawPointerGainChanged: ((RawInputV1PointerGain) -> Void)?
+    public var onBeforeRawWheelEvent: (() -> Void)?
     public var shouldEmitImmediateSingleTap: ((ScepterHardwareButton) -> Bool)?
     public var shouldInvertNormalWheel: (() -> Bool)?
     public var isTouchpadEnabled: (() -> Bool)?
@@ -314,6 +345,10 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     public var hapticsEnabled = true
 
     private let cdcQueue = DispatchQueue(label: "com.openscepter.hardware.cdc", qos: .utility)
+    private static let rawInputLogger = Logger(subsystem: "com.openscepter.app", category: "RawInputV1")
+    private let hidControlQueue = DispatchQueue(label: "com.openscepter.hardware.control", qos: .utility)
+    private var pointerGainQuery: RawPointerGainQuery?
+    private var deferredHIDRead = false
     private var hidManager: IOHIDManager?
     private var activeHIDDevice: IOHIDDevice?
     private let hidReportBuffer: UnsafeMutablePointer<UInt8>
@@ -374,6 +409,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     }
 
     public func stop() {
+        pointerGainQuery?.cancel()
         releaseHostPowerLeases()
         isStarted = false
         suspensions.removeAll()
@@ -1258,9 +1294,12 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         isHIDPermissionDenied = false
         hidOpenNeedsRestart = false
         telemetry.isReceiverConnected = true
-        guard !isHostSessionSuspended else { return }
-        sendHIDReadFrame(device: device, target: 0x01, field: 0x01)
-        queryCDCSerialAsync()
+        if !isHostSessionSuspended {
+            sendHIDReadFrame(device: device, target: 0x01, field: 0x01)
+            queryCDCSerialAsync()
+        }
+        // Finish the initial 0x03 link request before sending CMD_POINTER_GAIN.
+        if isRawInputV1Active { queryRawPointerGain(device) }
     }
 
     private func handleHIDDeviceRemoved(_ device: IOHIDDevice) {
@@ -1306,10 +1345,53 @@ public final class DeviceTelemetryMonitor: ObservableObject {
         reconcileRawInputLease()
     }
 
+    private func queryRawPointerGain(_ device: IOHIDDevice) {
+        let query = RawPointerGainQuery()
+        pointerGainQuery = query
+        querySequence = querySequence == .max ? 1 : querySequence + 1
+        let sequence = querySequence
+        let id = CFIndex(RawInputV1.reportIDFeaturePointerGain)
+        hidControlQueue.async { [weak self] in
+            let resolved = query.resolve(sequence: sequence, send: { request in
+                IOHIDDeviceSetReport(device, kIOHIDReportTypeFeature, id, request, request.count) == kIOReturnSuccess
+            }, read: {
+                var response = [UInt8](repeating: 0, count: 64)
+                response[0] = RawInputV1.reportIDFeaturePointerGain
+                var length = response.count
+                guard IOHIDDeviceGetReport(device, kIOHIDReportTypeFeature, id, &response, &length) == kIOReturnSuccess
+                else { return [] }
+                return Array(response.prefix(max(0, length)))
+            })
+            guard !query.isCancelled else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pointerGainQuery === query, !query.isCancelled, self.isRawInputV1Active else { return }
+                self.pointerGainQuery = nil
+                let gain = resolved ?? .default
+                let source = resolved == nil ? "default" : "dongle"
+                Self.rawInputLogger.notice("RawInputV1 pointer gain resolved: gainX=\(gain.gainX) gainY=\(gain.gainY) source=\(source, privacy: .public)")
+                if let resolved {
+                    self.rawInputPointerGain = resolved
+                    self.onRawPointerGainChanged?(resolved)
+                }
+                if self.deferredHIDRead {
+                    self.deferredHIDRead = false
+                    self.queryHIDReadOnly()
+                }
+            }
+        }
+    }
+
     private func clearRawInputDevice(disconnected: Bool) {
+        pointerGainQuery?.cancel()
+        pointerGainQuery = nil
+        deferredHIDRead = false
         rawInputLease?.stop(disconnected: disconnected)
         rawInputLease = nil
-        if isRawInputV1Active { isRawInputV1Active = false }
+        if isRawInputV1Active {
+            isRawInputV1Active = false
+            rawInputPointerGain = .default
+            onRawPointerGainChanged?(.default)
+        }
     }
 
     public func setRawInputLeaseWanted(_ wanted: Bool) {
@@ -1360,6 +1442,7 @@ public final class DeviceTelemetryMonitor: ObservableObject {
             rawInputGestureClassifier.handle(button: edge.button, isDown: edge.isDown)
         }
         if update.wheelDelta != 0 {
+            onBeforeRawWheelEvent?()
             if isWheelCaptureActive?() == true {
                 onHardwareWheelStep?(update.wheelDelta)
             } else {
@@ -1515,6 +1598,11 @@ public final class DeviceTelemetryMonitor: ObservableObject {
     /// Link state is local to the receiver. Reading the battery crosses the radio link.
     public func queryHIDReadOnly() {
         guard let device = activeHIDDevice, !isHostSessionSuspended else { return }
+        // Coalesce reads during calibration, since telemetry can fall back to Feature 0x03.
+        if pointerGainQuery != nil {
+            deferredHIDRead = true
+            return
+        }
         sendHIDReadFrame(device: device, target: 0x01, field: 0x01)
         guard shouldQueryHandsetBattery(at: Date()) else { return }
         sendHIDReadFrame(device: device, target: 0x08, field: 0x01)

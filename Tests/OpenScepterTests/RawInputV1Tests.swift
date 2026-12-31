@@ -270,53 +270,226 @@ struct RawInputV1Tests {
 
     private let display = CGRect(x: 0, y: 0, width: 2560, height: 1600)
 
-    @Test func pointerFractionalMotionAndGain() throws {
+    @Test func defaultGainCarriesSignedRemainders() {
+        var scaler = RawInputV1PointerGainScaler()
+        #expect(scaler.gain == RawInputV1PointerGain(gainX: 20_000, gainY: 12_500))
+        for sign in [1, -1] {
+            for step in 1...4 {
+                let (x, y) = scaler.scale(dx: sign, dy: sign)
+                #expect(x == 2 * sign)
+                #expect(y == (step == 4 ? 2 : 1) * sign)
+                #expect(scaler.remX == 0 && scaler.remY == Int64(step % 4 * sign * 2500))
+            }
+        }
+        _ = scaler.scale(dx: 0, dy: -1)
+        _ = scaler.scale(dx: 0, dy: 1)
+        #expect(scaler.remY == 0)
+        let (x, y) = scaler.scale(dx: 500, dy: -400)
+        #expect(x == 1000 && y == -500)
+    }
+
+    @Test func calibratedGainChangesAndReset() {
+        let custom = RawInputV1PointerGain(gainX: 5_000, gainY: 15_000)
+        var scaler = RawInputV1PointerGainScaler(gain: custom)
+        let first = scaler.scale(dx: 1, dy: -1)
+        #expect(first.0 == 0 && first.1 == -1)
+        scaler.updateGain(custom)
+        #expect(scaler.remX == 5000 && scaler.remY == -5000)
+        for bad in [RawInputV1PointerGain(gainX: 4999, gainY: 15_000),
+                    RawInputV1PointerGain(gainX: 5000, gainY: 40_001)] {
+            #expect(!bad.isValid)
+            #expect(RawInputV1PointerGainScaler(gain: bad).gain == .default)
+            scaler.updateGain(bad)
+            #expect(scaler.gain == custom && scaler.remX == 5000 && scaler.remY == -5000)
+        }
+        let second = scaler.scale(dx: 1, dy: -1)
+        #expect(second.0 == 1 && second.1 == -2)
+        _ = scaler.scale(dx: 1, dy: -1)
+        scaler.resetRemainders()
+        #expect(scaler.gain == custom && scaler.remX == 0 && scaler.remY == 0)
+        _ = scaler.scale(dx: 1, dy: -1)
+        scaler.updateGain(.init(gainX: 40_000, gainY: 15_000))
+        #expect(scaler.remX == 0 && scaler.remY == 0)
+        let extreme = scaler.scale(dx: Int(Int32.min), dy: 2)
+        #expect(extreme.0 == Int(Int32.min) * 4 && extreme.1 == 3)
+    }
+
+    private let gainResponse: [UInt8] = [
+        3, 2, 1, 1, 0x15, 0xCD, 0xAB, 0, 5, 1, 2, 0x88, 0x13, 0x40, 0x9C, 0, 0, 0, 0
+    ]
+
+    @Test func pointerGainFeatureCodec() {
+        let request = RawInputV1.makePointerGainGetRequest(sequence: 0xABCD)
+        #expect(request == [3, 2, 1, 1, 0x15, 0xCD, 0xAB] + Array(repeating: 0, count: 57))
+        let expected = RawInputV1PointerGain(gainX: 5000, gainY: 40_000)
+        for mode: UInt8 in [1, 2] {
+            var bytes = gainResponse
+            bytes[9] = mode
+            #expect(RawInputV1.parsePointerGainGetResponse(bytes, expectedSequence: 0xABCD) == .gain(expected))
+            bytes += Array(repeating: 0, count: 45)
+            #expect(RawInputV1.parsePointerGainGetResponse(bytes, expectedSequence: 0xABCD) == .gain(expected))
+        }
+    }
+
+    @Test func pointerGainErrorsAndUnrelatedReplies() {
+        func parse(_ bytes: [UInt8]) -> RawInputV1.PointerGainResponse {
+            RawInputV1.parsePointerGainGetResponse(bytes, expectedSequence: 0xABCD)
+        }
+        for length in 0..<19 { #expect(parse(Array(gainResponse.prefix(length))) == .unmatched) }
+        for index in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 18] {
+            var bytes = gainResponse
+            bytes[index] = 0xFF
+            #expect(parse(bytes) == .unmatched)
+        }
+        for (index, value) in [(7, 3), (8, 4), (11, 0x87), (13, 0x41)] {
+            var bytes = gainResponse
+            bytes[index] = UInt8(value)
+            #expect(parse(bytes) == .unsupported)
+            bytes[5] = 0
+            #expect(parse(bytes) == .unmatched)
+        }
+    }
+
+    @Test func pointerGainQueryRetriesAndStopsEarly() {
+        func run(_ responses: [[UInt8]], sendOK: Bool = true) -> (RawInputV1PointerGain?, [UInt32]) {
+            var waits: [UInt32] = []
+            var reads = 0
+            let gain = RawPointerGainQuery().resolve(sequence: 0xABCD, send: { request in
+                #expect(request == RawInputV1.makePointerGainGetRequest(sequence: 0xABCD))
+                return sendOK
+            }, read: {
+                defer { reads += 1 }
+                return reads < responses.count ? responses[reads] : []
+            }, wait: { waits.append($0) })
+            #expect(waits.count == reads)
+            return (gain, waits)
+        }
+        var unrelated = gainResponse
+        unrelated[6] = 0
+        let success = run([[], unrelated, gainResponse])
+        #expect(success.0 == RawInputV1PointerGain(gainX: 5000, gainY: 40_000))
+        #expect(success.1 == [20_000, 25_000, 25_000])
+        var unsupported = gainResponse
+        unsupported[7] = 3
+        let stopped = run([unsupported, gainResponse])
+        #expect(stopped.0 == nil && stopped.1 == [20_000])
+        let timeout = run([])
+        #expect(timeout.0 == nil && timeout.1 == [20_000, 25_000, 25_000, 25_000])
+        let failed = run([gainResponse], sendOK: false)
+        #expect(failed.0 == nil && failed.1.isEmpty)
+    }
+
+    @Test func cancelledGainQueryStopsBeforeNextOperation() {
+        for cancelAfter in 0...3 {
+            let query = RawPointerGainQuery()
+            var operations = 0
+            func checkCancellation() {
+                if operations == cancelAfter { query.cancel() }
+            }
+            checkCancellation()
+            let result = query.resolve(sequence: 0xABCD, send: { _ in
+                operations += 1
+                checkCancellation()
+                return true
+            }, read: {
+                operations += 1
+                checkCancellation()
+                return gainResponse
+            }, wait: { _ in
+                operations += 1
+                checkCancellation()
+            })
+            #expect(operations == cancelAfter && result == nil)
+        }
+    }
+
+    @Test func relativeMotionLeadAndTicks() {
+        #expect(RawInputV1RelativeMotion.windowNs == 8_000_000)
+        #expect(RawInputV1RelativeMotion.leadNs == 2_000_000)
+        for sign in [1, -1] {
+            var motion = RawInputV1RelativeMotion()
+            let lead = motion.push(dx: 8 * sign, dy: 4 * sign, nowNs: 10)
+            #expect(lead.0 == 2 * sign && lead.1 == sign)
+            for offset: UInt64 in [2_000_000, 4_000_000, 6_000_000] {
+                #expect(motion.hasPending)
+                let step = motion.tick(nowNs: 10 + offset)
+                #expect(step.0 == 2 * sign && step.1 == sign)
+            }
+            #expect(!motion.hasPending && motion.progressNs == 0)
+            let idle = motion.tick(nowNs: 10_000_000)
+            #expect(idle.0 == 0 && idle.1 == 0)
+        }
+    }
+
+    @Test func relativeMotionSmallStepAndPointerAnchor() {
         var tracker = RawInputV1PointerTracker()
-        for i in 0..<10 {
-            let target = tracker.move(dx: 1, dy: 0, at: Double(i) * 0.008,
-                                      observedSystemLocation: i == 0 ? .zero : nil, displayBounds: [display])
-            let point = try #require(target)
-            #expect(abs(point.x - 0.9 * Double(i + 1)) < 1e-8)
+        let origin = CGPoint(x: 20, y: 15)
+        tracker.syncPosition(at: 0, observedSystemLocation: origin)
+        var motion = RawInputV1RelativeMotion()
+        let lead = motion.push(dx: 1, dy: -1, nowNs: 0)
+        #expect(lead.0 == 0 && lead.1 == 0 && motion.hasPending)
+        #expect(tracker.position == origin && tracker.lastPostedPoint == nil)
+        #expect(!tracker.needsSystemResync(at: 0.002))
+        let partial = motion.tick(nowNs: 5_999_999)
+        #expect(partial.0 == 0 && partial.1 == 0)
+        let (x, y) = motion.tick(nowNs: 6_000_000)
+        #expect(x == 1 && y == -1 && !motion.hasPending)
+        let point = tracker.applyStep(dx: x, dy: y, at: 0.006, observedSystemLocation: nil, displayBounds: [display])
+        #expect(point == CGPoint(x: 21, y: 14))
+    }
+
+    @Test func relativeMotionReplacesWindowAndFlushesExactly() {
+        var motion = RawInputV1RelativeMotion()
+        let first = motion.push(dx: -9, dy: 7, nowNs: 0)
+        #expect(first.0 == -2 && first.1 == 1)
+        let second = motion.push(dx: 2, dy: -15, nowNs: 1_000_000)
+        #expect(second.0 == -1 && second.1 == -2)
+        let tail = motion.flush()
+        #expect(tail.0 == -4 && tail.1 == -7 && !motion.hasPending)
+        #expect(first.0 + second.0 + tail.0 == -7 && first.1 + second.1 + tail.1 == -8)
+        let empty = motion.flush()
+        #expect(empty.0 == 0 && empty.1 == 0)
+        _ = motion.push(dx: 8, dy: -4, nowNs: 0)
+        let cancel = motion.push(dx: -6, dy: 3, nowNs: 200)
+        #expect(cancel.0 == 0 && cancel.1 == 0 && !motion.hasPending)
+        _ = motion.push(dx: 12, dy: 9, nowNs: 0)
+        motion.reset()
+        let dropped = motion.flush()
+        #expect(dropped.0 == 0 && dropped.1 == 0 && !motion.hasPending)
+    }
+
+    @Test func relativeMotionRejectsBackwardProgressAndSaturates() {
+        var motion = RawInputV1RelativeMotion()
+        _ = motion.push(dx: 8, dy: -8, nowNs: 100)
+        _ = motion.tick(nowNs: 4_000_100)
+        for time: UInt64 in [2_000_100, 99, 4_000_100] {
+            let step = motion.tick(nowNs: time)
+            #expect(step.0 == 0 && step.1 == 0 && motion.progressNs == 6_000_000)
         }
-        var previous = 9.0
-        var gain = 0.9
-        for i in 10..<20 {
-            #expect(!tracker.needsSystemResync(at: Double(i) * 0.008))
-            let target = tracker.move(dx: 20, dy: 0, at: Double(i) * 0.008,
-                                      observedSystemLocation: nil, displayBounds: [display])
-            let point = try #require(target)
-            let nextGain = (point.x - previous) / 20
-            #expect(nextGain >= gain - 1e-8 && nextGain <= 2.200001)
-            if i == 10 { #expect(nextGain > 0.9 && nextGain < 2.2) }
-            previous = point.x
-            gain = nextGain
-        }
-        #expect(abs(gain - 2.2) < 1e-8)
-        let target = tracker.move(dx: -1, dy: 0, at: 0.160, observedSystemLocation: nil,
-                                  displayBounds: [display])
-        let reverse = try #require(target)
-        #expect(reverse.x < previous)
+        let end = motion.tick(nowNs: .max)
+        #expect(end.0 == 2 && end.1 == -2 && !motion.hasPending)
     }
 
     @Test func pointerResyncAndButtonPlacement() throws {
+        #expect(RawInputV1PointerTracker.idleResyncSeconds == 0.120)
+        #expect(RawInputV1PointerTracker.externalMoveResyncDistance == 4)
         var tracker = RawInputV1PointerTracker()
         #expect(tracker.needsSystemResync(at: 0))
-        let target = tracker.move(dx: 20, dy: 0, at: 0, observedSystemLocation: .zero,
-                                  displayBounds: [display])
+        let target = tracker.applyStep(dx: 20, dy: 0, at: 0, observedSystemLocation: .zero,
+                                       displayBounds: [display])
         let first = try #require(target)
-        #expect(first.x == 44 && tracker.lastPostedPoint == first)
+        #expect(first.x == 20 && tracker.lastPostedPoint == first)
         #expect(!tracker.needsSystemResync(at: 0.008))
         #expect(!tracker.needsSystemResync(at: 0.120))
         #expect(tracker.needsSystemResync(at: 0.121))
-        #expect(tracker.buttonLocation(at: 0.010, observedSystemLocation: CGPoint(x: 48, y: 0)) == first)
-        let moved = CGPoint(x: 48.1, y: 0)
+        #expect(tracker.buttonLocation(at: 0.010, observedSystemLocation: CGPoint(x: 24, y: 0)) == first)
+        let moved = CGPoint(x: 24.1, y: 0)
         #expect(tracker.buttonLocation(at: 0.020, observedSystemLocation: moved) == moved)
-        #expect(tracker.smoothedSpeed == 0)
-        let external = tracker.move(dx: 1, dy: 0, at: 0.028, observedSystemLocation: CGPoint(x: 10, y: 10),
-                                    displayBounds: [display])
-        #expect(external == CGPoint(x: 10.9, y: 10))
-        let resumed = tracker.move(dx: 1, dy: 0, at: 0.149, observedSystemLocation: .zero, displayBounds: [display])
-        #expect(resumed == CGPoint(x: 0.9, y: 0))
+        let external = tracker.applyStep(dx: 1, dy: 0, at: 0.028, observedSystemLocation: CGPoint(x: 10, y: 10),
+                                         displayBounds: [display])
+        #expect(external == CGPoint(x: 11, y: 10))
+        let resumed = tracker.applyStep(dx: 1, dy: 0, at: 0.149, observedSystemLocation: .zero, displayBounds: [display])
+        #expect(resumed == CGPoint(x: 1, y: 0))
         #expect(tracker.buttonLocation(at: 0.3, observedSystemLocation: .zero) == .zero)
         tracker.reset()
         #expect(tracker.position == nil && tracker.lastPostedPoint == nil && tracker.lastEventTimestamp == nil)
@@ -326,13 +499,16 @@ struct RawInputV1Tests {
     @Test func pointerCrossesSeamAndClampsOuterEdges() {
         let bounds = [CGRect(x: -100, y: 0, width: 100, height: 100), display]
         var tracker = RawInputV1PointerTracker()
-        _ = tracker.move(dx: 1, dy: 0, at: 0, observedSystemLocation: CGPoint(x: -1, y: 5), displayBounds: bounds)
-        _ = tracker.move(dx: 1, dy: 0, at: 0.008, observedSystemLocation: nil, displayBounds: bounds)
-        #expect(abs((tracker.position?.x ?? 0) - 0.8) < 1e-8)
-        _ = tracker.move(dx: -1, dy: 0, at: 0.016, observedSystemLocation: nil, displayBounds: bounds)
-        _ = tracker.move(dx: -200, dy: -20, at: 0.024, observedSystemLocation: nil, displayBounds: bounds)
+        _ = tracker.applyStep(dx: 1, dy: 0, at: 0, observedSystemLocation: CGPoint(x: -1, y: 5), displayBounds: bounds)
+        _ = tracker.applyStep(dx: 1, dy: 0, at: 0.008, observedSystemLocation: nil, displayBounds: bounds)
+        #expect(tracker.position == CGPoint(x: 1, y: 5))
+        _ = tracker.applyStep(dx: -1, dy: 0, at: 0.016, observedSystemLocation: nil, displayBounds: bounds)
+        #expect(tracker.position == CGPoint(x: 0, y: 5))
+        _ = tracker.applyStep(dx: -1, dy: 0, at: 0.020, observedSystemLocation: nil, displayBounds: bounds)
+        #expect(tracker.position == CGPoint(x: -1, y: 5))
+        _ = tracker.applyStep(dx: -200, dy: -20, at: 0.024, observedSystemLocation: nil, displayBounds: bounds)
         #expect(tracker.position == CGPoint(x: -100, y: 0))
-        _ = tracker.move(dx: 1, dy: 1, at: 1, observedSystemLocation: CGPoint(x: 2559, y: 1599), displayBounds: bounds)
+        _ = tracker.applyStep(dx: 1, dy: 1, at: 1, observedSystemLocation: CGPoint(x: 2559, y: 1599), displayBounds: bounds)
         #expect(tracker.position == CGPoint(x: 2559, y: 1599))
     }
 
@@ -623,6 +799,31 @@ struct RawInputV1Tests {
         #expect(resets == 4 && gestures.count == 2)
         #expect(writes == [1, 3, 1])
         monitor.stop()
+    }
+
+    @MainActor @Test func motionFlushPrecedesBothWheelRoutes() {
+        let monitor = DeviceTelemetryMonitor()
+        monitor.updateOfficialClientStatus(false)
+        monitor.configureRawInput(featureResponse: [6, 1]) { _ in true }
+        defer { monitor.stop() }
+        var motion = RawInputV1RelativeMotion()
+        var order: [String] = []
+        monitor.onBeforeRawWheelEvent = {
+            let step = motion.flush()
+            #expect(step.0 == 6 && step.1 == 3)
+            order.append("flush")
+        }
+        monitor.onHardwareWheelStep = { _ in order.append("captured") }
+        monitor.postRawWheelEvent = { _ in order.append("desktop") }
+        monitor.handleHIDInputReport(reportID: 5, bytes: report(0))
+        for seq: UInt32 in [1, 2] {
+            monitor.isWheelCaptureActive = { seq == 1 }
+            _ = motion.push(dx: 8, dy: 4, nowNs: 0)
+            monitor.handleHIDInputReport(reportID: 5, bytes: report(seq, wheel: Int16(seq)))
+            #expect(!motion.hasPending)
+        }
+        monitor.handleHIDInputReport(reportID: 5, bytes: report(3, x: 1, wheel: 2))
+        #expect(order == ["flush", "captured", "flush", "desktop"])
     }
 
     @MainActor @Test func rawGesturesWheelTouchpadAndEventTap() throws {

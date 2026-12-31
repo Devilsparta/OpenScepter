@@ -176,6 +176,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     deinit {
+        rawMotionTimer?.cancel()
         nativePolling?.cancel()
         if let terminalObserver { NSWorkspace.shared.notificationCenter.removeObserver(terminalObserver) }
         completionPolling?.cancel()
@@ -1027,6 +1028,9 @@ public final class AppCoordinator: ObservableObject {
             return configStore.config.shouldReverseNormalWheel(isHardwareConnected: isWhisPromptHardwareConnected)
         }
         telemetryMonitor.isTouchpadEnabled = { [weak self] in self?.configStore.config.touchpadEnabled ?? false }
+        rawGainScaler.updateGain(telemetryMonitor.rawInputPointerGain)
+        telemetryMonitor.onRawPointerGainChanged = { [weak self] gain in self?.rawGainScaler.updateGain(gain) }
+        telemetryMonitor.onBeforeRawWheelEvent = { [weak self] in self?.flushRawTouchpadMotion() }
         telemetryMonitor.onRawTouchpadDelta = { [weak self] dx, dy in self?.moveRawCursor(dx: dx, dy: dy) }
         telemetryMonitor.onRawTouchpadButtons = { [weak self] in self?.handleRawTouchpadButtons($0) }
         telemetryMonitor.onRawTouchpadReset = { [weak self] in self?.resetRawTouchpad() }
@@ -1371,6 +1375,9 @@ public final class AppCoordinator: ObservableObject {
 
     private var rawDisplayBounds: [CGRect]?
     private let rawMouseSource = CGEventSource(stateID: .hidSystemState)
+    private var rawGainScaler = RawInputV1PointerGainScaler()
+    private var rawMotion = RawInputV1RelativeMotion()
+    private var rawMotionTimer: DispatchSourceTimer?
     private var rawPointer = RawInputV1PointerTracker()
     private var rawButtons = RawInputV1TouchButtonState()
     private var rawMouseMonitors: [Any] = []
@@ -1400,8 +1407,7 @@ public final class AppCoordinator: ObservableObject {
         return CGEvent(source: nil)?.location
     }
 
-    private func moveRawCursor(dx: Int, dy: Int) {
-        guard configStore.config.touchpadEnabled, let rawMouseSource else { return }
+    private func rawCursorBounds() -> [CGRect]? {
         if rawDisplayBounds == nil {
             // Quartz cursor coordinates use the top-left origin, unlike NSScreen.frame.
             rawDisplayBounds = NSScreen.screens.compactMap { screen in
@@ -1410,21 +1416,72 @@ public final class AppCoordinator: ObservableObject {
                 return CGDisplayBounds(id.uint32Value)
             }
         }
-        guard let bounds = rawDisplayBounds, !bounds.isEmpty else { return }
+        guard let bounds = rawDisplayBounds, !bounds.isEmpty else { return nil }
+        return bounds
+    }
+
+    private func moveRawCursor(dx: Int, dy: Int) {
+        guard configStore.config.touchpadEnabled, rawMouseSource != nil, rawCursorBounds() != nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let observed = rawCursorObservation(at: now)
+        rawPointer.syncPosition(at: now, observedSystemLocation: observed)
+        guard rawPointer.position != nil else { return }
+
+        let (scaledX, scaledY) = rawGainScaler.scale(dx: dx, dy: dy)
+        let step = rawMotion.push(dx: scaledX, dy: scaledY, nowNs: DispatchTime.now().uptimeNanoseconds)
+        postRawTouchpadStep(step)
+        guard rawMotion.hasPending else {
+            stopRawMotionTimer()
+            return
+        }
+        guard rawMotionTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(2), repeating: .milliseconds(2), leeway: .microseconds(500))
+        timer.setEventHandler { [weak self] in self?.tickRawTouchpadMotion() }
+        rawMotionTimer = timer
+        timer.resume()
+    }
+
+    private func stopRawMotionTimer() {
+        rawMotionTimer?.cancel()
+        rawMotionTimer = nil
+    }
+
+    private func tickRawTouchpadMotion() {
+        guard configStore.config.touchpadEnabled else {
+            stopRawMotionTimer()
+            rawMotion.reset()
+            return
+        }
+        let step = rawMotion.tick(nowNs: DispatchTime.now().uptimeNanoseconds)
+        postRawTouchpadStep(step)
+        if !rawMotion.hasPending { stopRawMotionTimer() }
+    }
+
+    private func flushRawTouchpadMotion() {
+        stopRawMotionTimer()
+        let step = rawMotion.flush()
+        if configStore.config.touchpadEnabled { postRawTouchpadStep(step) }
+    }
+
+    private func postRawTouchpadStep(_ step: (Int, Int)) {
+        let (stepX, stepY) = step
+        guard stepX != 0 || stepY != 0, let rawMouseSource, let bounds = rawCursorBounds() else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let observed = externalPointerMoved ? rawCursorObservation(at: now) : nil
         let move = rawButtons.moveEventType
-        guard let target = rawPointer.move(dx: dx, dy: dy, at: now, observedSystemLocation: observed,
-                                           displayBounds: bounds),
+        guard let target = rawPointer.applyStep(dx: stepX, dy: stepY, at: now, observedSystemLocation: observed,
+                                                displayBounds: bounds),
               let event = CGEvent(mouseEventSource: rawMouseSource, mouseType: move.type,
                                   mouseCursorPosition: target, mouseButton: move.button) else { return }
-        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
-        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
+        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(stepX))
+        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(stepY))
         event.setIntegerValueField(.eventSourceUserData, value: OpenScepterEventTag.userDataValue)
         event.post(tap: .cghidEventTap)
     }
 
     private func handleRawTouchpadButtons(_ edges: [RawInputV1Parser.TouchButtonEdge]) {
+        flushRawTouchpadMotion()
         guard configStore.config.touchpadEnabled, rawMouseSource != nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let observed = rawCursorObservation(at: now, pressing: edges.contains { $0.isDown })
@@ -1445,6 +1502,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func resetRawTouchpad() {
+        flushRawTouchpadMotion()
         let releases = rawButtons.releaseAll()
         if !releases.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
@@ -1452,6 +1510,8 @@ public final class AppCoordinator: ObservableObject {
             let point = rawPointer.buttonLocation(at: now, observedSystemLocation: observed) ?? .zero
             for click in releases { postRawClick(click, down: false, at: point) }
         }
+        rawMotion.reset()
+        rawGainScaler.resetRemainders()
         rawPointer.reset()
         rawMouseMonitors.forEach { NSEvent.removeMonitor($0) }
         rawMouseMonitors.removeAll()

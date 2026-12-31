@@ -4,6 +4,8 @@ import Foundation
 public enum RawInputV1 {
     public static let reportIDInput: UInt8 = 0x05
     public static let reportIDFeatureLease: UInt8 = 0x06
+    public static let reportIDFeaturePointerGain: UInt8 = 0x03
+    public static let commandPointerGain: UInt8 = 0x15
     public static let protocolVersion: UInt8 = 0x01
     public static let defaultLeaseMs: UInt32 = 3000
     public static let renewIntervalSeconds: TimeInterval = 1.0
@@ -25,6 +27,36 @@ public enum RawInputV1 {
             withUnsafeBytes(of: value.littleEndian) { bytes.append(contentsOf: $0) }
         }
         return bytes
+    }
+
+    public enum PointerGainResponse: Equatable, Sendable {
+        case gain(RawInputV1PointerGain)
+        case unsupported
+        case unmatched
+    }
+
+    public static func makePointerGainGetRequest(sequence: UInt16) -> [UInt8] {
+        precondition(sequence != 0)
+        var request = [UInt8](repeating: 0, count: 64)
+        request[0...4] = [reportIDFeaturePointerGain, 0x02, 0x01, 0x01, commandPointerGain]
+        request[5] = UInt8(truncatingIfNeeded: sequence)
+        request[6] = UInt8(sequence >> 8)
+        return request
+    }
+
+    public static func parsePointerGainGetResponse(
+        _ bytes: [UInt8], expectedSequence: UInt16
+    ) -> PointerGainResponse {
+        guard bytes.count >= 19,
+              bytes[0...4] == [reportIDFeaturePointerGain, 0x02, 0x01, 0x01, commandPointerGain],
+              bytes[5] == UInt8(truncatingIfNeeded: expectedSequence),
+              bytes[6] == UInt8(expectedSequence >> 8) else { return .unmatched }
+        if bytes[7] == 0x03 || bytes[8] == 0x04 { return .unsupported }
+        guard bytes[7] == 0, bytes[8] == 5, bytes[9] == 1 || bytes[9] == 2,
+              bytes[10] == 2, bytes[15...18] == [0, 0, 0, 0] else { return .unmatched }
+        let gain = RawInputV1PointerGain(gainX: UInt16(bytes[11]) | UInt16(bytes[12]) << 8,
+                                         gainY: UInt16(bytes[13]) | UInt16(bytes[14]) << 8)
+        return gain.isValid ? .gain(gain) : .unsupported
     }
 }
 
@@ -303,13 +335,109 @@ public struct RawInputV1TouchButtonState: Sendable {
     }
 }
 
+public struct RawInputV1PointerGain: Equatable, Sendable {
+    public static let `default` = Self(gainX: 20_000, gainY: 12_500)
+    public static let validRange: ClosedRange<UInt16> = 5_000...40_000
+    public let gainX: UInt16
+    public let gainY: UInt16
+
+    public init(gainX: UInt16, gainY: UInt16) {
+        self.gainX = gainX
+        self.gainY = gainY
+    }
+
+    public var isValid: Bool { Self.validRange.contains(gainX) && Self.validRange.contains(gainY) }
+}
+
+/// Firmware already accounts for speed. Carry signed fractions across reports
+/// so that reversals cancel exactly, even for sub-pixel motion.
+public struct RawInputV1PointerGainScaler: Sendable {
+    public private(set) var gain: RawInputV1PointerGain
+    public private(set) var remX: Int64 = 0
+    public private(set) var remY: Int64 = 0
+
+    public init(gain: RawInputV1PointerGain = .default) {
+        self.gain = gain.isValid ? gain : .default
+    }
+
+    public mutating func updateGain(_ gain: RawInputV1PointerGain) {
+        guard gain.isValid, gain != self.gain else { return }
+        self.gain = gain
+        resetRemainders()
+    }
+
+    public mutating func resetRemainders() {
+        remX = 0
+        remY = 0
+    }
+
+    public mutating func scale(dx: Int, dy: Int) -> (Int, Int) {
+        let totalX = remX + Int64(gain.gainX) * Int64(dx)
+        let totalY = remY + Int64(gain.gainY) * Int64(dy)
+        let (x, rx) = totalX.quotientAndRemainder(dividingBy: 10_000)
+        let (y, ry) = totalY.quotientAndRemainder(dividingBy: 10_000)
+        remX = rx
+        remY = ry
+        return (Int(x), Int(y))
+    }
+}
+
+/// Interpolate cumulative screen points, so rounding at intermediate ticks
+/// never changes the final distance.
+public struct RawInputV1RelativeMotion: Sendable {
+    public static let windowNs: UInt64 = 8_000_000
+    public static let leadNs: UInt64 = 2_000_000
+    private var targetX: Int64 = 0
+    private var targetY: Int64 = 0
+    private var emittedX: Int64 = 0
+    private var emittedY: Int64 = 0
+    private var startNs: UInt64 = 0
+    public private(set) var progressNs: UInt64 = 0
+    public private(set) var hasPending = false
+
+    public init() {}
+
+    public mutating func push(dx: Int, dy: Int, nowNs: UInt64) -> (Int, Int) {
+        targetX = targetX - emittedX + Int64(dx)
+        targetY = targetY - emittedY + Int64(dy)
+        emittedX = 0
+        emittedY = 0
+        startNs = nowNs
+        progressNs = 0
+        hasPending = targetX != 0 || targetY != 0
+        return tick(nowNs: nowNs)
+    }
+
+    public mutating func tick(nowNs: UInt64) -> (Int, Int) {
+        guard hasPending else { return (0, 0) }
+        let elapsed = nowNs >= startNs ? nowNs - startNs : 0
+        let lead = min(elapsed, Self.windowNs - Self.leadNs) + Self.leadNs
+        progressNs = max(progressNs, lead)
+        let wantX = targetX * Int64(progressNs) / Int64(Self.windowNs)
+        let wantY = targetY * Int64(progressNs) / Int64(Self.windowNs)
+        let step = (Int(wantX - emittedX), Int(wantY - emittedY))
+        emittedX = wantX
+        emittedY = wantY
+        if emittedX == targetX && emittedY == targetY { reset() }
+        return step
+    }
+
+    public mutating func flush() -> (Int, Int) {
+        guard hasPending else { return (0, 0) }
+        let remaining = (Int(targetX - emittedX), Int(targetY - emittedY))
+        reset()
+        return remaining
+    }
+
+    public mutating func reset() { self = Self() }
+}
+
 public struct RawInputV1PointerTracker: Sendable {
     public static let idleResyncSeconds: TimeInterval = 0.120
     public static let externalMoveResyncDistance: CGFloat = 4
     public private(set) var position: CGPoint?
     public private(set) var lastPostedPoint: CGPoint?
     public private(set) var lastEventTimestamp: TimeInterval?
-    public private(set) var smoothedSpeed: Double = 0
 
     public init() {}
 
@@ -320,37 +448,30 @@ public struct RawInputV1PointerTracker: Sendable {
         return now > lastEventTimestamp + Self.idleResyncSeconds
     }
 
-    // A nil observation during continuous motion deliberately trusts our last post.
-    private mutating func syncIfNeeded(at now: TimeInterval, observedSystemLocation observed: CGPoint?) {
+    // Anchor even a zero-step lead, without claiming a mouse event was posted.
+    public mutating func syncPosition(at now: TimeInterval, observedSystemLocation observed: CGPoint?) {
         guard let observed else { return }
-        if needsSystemResync(at: now) || lastPostedPoint.map({
+        if needsSystemResync(at: now) || position.map({
             hypot(observed.x - $0.x, observed.y - $0.y) > Self.externalMoveResyncDistance
         }) == true {
             position = observed
-            lastEventTimestamp = nil
-            smoothedSpeed = 0
+            lastEventTimestamp = now
         }
     }
 
     public mutating func buttonLocation(at now: TimeInterval, observedSystemLocation: CGPoint?) -> CGPoint? {
-        syncIfNeeded(at: now, observedSystemLocation: observedSystemLocation)
+        syncPosition(at: now, observedSystemLocation: observedSystemLocation)
         lastEventTimestamp = now
         lastPostedPoint = position
         return position
     }
 
-    public mutating func move(dx: Int, dy: Int, at now: TimeInterval, observedSystemLocation: CGPoint?,
-                              displayBounds: [CGRect]) -> CGPoint? {
-        syncIfNeeded(at: now, observedSystemLocation: observedSystemLocation)
+    public mutating func applyStep(dx: Int, dy: Int, at now: TimeInterval, observedSystemLocation: CGPoint?,
+                                   displayBounds: [CGRect]) -> CGPoint? {
+        syncPosition(at: now, observedSystemLocation: observedSystemLocation)
         guard let current = position else { return nil }
-        let dt = lastEventTimestamp.map { min(0.050, max(0.004, now - $0)) } ?? 0.008
-        let speed = hypot(Double(dx), Double(dy)) / dt
-        smoothedSpeed += (speed - smoothedSpeed) * (lastEventTimestamp == nil ? 1 : 0.3)
-        // Smoothstep the gain only. Every count moves the cursor on this frame.
-        let t = min(1, max(0, (smoothedSpeed - 150) / 1750))
-        let gain = 0.9 + 1.3 * t * t * (3 - 2 * t)
-        let candidate = CGPoint(x: current.x + Double(dx) * gain, y: current.y + Double(dy) * gain)
-        position = RawInputV1EventSynthesizer.clamp(candidate, from: current, displayBounds: displayBounds)
+        position = RawInputV1EventSynthesizer.nextCursorPoint(current: current, dx: dx, dy: dy,
+                                                              displayBounds: displayBounds)
         lastPostedPoint = position
         lastEventTimestamp = now
         return position
