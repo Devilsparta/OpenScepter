@@ -30,7 +30,8 @@ public enum HUDPresentation: Equatable {
         isHoldMode: Bool,
         micLabel: String = "🎙 手持端麦",
         isHandsetMic: Bool = true,
-        engineLabel: String = "豆包2.0"
+        engineLabel: String = "豆包2.0",
+        selectedSkillName: String? = nil
     )
     case mouthpieceThinking(capturedCharCount: Int?, streamingOutput: String, skillName: String? = nil)
     case manualCopy(text: String, reason: String)
@@ -339,7 +340,7 @@ struct CapsuleHUDView: View {
                     )
                 }
 
-            case .mouthpieceRecording(let appName, let captureScope, let capturedCharCount, let partialInstruction, let keyName, let isHoldMode, let micLabel, let isHandsetMic, let engineLabel):
+            case .mouthpieceRecording(let appName, let captureScope, let capturedCharCount, let partialInstruction, let keyName, let isHoldMode, let micLabel, let isHandsetMic, let engineLabel, let selectedSkillName):
                 compactCapsuleShell(width: 536) {
                     mouthpieceCompactContent(
                         appName: appName,
@@ -350,7 +351,8 @@ struct CapsuleHUDView: View {
                         isHoldMode: isHoldMode,
                         micLabel: micLabel,
                         isHandsetMic: isHandsetMic,
-                        engineLabel: engineLabel
+                        engineLabel: engineLabel,
+                        selectedSkillName: selectedSkillName
                     )
                 }
 
@@ -360,9 +362,7 @@ struct CapsuleHUDView: View {
                         mouthpieceThinkingCompactContent(capturedCharCount: capturedCharCount, skillName: skillName)
                     }
                 } else {
-                    let formattedSkillTitle: String? = skillName.map { name in
-                        (name.hasPrefix("🌐") || name.hasPrefix("⚡")) ? name : "⚡ \(name)"
-                    }
+                    let formattedSkillTitle = skillName.map(Self.skillTitle)
                     expandedPorcelainCard(
                         statusPill: formattedSkillTitle != nil
                             ? "\(formattedSkillTitle!) 正在整理…"
@@ -371,8 +371,8 @@ struct CapsuleHUDView: View {
                                 : "智能嘴替正在生成内容…"),
                         bodyText: streamingOutput,
                         footerHint: skillName != nil
-                            ? "DeepSeek-Flash 场景技能流式直出中…"
-                            : "DeepSeek-Flash 非思考流式直出中…",
+                            ? "正在按技能整理内容…"
+                            : "正在生成内容…",
                         isStreaming: true,
                         showCopyButton: false
                     )
@@ -631,6 +631,14 @@ struct CapsuleHUDView: View {
         }
     }
 
+    static func skillTitle(_ name: String) -> String {
+        if name == "全局技能" { return "🌐 \(name)" }
+        if let first = name.first, first.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation }) {
+            return name
+        }
+        return "⚡ \(name)"
+    }
+
     private func mouthpieceCompactContent(
         appName: String,
         captureScope: FocusCaptureScope,
@@ -640,16 +648,21 @@ struct CapsuleHUDView: View {
         isHoldMode: Bool,
         micLabel: String,
         isHandsetMic: Bool,
-        engineLabel: String
+        engineLabel: String,
+        selectedSkillName: String?
     ) -> some View {
-        let actionHint = isHoldMode ? "松开\(keyName)完成" : "再按\(keyName)完成"
+        let actionHint = isHoldMode ? "松开\(keyName)" : "再按\(keyName)"
         let anchorLine: String
-        if let count = capturedCharCount {
+        if selectedSkillName != nil {
+            anchorLine = capturedCharCount != nil
+                ? "已选技能 · 直接\(actionHint)改写原文，或开口补充指令（C 切技能 · B 取消）"
+                : "已选技能 · 说出内容按技能润色，\(actionHint)完成（C 切技能 · B 取消）"
+        } else if let count = capturedCharCount {
             let scopeWord = (captureScope == .selection) ? "选区" : "草稿"
             let cleanApp = appName.isEmpty ? "当前应用" : appName
-            anchorLine = "已提取 \(cleanApp) \(scopeWord) (\(count)字) · 说出修改指令，\(actionHint)"
+            anchorLine = "已提取 \(cleanApp) \(scopeWord) (\(count)字) · 说话改稿或按 C 选技能，\(actionHint)完成（B 取消）"
         } else {
-            anchorLine = "空框生成模式 · 说出要生成的内容，\(actionHint)"
+            anchorLine = "空框生成 · 说话起草或按 C 选技能，\(actionHint)完成（B 取消）"
         }
 
         return HStack(spacing: 10) {
@@ -663,6 +676,17 @@ struct CapsuleHUDView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     micAndEngineStatusBadge(micLabel: micLabel, isHandsetMic: isHandsetMic, engineLabel: engineLabel)
+
+                    let selected = selectedSkillName != nil
+                    Text(selectedSkillName.map(Self.skillTitle) ?? "自由指令")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(selected ? OSTheme.brandOrangeDeep : OSTheme.inkSecondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(selected ? OSTheme.brandOrangeSoftBg : OSTheme.cardSubtleBg, in: Capsule())
+                        .overlay(Capsule().strokeBorder(selected ? OSTheme.coralButtonBorder : OSTheme.cardBorder, lineWidth: 0.7))
+                        .layoutPriority(1)
 
                     if !partialInstruction.isEmpty {
                         Text(
@@ -730,9 +754,7 @@ struct CapsuleHUDView: View {
             }
             .frame(width: 36, height: 36)
 
-            let formattedSkillTitle: String? = skillName.map { name in
-                (name.hasPrefix("🌐") || name.hasPrefix("⚡")) ? name : "⚡ \(name)"
-            }
+            let formattedSkillTitle = skillName.map(Self.skillTitle)
             Text(
                 formattedSkillTitle != nil
                     ? "\(formattedSkillTitle!) 正在整理…"

@@ -153,6 +153,7 @@ public final class AppleNativeASR: ASREngine {
             throw AppleNativeASRError.sessionNotStarted
         }
 
+        defer { cleanup() }
         activeRequest.endAudio()
 
         let text: String = try await withThrowingTaskGroup(of: String.self) { group in
@@ -162,14 +163,17 @@ public final class AppleNativeASR: ASREngine {
             }
             group.addTask { [weak self] in
                 try await Task.sleep(nanoseconds: 3_000_000_000)
-                return self?.lock.withLock { self?.latestText ?? "" } ?? ""
+                guard let self else { return "" }
+                let fallback = self.lock.withLock { self.latestText }
+                // Cancelling the group alone cannot wake a suspended checked continuation.
+                self.resolveTerminal(.success(fallback))
+                return fallback
             }
             let first = try await group.next() ?? ""
             group.cancelAll()
             return first
         }
 
-        cleanup()
         return text
     }
 

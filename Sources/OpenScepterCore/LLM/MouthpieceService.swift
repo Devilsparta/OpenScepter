@@ -5,6 +5,33 @@ public enum MouthpieceMode: Equatable, Sendable {
     case generate
 }
 
+public enum MouthpieceExecutionPlan: Equatable, Sendable {
+    case applySkillToSource(skill: VoiceSkill, sourceText: String)
+    case modifySourceWithSkill(skill: VoiceSkill, sourceText: String, instruction: String)
+    case applySkillToSpeech(skill: VoiceSkill, transcript: String)
+    case freeformMouthpiece(sourceText: String?, instruction: String)
+    case dismissSilently
+
+    public static func resolve(sourceText: String?, instruction: String, selectedSkill: VoiceSkill?) -> Self {
+        let source = sourceText.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        let instruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !instruction.isEmpty else {
+            guard let selectedSkill, let source else { return .dismissSilently }
+            return .applySkillToSource(skill: selectedSkill, sourceText: source)
+        }
+        guard let selectedSkill else { return .freeformMouthpiece(sourceText: source, instruction: instruction) }
+        guard let source else { return .applySkillToSpeech(skill: selectedSkill, transcript: instruction) }
+        return .modifySourceWithSkill(skill: selectedSkill, sourceText: source, instruction: instruction)
+    }
+
+    public func fallback(rawInstruction: String) -> CloudRewriteFallback {
+        switch self {
+        case .applySkillToSpeech, .freeformMouthpiece(nil, _): return .insert(rawInstruction)
+        case .applySkillToSource, .modifySourceWithSkill, .freeformMouthpiece, .dismissSilently: return .preserve
+        }
+    }
+}
+
 public struct MouthpieceContext: Equatable, Sendable {
     public let appName: String
     public let appBundleIdentifier: String
@@ -247,15 +274,32 @@ public enum MouthpieceRequestBuilder {
         }
     }
 
+    public static func fusedModifyPrompt(skill: VoiceSkill, globalExtraRule: String, baseModifyPrompt: String) -> String {
+        let extra = globalExtraRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [
+            baseModifyPrompt,
+            "所选技能的角色、语气与格式要求：\n\(skill.systemPrompt)",
+            extra.isEmpty ? "" : "全局附加规则：\n\(extra)",
+            """
+            将上述技能和全局规则用于 <source_text> 的改写，同时执行 <voice_instruction> 中的补充修改要求。
+            如技能提到口述原话，指的是 <source_text>。不要把补充指令写入正文。
+            优先采用 <custom_vocabulary> 中的术语拼写，只输出修改后的完整纯文本，不要解释或添加前缀。
+            """
+        ].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
     public static func buildRequestBody(
         configuration: MouthpieceConfiguration,
         context: MouthpieceContext,
+        skill: VoiceSkill? = nil,
+        globalExtraRule: String = "",
         stream: Bool = true
     ) -> ChatCompletionBody {
         let systemPrompt: String
         switch context.mode {
         case .modify:
-            systemPrompt = configuration.prompts.modifySystemPrompt
+            let base = configuration.prompts.modifySystemPrompt
+            systemPrompt = skill.map { fusedModifyPrompt(skill: $0, globalExtraRule: globalExtraRule, baseModifyPrompt: base) } ?? base
         case .generate:
             systemPrompt = configuration.prompts.generateSystemPrompt
         }
@@ -320,6 +364,35 @@ public final class MouthpieceService: Sendable {
     public init(router: DualCloudLLMRouter, session: URLSession = LLMConnectionPool.sharedSession) {
         self.router = router
         self.session = session
+    }
+
+    /// Explicit skills always run, including for a single word. A silent dismissal never opens a request.
+    public func execute(
+        _ plan: MouthpieceExecutionPlan, appName: String, bundleID: String,
+        customVocabulary: [String], globalExtraRule: String,
+        onAccumulatedText: @escaping @Sendable (String) async -> Void
+    ) async throws -> String? {
+        func context(_ source: String?, _ instruction: String) -> MouthpieceContext {
+            MouthpieceContext(appName: appName, appBundleIdentifier: bundleID, customVocabulary: customVocabulary,
+                              sourceText: source, voiceInstruction: instruction)
+        }
+        switch plan {
+        case .dismissSilently:
+            return nil
+        case .applySkillToSource(let skill, let text), .applySkillToSpeech(let skill, let text):
+            return try await SkillRewriteService(router: router, session: session).streamApply(
+                skill: skill, transcript: text, appName: appName, bundleID: bundleID,
+                customVocabulary: customVocabulary, globalExtraRule: globalExtraRule, onAccumulatedText: onAccumulatedText
+            )
+        case .modifySourceWithSkill(let skill, let source, let instruction):
+            let requestContext = context(source, instruction)
+            return try await stream(onAccumulatedText: onAccumulatedText) { config in
+                MouthpieceRequestBuilder.buildRequestBody(configuration: config, context: requestContext,
+                                                           skill: skill, globalExtraRule: globalExtraRule)
+            }
+        case .freeformMouthpiece(let source, let instruction):
+            return try await streamRewrite(context: context(source, instruction), onAccumulatedText: onAccumulatedText)
+        }
     }
 
     public func streamRewrite(

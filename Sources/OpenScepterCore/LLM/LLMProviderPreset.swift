@@ -16,7 +16,7 @@ public struct LLMProviderPreset: Hashable, Sendable {
     }
 
     public static let alibaba = Self("阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                                     "qwen3.8-flash", alternatives: ["qwen3.8-max", "deepseek-v4.1-flash", "qwen-flash"])
+                                     "qwen4-max", alternatives: ["qwen4-35b-a3b", "qwen3.8-max", "qwen3.8-flash", "deepseek-v4.1-flash"])
     public static let ark = Self("火山方舟", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-1-6-flash")
     public static let zhipu = Self("智谱", "https://open.bigmodel.cn/api/paas/v4", "glm-4.5-flash")
     public static let deepSeek = Self("DeepSeek", "https://api.deepseek.com", "deepseek-flash")

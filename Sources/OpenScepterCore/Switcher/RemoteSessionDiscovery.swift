@@ -3,7 +3,7 @@ import SQLite3
 
 extension AgentSessionDiscovery {
     public struct SidebarRow: Equatable, Sendable {
-        public let urlString: String
+        public internal(set) var urlString: String
         public var label: String
         public var statusHint: String
         public var timeText: String

@@ -53,7 +53,7 @@ extension AppKitIntegrationTests.V142MouthpieceLiveCaptureAndFlashModelTests {
     }
 
     @Test(arguments: [false, true])
-    func singleCCancelsRecordingWithoutDelete(hold: Bool) {
+    func singleBCancelsRecordingWithoutReturn(hold: Bool) {
         let router = ProtocolV2GestureRouter()
         let bindings = AppConfig(swapHoldAndTapActions: hold).resolvedHardwareBindings()
         _ = router.handle(event: .init(button: .buttonA, gesture: .trigger, sequence: 1), bindings: bindings)
@@ -61,7 +61,17 @@ extension AppKitIntegrationTests.V142MouthpieceLiveCaptureAndFlashModelTests {
                           bindings: bindings)
         #expect(router.activeOrigin == (hold ? .holdMouthpiece : .tapMouthpiece))
         let c = ScepterKeyGestureEvent(button: .buttonC, gesture: .single, sequence: 3)
-        #expect(router.handle(event: c, bindings: bindings) == [.cancelMouthpiece])
+        #expect(router.consumeMouthpieceCancel(c, menuBarState: .mouthpiece) == nil)
+        #expect(router.handle(event: c, bindings: bindings) == [.cycleMouthpieceSkill(steps: 1)])
+        let double = ScepterKeyGestureEvent(button: .buttonC, gesture: .double, sequence: 4)
+        #expect(router.handle(event: double, bindings: bindings) == [.cycleMouthpieceSkill(steps: 2)])
+        for gesture in [ScepterHardwareGesture.trigger, .longStart, .longEnd] {
+            let event = ScepterKeyGestureEvent(button: .buttonC, gesture: gesture, sequence: 5)
+            #expect(router.handle(event: event, bindings: bindings).isEmpty)
+        }
+        #expect(router.activeOrigin == (hold ? .holdMouthpiece : .tapMouthpiece))
+        let b = ScepterKeyGestureEvent(button: .buttonB, gesture: .single, sequence: 6)
+        #expect(router.handle(event: b, bindings: bindings) == [.cancelMouthpiece])
         #expect(router.activeOrigin == .none)
         #expect(router.activeButton == nil)
         #expect(!router.isPreRollArmed)
@@ -73,11 +83,11 @@ extension AppKitIntegrationTests.V142MouthpieceLiveCaptureAndFlashModelTests {
 
     @Test func cancelAlsoHandlesMenuOnlyAndLegacySessions() {
         let router = ProtocolV2GestureRouter()
-        let c = ScepterKeyGestureEvent(button: .buttonC, gesture: .single, sequence: 1)
-        #expect(router.consumeMouthpieceCancel(c, menuBarState: .mouthpiece) == .cancelMouthpiece)
-        #expect(router.consumeMouthpieceCancel(c, menuBarState: .dictation) == nil)
+        let b = ScepterKeyGestureEvent(button: .buttonB, gesture: .single, sequence: 1)
+        #expect(router.consumeMouthpieceCancel(b, menuBarState: .mouthpiece) == .cancelMouthpiece)
+        #expect(router.consumeMouthpieceCancel(b, menuBarState: .dictation) == nil)
         router.activeOrigin = .tapMouthpiece
-        let commands = router.handle(event: c, primaryButton: .buttonA, swapHoldAndTapActions: false,
+        let commands = router.handle(event: b, primaryButton: .buttonA, swapHoldAndTapActions: false,
                                      doubleTapAvoidanceEnabled: true, enableCompanionButtons: true)
         #expect(commands == [.cancelMouthpiece])
         #expect(router.activeOrigin == .none)

@@ -86,7 +86,7 @@ struct DualCloudTests {
         store.credentials = try JSONDecoder().decode(CredentialsConfig.self, from: Data("{}".utf8))
         #expect(store.config.backupLLMEnabled)
         #expect(store.config.backupLLMBaseURL == LLMProviderPreset.alibaba.baseURL)
-        #expect(store.config.backupLLMModel == "qwen3.8-flash")
+        #expect(store.config.backupLLMModel == "qwen4-max")
         #expect(store.credentials.llmAPIKeysByBaseURL.isEmpty)
         #expect(store.config.backupLLMDisableThinking)
         #expect(store.config.llmPrimaryTimeoutSeconds == 6)
@@ -119,7 +119,7 @@ struct DualCloudTests {
         #expect(router().backup == nil)
         #expect(router().primaryTimeout == 12)
         credentials.backupLLMAPIKey = "second"
-        #expect(router().backup?.model == "qwen3.8-flash")
+        #expect(router().backup?.model == "qwen4-max")
         #expect(router().backup?.baseURL == LLMProviderPreset.alibaba.baseURL)
         #expect(router().primaryTimeout == 6)
         config.backupLLMEnabled = false
@@ -185,7 +185,7 @@ struct DualCloudTests {
         try store.save()
         store.selectLLMPreset(.alibaba, backup: false)
         #expect(store.credentials.llmAPIKey == "second")
-        #expect(store.config.llmModel == "qwen3.8-flash" && store.config.llmDisableThinking)
+        #expect(store.config.llmModel == "qwen4-max" && store.config.llmDisableThinking)
         store.saveSilently()
 
         let restarted = ConfigStore(baseDirectory: root, whisPromptSupportDirectory: root)
@@ -245,10 +245,13 @@ struct DualCloudTests {
     @Test func bailianModelsUseDashScopeThinkingProtocol() throws {
         typealias Builder = MouthpieceRequestBuilder
         let preset = LLMProviderPreset.alibaba
-        #expect(preset.model == "qwen3.8-flash")
-        #expect(preset.recommendedModels == ["qwen3.8-flash", "qwen3.8-max", "deepseek-v4.1-flash", "qwen-flash"])
+        #expect(preset.model == "qwen4-max")
+        #expect(preset.recommendedModels == ["qwen4-max", "qwen4-35b-a3b", "qwen3.8-max", "qwen3.8-flash", "deepseek-v4.1-flash"])
         #expect(URL(string: preset.baseURL)?.host == "dashscope.aliyuncs.com")
-        for model in ["qwen3.8-flash", "deepseek-v4.1-flash"] {
+        #expect(AppConfig().backupLLMModel == "qwen4-max")
+        let saved = Data(#"{"backupLLMModel":"qwen3.8-flash"}"#.utf8)
+        #expect(try JSONDecoder().decode(AppConfig.self, from: saved).backupLLMModel == "qwen3.8-flash")
+        for model in preset.recommendedModels {
             #expect(Builder.thinkingDisableStyle(baseURL: preset.baseURL, model: model, disableThinking: true) == .enableThinkingFalse)
             let config = MouthpieceConfiguration(baseURL: preset.baseURL, apiKey: "", model: model, disableThinking: true)
             let body = Builder.buildRequestBody(configuration: config, context: context)
@@ -438,5 +441,41 @@ struct DualCloudTests {
         let modify = CloudRewriteFallback(mode: .modify(sourceText: "draft"), transcript: "delete")
         #expect(modify == .preserve)
         #expect(modify.toast == "云端润色超时，已保留原文")
+    }
+}
+
+extension DualCloudTests {
+    @Test func mouthpiecePlansRouteShortTextAndSkipSilentRequests() async throws {
+        let service = MouthpieceService(configuration: backup, session: session)
+        let skill = VoiceSkill(name: "Test", systemPrompt: "Skill persona", minCharacterCountForRewrite: 50)
+        func run(_ plan: MouthpieceExecutionPlan) async throws -> String? {
+            try await service.execute(plan, appName: "Test", bundleID: "test", customVocabulary: ["Acme"],
+                                      globalExtraRule: "Extra rule") { _ in }
+        }
+        let dismissal = try await run(.dismissSilently)
+        #expect(dismissal == nil && calls.isEmpty)
+        for plan in [MouthpieceExecutionPlan.applySkillToSource(skill: skill, sourceText: "A"),
+                     .applySkillToSpeech(skill: skill, transcript: "B"),
+                     .modifySourceWithSkill(skill: skill, sourceText: "C", instruction: "D"),
+                     .freeformMouthpiece(sourceText: nil, instruction: "E"),
+                     .freeformMouthpiece(sourceText: "F", instruction: "G")] {
+            let text = try await run(plan)
+            #expect(text == "OK")
+        }
+        let bodies = try calls.map { request in
+            try JSONDecoder().decode(MouthpieceRequestBuilder.ChatCompletionBody.self, from: #require(request.httpBody))
+        }
+        try #require(bodies.count == 5)
+        for body in bodies.prefix(3) {
+            #expect(body.messages.first?.content.contains("Skill persona") == true)
+            #expect(body.messages.first?.content.contains("Extra rule") == true)
+            #expect(body.messages.last?.content.contains("Acme") == true)
+        }
+        #expect(bodies[0].messages.last?.content.contains("<dictated_speech>\nA\n") == true)
+        #expect(bodies[1].messages.last?.content.contains("<dictated_speech>\nB\n") == true)
+        #expect(bodies[2].messages.last?.content.contains("<source_text>\nC\n") == true)
+        #expect(bodies[2].messages.last?.content.contains("<voice_instruction>\nD\n") == true)
+        #expect(bodies[3].messages.first?.content == backup.prompts.generateSystemPrompt)
+        #expect(bodies[4].messages.first?.content == backup.prompts.modifySystemPrompt)
     }
 }

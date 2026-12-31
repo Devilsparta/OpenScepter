@@ -49,6 +49,8 @@ public final class HotkeyInterceptor: ObservableObject {
     /// enabling keyboard-channel interception of onboard companion keys (`Backspace 51` = C single,
     /// `⌘Z` = C double, `Return 36 / KeypadEnter 76` = B single, `⌥Return` = B double).
     public var isHardwareDictationChordActive: (() -> Bool)?
+    /// Hardware sessions can run while the keyboard state machine is idle.
+    public var isMouthpieceActive: (() -> Bool)?
 
     /// Fires when an onboard companion key (`Backspace`, `⌘Z`, `Return`) is pressed during an active
     /// hardware dictation hold/pre-roll. Return `true` to swallow the event so nothing leaks to the focused input.
@@ -85,6 +87,7 @@ public final class HotkeyInterceptor: ObservableObject {
     // Modifier-only trigger state (e.g. Right Option 61 / Right Command 54)
     public private(set) var isModifierTriggerPressed: Bool = false
     public private(set) var modifierComboAborted: Bool = false
+    private var pendingMouthpieceConfirm = false
 
     // KeyCodes consumed on keyDown during hardware chorded skill switching so matching keyUp/autorepeat is also swallowed.
     private var consumedChordKeyCodes: Set<UInt16> = []
@@ -282,6 +285,7 @@ public final class HotkeyInterceptor: ObservableObject {
     public func resetInputState() {
         isModifierTriggerPressed = false
         modifierComboAborted = false
+        pendingMouthpieceConfirm = false
         consumedChordKeyCodes.removeAll()
         consumedPreselectKeyCodes.removeAll()
         stateMachine.reset()
@@ -359,6 +363,13 @@ public final class HotkeyInterceptor: ObservableObject {
             isModifierTriggerPressed = true
             modifierComboAborted = false
             onHardwareKeyActivity?(keyCode, true)
+            // When the trigger is also the picker modifier, wait for key-up to distinguish
+            // a second tap (confirm) from a shortcut such as Right Option + C.
+            if stateMachine.state == .mouthpieceRecording, !stateMachine.swapHoldAndTapActions,
+               skillQuickPickerShortcut?.cgEventFlags.contains(triggerFlag) == true {
+                pendingMouthpieceConfirm = true
+                return
+            }
 
             let input = KeyEventInput(
                 keyCode: keyCode,
@@ -374,6 +385,13 @@ public final class HotkeyInterceptor: ObservableObject {
             isModifierTriggerPressed = false
             onHardwareKeyActivity?(keyCode, false)
 
+            if pendingMouthpieceConfirm {
+                pendingMouthpieceConfirm = false
+                if stateMachine.state == .mouthpieceRecording {
+                    let press = KeyEventInput(keyCode: keyCode, isKeyDown: true, isAutorepeat: false, hasCommandModifier: false)
+                    for action in stateMachine.handle(press).actions { onAction?(action) }
+                }
+            }
             if modifierComboAborted {
                 modifierComboAborted = false
                 return
@@ -454,6 +472,26 @@ public final class HotkeyInterceptor: ObservableObject {
         // Discard the HID wheel's F20 echo before global shortcut matching.
         if keyCode == KeyCodeNames.f20, hardwareKeysEnabled, isHIDTelemetryActive?() == true,
            isToastWheelActive?() == true { return true }
+
+        if isEnabled, isKeyDown, isMouthpieceActive?() == true {
+            if keyCode == KeyCodeNames.escape {
+                guard !isAutorepeat else { return true }
+                consumedChordKeyCodes.insert(keyCode)
+                stateMachine.reset()
+                onAction?(.cancelActiveSession)
+                return true
+            }
+            if skillQuickPickerShortcut?.matches(keyCode: keyCode, flags: flags) == true {
+                guard !isAutorepeat else { return true }
+                consumedChordKeyCodes.insert(keyCode)
+                if pendingMouthpieceConfirm {
+                    pendingMouthpieceConfirm = false
+                    modifierComboAborted = true
+                }
+                onOpenSkillQuickPicker?()
+                return true
+            }
+        }
 
         // 3. Modifier combo anti-conflict guard:
         // If user holds a single-modifier trigger (e.g. Right Option 61) and presses ANY other key
@@ -628,6 +666,7 @@ public final class HotkeyInterceptor: ObservableObject {
     }
 
     private func abortActiveModifierCombo() {
+        pendingMouthpieceConfirm = false
         modifierComboAborted = true
         let wasActiveOrPending = (stateMachine.state != .idle)
         stateMachine.reset()

@@ -113,17 +113,21 @@ public struct DictationSkillSelector: Equatable, Sendable {
         self.wasManuallyConfirmed = false
     }
 
+    /// Use the quick picker's ring, but start in free instruction mode unless explicitly preselected.
+    public static func mouthpiece(voiceSkills: [VoiceSkill], matched: VoiceSkill? = nil,
+                                  preselected: Self? = nil) -> Self {
+        var selector = preselected ?? Self(voiceSkills: voiceSkills, initialMatchedSkill: matched)
+        if preselected == nil { selector.confirmedOption = .rawDictation }
+        selector.collapsePreviewKeepingSelection()
+        return selector
+    }
+
     /// Button C: immediately advances to the next option and applies it (`confirmedOption` + `wasManuallyConfirmed`),
     /// while keeping the bottom preview marquee open so releasing Button A directly uses the highlighted skill.
-    public mutating func cycleNext() {
-        guard options.count > 1 else { return }
-        let nextIdx: Int
-        if let currentPreview = previewIndex {
-            nextIdx = (currentPreview + 1) % options.count
-        } else {
-            let currentConfirmedIndex = options.firstIndex(of: confirmedOption) ?? 0
-            nextIdx = (currentConfirmedIndex + 1) % options.count
-        }
+    public mutating func cycleNext(steps: Int = 1) {
+        guard options.count > 1, steps > 0 else { return }
+        let current = previewIndex ?? options.firstIndex(of: confirmedOption) ?? 0
+        let nextIdx = (current + steps % options.count) % options.count
         previewIndex = nextIdx
         confirmedOption = options[nextIdx]
         wasManuallyConfirmed = true

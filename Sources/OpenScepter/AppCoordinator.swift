@@ -122,6 +122,10 @@ public final class AppCoordinator: ObservableObject {
         isHandsetMic: Bool,
         baseEngineLabel: String
     )?
+    private var mouthpieceRecording: (
+        selector: DictationSkillSelector, partialInstruction: String, keyName: String, holdMode: Bool,
+        badge: (micLabel: String, isHandsetMic: Bool, engineLabel: String)
+    )?
     private var activeCapturedContext: CapturedFocusContext?
     private var permissionMonitorTimer: Timer?
     private var appActiveObserver: NSObjectProtocol?
@@ -1094,6 +1098,8 @@ public final class AppCoordinator: ObservableObject {
             self?.getHIDTelemetryConnectedFlag() ?? false
         }
 
+        hotkeyInterceptor.isMouthpieceActive = { [weak self] in self?.menuBarState == .mouthpiece }
+
         hotkeyInterceptor.isHardwareDictationChordActive = { [weak self] in
             self?.getHardwareDictationChordActiveFlag() ?? false
         }
@@ -1249,7 +1255,7 @@ public final class AppCoordinator: ObservableObject {
         let isV2PreRollForDictation = v2GestureRouter.isPreRollArmed
             && (v2GestureRouter.preRollButton.map { cfg.bindings(for: $0).longPress == .voiceDictation } ?? false)
         let active = isHardwareCapable && (
-            (menuBarState == .dictation)
+            (menuBarState == .dictation || menuBarState == .mouthpiece)
                 || (v2GestureRouter.activeOrigin == .holdDictation)
                 || (v2GestureRouter.activeOrigin == .tapDictation)
                 || isV2PreRollForDictation
@@ -1452,7 +1458,9 @@ public final class AppCoordinator: ObservableObject {
                         ScepterKeyGestureEvent(button: button, gesture: .double, sequence: seq, isSynthetic: true)
                     )
                 } else if self.switcherViewModel.isVisible
-                    || (button == .buttonC && self.menuBarState == .mouthpiece)
+                    // Deliver each fallback C release immediately. Two taps advance twice,
+                    // and a quick A confirmation cannot leave a delayed Delete behind.
+                    || (self.menuBarState == .mouthpiece && (button == .buttonB || button == .buttonC))
                     || self.configStore.config.bindings(for: button).double == .none {
                     self.handleProtocolV2Gesture(
                         ScepterKeyGestureEvent(button: button, gesture: .single, sequence: seq, isSynthetic: true)
@@ -1514,8 +1522,8 @@ public final class AppCoordinator: ObservableObject {
         let cfg = configStore.config
         guard cfg.isEnabled, !isKeyboardFirstMode else { return }
 
-        if let cancel = v2GestureRouter.consumeMouthpieceCancel(event, menuBarState: menuBarState) {
-            executeV2Command(cancel, sourceKeyCode: keyCode)
+        if let controls = v2GestureRouter.consumeMouthpieceControls(event, menuBarState: menuBarState) {
+            for command in controls { executeV2Command(command, sourceKeyCode: keyCode) }
             return
         }
 
@@ -1648,6 +1656,9 @@ public final class AppCoordinator: ObservableObject {
         case .finishMouthpiece:
             finishMouthpieceSession()
 
+        case .cycleMouthpieceSkill(let steps):
+            cycleMouthpieceSkill(steps: steps)
+
         case .cancelMouthpiece:
             hotkeyInterceptor.notifySessionEndedExternally()
             cancelActiveSession()
@@ -1751,6 +1762,10 @@ public final class AppCoordinator: ObservableObject {
             v2GestureRouter.reset()
             finishMouthpieceSession()
         case .cancelActiveSession:
+            if menuBarState == .mouthpiece {
+                executeV2Command(.cancelMouthpiece, sourceKeyCode: effectiveTriggerKeyCode)
+                return
+            }
             // Right Option starts pre-roll on every chord. Keep the existing selection
             // so a second Option+C advances it rather than reopening at item one.
             if isSkillPreselectActive && activeRecordingSessionID == nil {
@@ -1826,11 +1841,12 @@ public final class AppCoordinator: ObservableObject {
     // MARK: - v1.3.0 Skill Pre-Selection Capsule (Long-Press C -> Tap C Cycle -> Hold A Speak)
 
     private func openOrCycleSkillPreselect() {
-        guard menuBarState != .dictation,
-              menuBarState != .mouthpiece,
-              !switcherViewModel.isVisible else {
+        guard !switcherViewModel.isVisible else { return }
+        if menuBarState == .mouthpiece {
+            cycleMouthpieceSkill(steps: 1)
             return
         }
+        guard menuBarState != .dictation, menuBarState != .processing else { return }
 
         if isSkillPreselectActive {
             cyclePreselectedSkill(steps: 1)
@@ -1855,9 +1871,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func cyclePreselectedSkill(steps: Int) {
         guard isSkillPreselectActive, var selector = preselectedSkillSelector else { return }
-        for _ in 0..<max(1, steps) {
-            selector.cycleNext()
-        }
+        selector.cycleNext(steps: steps)
         preselectedSkillSelector = selector
         refreshSkillPreselectHUDPresentation()
         resetSkillPreselectDismissTimer()
@@ -1948,8 +1962,11 @@ public final class AppCoordinator: ObservableObject {
     private func handleKeyboardChordCompanionKey(button: ScepterHardwareButton, gesture: ScepterHardwareGesture) {
         guard configStore.config.isEnabled, !switcherViewModel.isVisible else { return }
 
-        if menuBarState == .mouthpiece && button == .buttonC && gesture == .single {
-            executeV2Command(.cancelMouthpiece, sourceKeyCode: button.virtualKeyCode)
+        if menuBarState == .mouthpiece {
+            let event = ScepterKeyGestureEvent(button: button, gesture: gesture, sequence: 0, isSynthetic: true)
+            for command in v2GestureRouter.consumeMouthpieceControls(event, menuBarState: menuBarState) ?? [] {
+                executeV2Command(command, sourceKeyCode: button.virtualKeyCode)
+            }
             return
         }
 
@@ -2033,7 +2050,7 @@ public final class AppCoordinator: ObservableObject {
         return (stream, capturedContinuation)
     }
 
-    private func attachAudioSenderPipeline(stream: AsyncStream<Data>, to asr: ASRProvider) {
+    private func attachAudioSenderPipeline(stream: AsyncStream<Data>, to asr: ASRProvider, mouthpiece: Bool = false) {
         audioSenderTask?.cancel()
         let generation = audioSessionGeneration
         audioSenderTask = Task { [weak self] in
@@ -2042,6 +2059,9 @@ public final class AppCoordinator: ObservableObject {
                     try Task.checkCancellation()
                     try await asr.sendAudioFrame(pcmFrame)
                 }
+            } catch where mouthpiece && MouthpieceSpeech.isNoSpeech(error) {
+                // The provider retains its terminal result for finishMouthpieceSession.
+                return
             } catch {
                 await asr.cancelSession()
                 guard let self, !Task.isCancelled, self.audioSessionGeneration == generation else { return }
@@ -2391,6 +2411,24 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: - Mouthpiece Flow
 
+    private func cycleMouthpieceSkill(steps: Int) {
+        mouthpieceRecording?.selector.cycleNext(steps: steps)
+        refreshMouthpieceHUD()
+    }
+
+    private func refreshMouthpieceHUD() {
+        guard let recording = mouthpieceRecording, let captured = activeCapturedContext,
+              menuBarState == .mouthpiece else { return }
+        hudViewModel.presentation = .mouthpieceRecording(
+            appName: captured.app.name, captureScope: captured.captureScope,
+            capturedCharCount: captured.sourceText?.count, partialInstruction: recording.partialInstruction,
+            keyName: recording.keyName, isHoldMode: recording.holdMode,
+            micLabel: recording.badge.micLabel, isHandsetMic: recording.badge.isHandsetMic,
+            engineLabel: recording.badge.engineLabel,
+            selectedSkillName: recording.selector.effectiveSkillForFinish?.name
+        )
+    }
+
     private func startMouthpieceSession(
         isHoldMode: Bool? = nil,
         includePreRoll: Bool = true,
@@ -2399,9 +2437,13 @@ public final class AppCoordinator: ObservableObject {
         activeCapturedContext = nil
         micPreview.stop()
         prewarmLLMConnectionIfNeeded()
-        if isSkillPreselectActive {
-            clearSkillPreselectState()
-        }
+        let cfg = configStore.config
+        let matched = SkillMatcher.matchedSkill(for: focusBridge.currentForegroundApp().bundleIdentifier, in: cfg)
+        let selector = DictationSkillSelector.mouthpiece(
+            voiceSkills: cfg.voiceSkills, matched: matched,
+            preselected: isSkillPreselectActive ? preselectedSkillSelector : nil
+        )
+        clearSkillPreselectState()
         cancelPreRollTimeoutTimer()
         activeSessionTask?.cancel()
         audioSessionGeneration &+= 1
@@ -2413,8 +2455,7 @@ public final class AppCoordinator: ObservableObject {
 
         let keyName = triggerDisplayLabel(for: sourceKeyCode ?? effectiveTriggerKeyCode)
         let holdMode = isHoldMode ?? swapHoldAndTap
-        let cfg = configStore.config
-        let badge = currentMicAndEngineBadge()
+        mouthpieceRecording = (selector, "", keyName, holdMode, currentMicAndEngineBadge())
         let vocab = cfg.customVocabulary
 
         let asr = makeASRProvider()
@@ -2488,21 +2529,7 @@ public final class AppCoordinator: ObservableObject {
             self.activeTargetApp = captured.app
             // Capture & lock focused input field rect after AX prewarm
             self.hudViewModel.anchorRect = self.focusBridge.queryFocusedElementScreenRect()
-            let capturedCount = captured.sourceText?.count
-
-            if self.activeRecordingSessionID == sessionID {
-                self.hudViewModel.presentation = .mouthpieceRecording(
-                    appName: captured.app.name,
-                    captureScope: captured.captureScope,
-                    capturedCharCount: capturedCount,
-                    partialInstruction: "",
-                    keyName: keyName,
-                    isHoldMode: holdMode,
-                    micLabel: badge.micLabel,
-                    isHandsetMic: badge.isHandsetMic,
-                    engineLabel: badge.engineLabel
-                )
-            }
+            self.refreshMouthpieceHUD()
 
             do {
                 try await asr.startSession(
@@ -2514,20 +2541,12 @@ public final class AppCoordinator: ObservableObject {
                                       callbackSessionID: sessionID,
                                       activeRecordingSessionID: self.activeRecordingSessionID
                                   ) else { return }
-                            self.hudViewModel.presentation = .mouthpieceRecording(
-                                appName: captured.app.name,
-                                captureScope: captured.captureScope,
-                                capturedCharCount: capturedCount,
-                                partialInstruction: corrected,
-                                keyName: keyName,
-                                isHoldMode: holdMode,
-                                micLabel: badge.micLabel,
-                                isHandsetMic: badge.isHandsetMic,
-                                engineLabel: badge.engineLabel
-                            )
+                            self.mouthpieceRecording?.partialInstruction = corrected
+                            self.refreshMouthpieceHUD()
                         }
                     },
                     onError: { [weak self] err in
+                        guard !MouthpieceSpeech.isNoSpeech(err) else { return }
                         Task { @MainActor [weak self] in
                             guard let self,
                                   SessionStateGuard.shouldAcceptStreamingCallback(
@@ -2539,7 +2558,7 @@ public final class AppCoordinator: ObservableObject {
                     }
                 )
                 guard !Task.isCancelled, self.audioSessionGeneration == generation else { return }
-                self.attachAudioSenderPipeline(stream: audioStream, to: asr)
+                self.attachAudioSenderPipeline(stream: audioStream, to: asr, mouthpiece: true)
             } catch {
                 if !Task.isCancelled && self.audioSessionGeneration == generation {
                     self.abortWithError(error.localizedDescription)
@@ -2555,15 +2574,18 @@ public final class AppCoordinator: ObservableObject {
         let drainGeneration = audioSessionGeneration
         let capturedContinuation = audioFrameContinuation
 
+        let selectedSkill = mouthpieceRecording?.selector.effectiveSkillForFinish
+        mouthpieceRecording = nil
         menuBarState = .processing
+        refreshHardwareDictationChordFlag()
 
         let asr = activeASR
         activeASR = nil
         let vocab = configStore.config.customVocabulary
 
         hudViewModel.presentation = .mouthpieceThinking(
-            capturedCharCount: nil,
-            streamingOutput: ""
+            capturedCharCount: activeCapturedContext?.sourceText?.count,
+            streamingOutput: "", skillName: selectedSkill?.name
         )
 
         activeSessionTask = Task { [weak self] in
@@ -2597,47 +2619,47 @@ public final class AppCoordinator: ObservableObject {
                 let capturedCount = captured.sourceText?.count
                 self.hudViewModel.presentation = .mouthpieceThinking(
                     capturedCharCount: capturedCount,
-                    streamingOutput: ""
+                    streamingOutput: "", skillName: selectedSkill?.name
                 )
                 let pendingSender = self.audioSenderTask
                 self.audioSenderTask = nil
                 await pendingSender?.value
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
 
-                let rawInstruction = try await asr?.finishSession() ?? ""
+                let rawInstruction = try await MouthpieceSpeech.finish(asr)
                 guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
                 let instruction = VocabularyCorrector.apply(to: rawInstruction, vocabulary: vocab)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !instruction.isEmpty else {
-                    self.hudViewModel.presentation = .hidden
-                    self.refreshIdleMenuBarState(forceExitActiveSession: true)
-                    return
-                }
-
+                let plan = MouthpieceExecutionPlan.resolve(sourceText: captured.sourceText, instruction: instruction,
+                                                            selectedSkill: selectedSkill)
                 let cfg = self.configStore.config
-                let context = MouthpieceContext(
-                    appName: captured.app.name,
-                    appBundleIdentifier: captured.app.bundleIdentifier,
-                    customVocabulary: VocabularyCorrector.hotwords(from: cfg.customVocabulary),
-                    sourceText: captured.sourceText,
-                    voiceInstruction: instruction
-                )
-
                 let service = MouthpieceService(router: self.llmRouter)
                 let rewritten: String
                 do {
-                    rewritten = try await service.streamRewrite(context: context) { [weak self] partial in
+                    let output = try await service.execute(
+                        plan, appName: captured.app.name, bundleID: captured.app.bundleIdentifier,
+                        customVocabulary: VocabularyCorrector.hotwords(from: cfg.customVocabulary),
+                        globalExtraRule: cfg.globalSkillExtraRule
+                    ) { [weak self] partial in
                         await MainActor.run { [weak self] in
                             guard let self, !Task.isCancelled, self.audioSessionGeneration == drainGeneration,
                                   self.menuBarState == .processing else { return }
                             self.hudViewModel.presentation = .mouthpieceThinking(
-                                capturedCharCount: capturedCount, streamingOutput: partial
+                                capturedCharCount: capturedCount, streamingOutput: partial, skillName: selectedSkill?.name
                             )
                         }
                     }
+                    guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
+                    guard let output else {
+                        self.hudViewModel.resetWaveform()
+                        self.hudViewModel.presentation = .hidden
+                        self.refreshIdleMenuBarState(forceExitActiveSession: true)
+                        return
+                    }
+                    rewritten = output
                 } catch {
                     guard !Task.isCancelled, self.audioSessionGeneration == drainGeneration else { return }
-                    let fallback = CloudRewriteFallback(mode: context.mode, transcript: rawInstruction)
+                    let fallback = plan.fallback(rawInstruction: rawInstruction)
                     switch fallback {
                     case .insert(let text):
                         self.historyStore.append(HistoryRecord(kind: .dictation, appName: captured.app.name, resultText: text))
@@ -2656,8 +2678,9 @@ public final class AppCoordinator: ObservableObject {
                     kind: .mouthpiece,
                     appName: captured.app.name,
                     sourceText: captured.sourceText,
-                    voiceInstruction: instruction,
-                    resultText: rewritten
+                    voiceInstruction: instruction.isEmpty ? nil : instruction,
+                    resultText: rewritten,
+                    appliedSkillName: selectedSkill?.name
                 )
                 self.historyStore.append(newRecord)
                 self.vocabMemoryStore.ingestRecords(
@@ -2700,6 +2723,7 @@ public final class AppCoordinator: ObservableObject {
         activeCapturedContext = nil
         audioSessionGeneration &+= 1
         activeRecordingSessionID = nil
+        mouthpieceRecording = nil
         dictationSkillSelector = nil
         preRollSkillSelector = nil
         clearSkillPreselectState()
@@ -2754,6 +2778,7 @@ public final class AppCoordinator: ObservableObject {
         activeCapturedContext = nil
         audioSessionGeneration &+= 1
         activeRecordingSessionID = nil
+        mouthpieceRecording = nil
         dictationSkillSelector = nil
         preRollSkillSelector = nil
         clearSkillPreselectState()

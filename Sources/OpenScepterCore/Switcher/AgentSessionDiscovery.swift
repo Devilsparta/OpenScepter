@@ -207,7 +207,7 @@ public enum AgentSessionDiscovery {
     ) -> [AgentSessionItem] {
         let local = localAntigravitySessions(dbPath: dbPath, limit: limit)
         guard includeDesktopSidebar else { return local }
-        let rows = sidebarScan?() ?? DesktopSidebar.scan(.antigravity)
+        let rows = sidebarScan?() ?? DesktopSidebar.scan(.antigravity, now: now)
         let ids = Set(local.map(\.sessionId))
         let known = Dictionary(local.filter(\.hasKnownTimestamp).map { ($0.sessionId, $0.lastModified) }, uniquingKeysWith: max)
         let extra = sidebarSessions(rows, platform: .antigravity, knownTimestamps: known, now: now)
@@ -482,6 +482,7 @@ public enum AgentSessionDiscovery {
         limit: Int = 16,
         globalStateDBPath: String = defaultCodexGlobalStateDBPath,
         includeDesktopSidebar: Bool = true,
+        now: Date = Date(),
         sidebarScan: (() -> [SidebarRow])? = nil
     ) -> [AgentSessionItem] {
         let content = (try? String(contentsOfFile: indexPath, encoding: .utf8)) ?? ""
@@ -531,8 +532,11 @@ public enum AgentSessionDiscovery {
             lineOrder += 1
             dedupedByID[item.sessionId] = (item, lineOrder)
         }
-        let rows = includeDesktopSidebar ? (sidebarScan?() ?? DesktopSidebar.scan(.codex, known: dedupedByID.values.map(\.item))) : []
-        let sidebar = sidebarSessions(rows, platform: .codex)
+        let rows = includeDesktopSidebar ? (sidebarScan?() ?? DesktopSidebar.scan(
+            .codex, known: dedupedByID.values.map(\.item), now: now
+        )) : []
+        let known = dedupedByID.compactMapValues { $0.item.hasKnownTimestamp ? $0.item.lastModified : nil }
+        let sidebar = sidebarSessions(rows, platform: .codex, knownTimestamps: known, now: now)
         let visible = Set(sidebar.map(\.sessionId))
         let ranked = dedupedByID.values
             .sorted { lhs, rhs in

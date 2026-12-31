@@ -133,6 +133,11 @@ public final class AgentSessionActivator {
             maxDepth: 30, maxNodes: 6000, pruneRightOfOffsetX: 460) ? .activatedViaAXSidebar : .activatedWindow
     }
 
+    static func codexDeepLink(for session: AgentSessionItem) -> URL? {
+        guard !session.isRemote || !session.sessionId.hasPrefix("sidebar-") else { return nil }
+        return URL(string: "codex://threads/\(session.sessionId)")
+    }
+
     // MARK: - Codex Switching (Terminal/IDE Window First; NEVER Cold-Launch ChatGPT.app / WhisPrompt.app)
 
     @MainActor
@@ -172,7 +177,7 @@ public final class AgentSessionActivator {
             _ = focusBridge.prewarmAccessibility(for: codexApp.processIdentifier)
             let raised = raiseMainWindow(for: codexApp.processIdentifier, preferredWindowID: nil, preferredTitle: session.title)
 
-            if let url = URL(string: "codex://threads/\(session.sessionId)"),
+            if let url = Self.codexDeepLink(for: session),
                let handlerURL = NSWorkspace.shared.urlForApplication(toOpen: url),
                let runningURL = codexApp.bundleURL,
                handlerURL.standardizedFileURL == runningURL.standardizedFileURL,
@@ -183,7 +188,7 @@ public final class AgentSessionActivator {
                     pid: codexApp.processIdentifier,
                     rootWindow: raised,
                     targetTitle: session.title,
-                    maxDepth: 20,
+                    maxDepth: 28,
                     maxNodes: 3000,
                     pruneRightOfOffsetX: 440
                 )
@@ -195,7 +200,7 @@ public final class AgentSessionActivator {
                 pid: codexApp.processIdentifier,
                 rootWindow: raised,
                 targetTitle: session.title,
-                maxDepth: 20,
+                maxDepth: 28,
                 maxNodes: 3000,
                 pruneRightOfOffsetX: 440
             ) {
@@ -312,12 +317,14 @@ public final class AgentSessionActivator {
                     _ = AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &role)
                     guard let role = role as? String else { continue }
                     if ["AXDialog", "AXSheet", "AXButton", "AXTextArea", "AXTextField"].contains(role) { continue }
-                    if role == "AXLink" {
+                    if role == "AXLink" || role == "AXWebArea" {
                         var value: CFTypeRef?
                         _ = AXUIElementCopyAttributeValue(node, kAXURLAttribute as CFString, &value)
                         let url = (value as? URL)?.absoluteString ?? (value as? String) ?? ""
-                        if Self.matchesAntigravityConversationURL(url, sessionID: conversationID) { return press(node) }
-                        if url.contains("/c/") { continue }
+                        if role == "AXWebArea" {
+                            if DesktopSidebar.shouldPruneAntigravityWebArea(url: url) { continue }
+                        } else if Self.matchesAntigravityConversationURL(url, sessionID: conversationID) { return press(node) }
+                        if role == "AXLink", url.contains("/c/") { continue }
                     }
                     if titleFallback == nil, ["AXLink", "AXStaticText", "AXRow"].contains(role),
                        elementMatchesTitle(node, targetTitle: targetTitle) {
@@ -352,7 +359,10 @@ public final class AgentSessionActivator {
             var ref: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
                let text = ref as? String,
-               Self.matchesSidebarTitle(candidate: text, target: targetTitle) {
+               text.split(whereSeparator: \.isNewline).contains(where: {
+                   Self.matchesSidebarTitle(candidate: $0.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                                            target: targetTitle)
+               }) {
                 return true
             }
         }

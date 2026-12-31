@@ -385,3 +385,162 @@ struct RemoteAndStabilityTests {
         #expect(delivered == ["replacement", "directApproval", "waitingForInput", "test"])
     }
 }
+
+extension RemoteAndStabilityTests {
+    typealias Node = DesktopSidebar.Node
+
+    @Test func embeddedWebAreas() {
+        for url in [" https://github.com/project ", "https://bailian.console.aliyun.com/",
+                    "https://aistudio.google.com/", "http://localhost.example.com", "https://localhost@github.com"] {
+            #expect(DesktopSidebar.shouldPruneAntigravityWebArea(url: url))
+        }
+        for url in ["", " \n", "file:///index.html", "vscode-file://vscode-app/", "about:blank", "data:text/plain,ok",
+                    "http://127.0.0.1:1234/c/demo", " http://LOCALHOST ", "http://[::1]:8080/",
+                    "https://Antigravity.Google.Com", "https://antigravity.static.usercontent.goog"] {
+            #expect(!DesktopSidebar.shouldPruneAntigravityWebArea(url: url))
+        }
+    }
+
+    @Test(arguments: [AgentPlatform.antigravity, .codex])
+    func sidebarCacheExpiryAndInvalidation(_ platform: AgentPlatform) {
+        let cache = DesktopSidebar.RowCache()
+        let rows = [Discovery.SidebarRow(urlString: "/c/id", label: "Remote")]
+        func poll(_ age: Double, _ live: [Discovery.SidebarRow] = [], complete: Bool = true,
+                  pid: pid_t? = 1, trusted: Bool = true) -> [Discovery.SidebarRow] {
+            cache.resolve(live, platform: platform, pid: pid, trusted: trusted, complete: complete,
+                          now: sidebarNow.addingTimeInterval(age))
+        }
+        #expect(poll(0, rows) == rows)
+        #expect(poll(5) == rows)
+        #expect(poll(12, [.init(urlString: "/c/partial", label: "Partial")], complete: false) == rows)
+        #expect(poll(15) == rows)
+        #expect(poll(15.01).isEmpty)
+        #expect(poll(16, rows, complete: false) == rows)
+        #expect(poll(17).isEmpty)
+        for (pid, trusted) in [(nil as pid_t?, true), (1, false), (2, true)] {
+            #expect(poll(20, rows) == rows)
+            #expect(poll(21, pid: pid, trusted: trusted).isEmpty)
+            #expect(poll(22).isEmpty)
+        }
+        #expect(poll(23, rows) == rows)
+        cache.reset()
+        #expect(poll(24).isEmpty)
+    }
+
+    @Test func cacheIsolatesPlatformsAndTrustLossClearsBoth() {
+        let cache = DesktopSidebar.RowCache()
+        let codex = [Discovery.SidebarRow(urlString: "/remote/sidebar-a430d84680aabd0b", label: "hello")]
+        let antigravity = [Discovery.SidebarRow(urlString: "/c/demo", label: "Demo")]
+        func poll(_ platform: AgentPlatform, live: [Discovery.SidebarRow] = [], trusted: Bool = true) -> [Discovery.SidebarRow] {
+            cache.resolve(live, platform: platform, pid: platform == .codex ? 1 : 2, trusted: trusted,
+                          complete: true, now: sidebarNow)
+        }
+        #expect(poll(.codex, live: codex) == codex)
+        #expect(poll(.antigravity, live: antigravity) == antigravity)
+        #expect(poll(.codex) == codex)
+        #expect(poll(.antigravity) == antigravity)
+        #expect(poll(.codex, live: codex, trusted: false).isEmpty)
+        #expect(poll(.antigravity).isEmpty)
+        #expect(poll(.codex).isEmpty)
+    }
+
+    private func button(_ title: String, x: CGFloat = 12, width: CGFloat = 250, children: [Node] = []) -> Node {
+        Node(role: "AXButton", frame: CGRect(x: 800 + x, y: 110, width: width, height: 30),
+             labels: [title], children: children)
+    }
+
+    private func window(_ children: [Node]) -> Node {
+        Node(role: "AXWindow", frame: CGRect(x: 800, y: 60, width: 1100, height: 800), children: children)
+    }
+
+    @Test(arguments: ["聊天历史记录", "cHaT HiStoRy"])
+    func codexHistoryButtons(_ history: String) {
+        let nav = ["插件", "置顶", "新聊天", "自动化", "设置", "技能", "Plugins", "Pinned", "New chat",
+                   "Automations", "Settings", "Skills", "更多", "More", "置顶聊天", "取消置顶聊天", "归档聊天",
+                   "Pin", "Unpin", "Archive", "Pin chat", "Unpin chat", "Archive chat", " "]
+        let buttons = nav.map { button($0) } + [
+            button("Too far", x: 48), button("Narrow", width: 149), button("Wide", width: 441),
+            button("  hello  ", width: 150, children: [button("置顶聊天"), button("归档聊天"), Node(role: "AXProgressIndicator")]),
+            button("Local thread…", width: 440), button("SQLite thread", children: [button("Pin"), button("Archive")]),
+            button("Same title"), button("Ambiguous…")
+        ]
+        let tree = window([
+            button("Unrelated"),
+            Node(role: "AXGroup", labels: ["Other", history], children: [Node(role: "AXGroup", children: buttons)])
+        ])
+        let known = ["Local thread name", "SQLite thread", "Same title", "Same title", "Ambiguous one", "Ambiguous two"]
+            .enumerated().map { AgentSessionItem(sessionId: "id-\($0.offset)", platform: .codex, title: $0.element, isRemote: $0.offset == 1) }
+        let rows = DesktopSidebar.extractRows(from: tree, platform: .codex, known: known)
+        #expect(rows.map(\.urlString) == ["/remote/sidebar-a430d84680aabd0b", "/threads/id-0", "/threads/id-1"])
+        #expect(rows.map(\.label) == ["hello", "Local thread…", "SQLite thread"])
+        #expect(rows.first?.statusHint == "running")
+        #expect(rows.allSatisfy { $0.hostHint.isEmpty })
+    }
+
+    @Test func codexActionButtonsAndExplicitIDs() {
+        let actions = ["置顶聊天", "取消置顶聊天", "归档聊天", "Pin", "Unpin", "Archive", "Pin chat", "Unpin chat", "Archive chat"]
+        for action in actions {
+            let tree = window([button("hello\n\(action)\n5m", children: [Node(role: "AXGroup", children: [button(action)])])])
+            let rows = DesktopSidebar.extractRows(from: tree, platform: .codex)
+            #expect(rows == [.init(urlString: "/remote/sidebar-a430d84680aabd0b", label: "hello", timeText: "5m")])
+        }
+        let uuid = UUID().uuidString
+        var explicit = button("Real")
+        explicit.identifier = "thread-\(uuid)"
+        let rows = DesktopSidebar.extractRows(from: window([explicit]), platform: .codex)
+        let item = Discovery.sidebarSessions(rows, platform: .codex).first
+        #expect(item.map { AgentSessionActivator.codexDeepLink(for: $0)?.absoluteString } == "codex://threads/\(uuid)")
+    }
+
+    @Test func codexHistoryEnrichesSQLiteAndLocalWithoutDuplicates() throws {
+        try withDatabase(settings) { path, root in
+            let index = root.appendingPathComponent("index")
+            try Data(#"{"id":"local","thread_name":"Local project title"}"#.utf8).write(to: index)
+            let known = Discovery.discoverCodexSessions(indexPath: index.path, sessionsDir: root.path,
+                                                       globalStateDBPath: path, includeDesktopSidebar: false)
+            let tree = window([Node(role: "AXOutline", labels: ["Chat history"], children: [
+                button("First", children: [button("Unpin chat"), Node(role: "AXProgressIndicator")]),
+                button("Local   project...", children: [button("归档聊天")])
+            ])])
+            let merged = Discovery.discoverCodexSessions(indexPath: index.path, sessionsDir: root.path, globalStateDBPath: path) {
+                DesktopSidebar.extractRows(from: tree, platform: .codex, known: known)
+            }
+            #expect(merged.map(\.sessionId) == known.map(\.sessionId))
+            let remote = try #require(merged.first { $0.sessionId == "one" })
+            #expect(remote.isRemote && remote.isRunning && remote.remoteHostLabel == "Lab")
+            let local = try #require(merged.first { $0.sessionId == "local" })
+            #expect(!local.isRemote && local.title == "Local project...")
+        }
+    }
+
+    @Test func codexEmptySummariesInterpolateVisibleRemote() throws {
+        try withDatabase("""
+            CREATE TABLE settings(scope TEXT, key TEXT, value TEXT);
+            INSERT INTO settings (key, value) VALUES ('remote-thread-summaries-v3:env', '[]');
+            """) { path, root in
+            let index = root.appendingPathComponent("index")
+            try Data("""
+                {"id":"a","thread_name":"Above","updated_at":"2026-06-01T12:00:00Z"}
+                {"id":"b","thread_name":"Below","updated_at":"2026-06-01T10:00:00Z"}
+                """.utf8).write(to: index)
+            let locals = Discovery.discoverCodexSessions(indexPath: index.path, sessionsDir: root.path,
+                                                        globalStateDBPath: path, includeDesktopSidebar: false)
+            let tree = window([Node(role: "AXList", labels: ["Chat history"], children: [
+                button("Above", children: [Node(role: "AXProgressIndicator")]), button("hello"), button("Below"),
+                button("Timed\n3h")
+            ])])
+            let merged = Discovery.discoverCodexSessions(indexPath: index.path, sessionsDir: root.path,
+                                                        globalStateDBPath: path, now: sidebarNow) {
+                DesktopSidebar.extractRows(from: tree, platform: .codex, known: locals)
+            }
+            #expect(merged.count == 4)
+            #expect(merged.first?.isRunning == true && merged.first?.isRemote == false)
+            let remote = try #require(merged.first { $0.title == "hello" })
+            #expect(remote.sessionId == "sidebar-a430d84680aabd0b")
+            #expect(remote.isRemote && remote.source == "remote-sidebar" && remote.remoteHostLabel == "远端")
+            #expect(remote.lastModified == locals[0].lastModified.addingTimeInterval(-3600))
+            #expect(merged.last?.lastModified == sidebarNow.addingTimeInterval(-10800.003))
+            #expect(AgentSessionActivator.codexDeepLink(for: remote) == nil)
+        }
+    }
+}
