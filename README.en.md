@@ -54,7 +54,7 @@ The app's controls are in Chinese. Look for the labels in quotes.
 
 1. **Grant access.** Click the OpenScepter menu bar icon → Open Main Console ("打开主控制台…") → Home ("首页"). Enable Microphone ("立即授权") and Accessibility ("开启辅助功能"). With WhisPrompt, also enable Input Monitoring ("开启输入监控"). [Permission walkthrough](docs/USER_GUIDE.en.md#permissions)
 2. **Try dictation.** Go to Speech Engine ("语音引擎") → macOS Native Speech ("macOS 原生离线语音"). Under Recognition Language ("识别语言区域"), choose `en-US` for English. Click in the practice box at the bottom of Home, hold [Right Option ⌥](docs/USER_GUIDE.en.md#keyboard) or [button A](docs/USER_GUIDE.en.md#hardware), speak, and release. Allow Speech Recognition when prompted.
-3. **Enable cleanup and editing (optional).** In AI Mouthpiece ("智能嘴替"), enter your DeepSeek `API Key`. Keep `https://api.deepseek.com` and `deepseek-flash` or enter another provider's settings. Click Test Response ("测试嘴替响应"), wait for Connected ("连接正常"), then click Save Settings ("保存配置"). The test sends a real request and may incur charges. [Model setup](docs/USER_GUIDE.en.md#deepseek)
+3. **Enable cleanup and editing (optional).** In AI Mouthpiece ("智能嘴替"), enter your DeepSeek `API Key`. Keep `https://api.deepseek.com` and `deepseek-flash` or enter another provider's settings. Click Test Primary Connection ("测试主云端连接"). Once connected, click Save Settings ("保存配置"). The test sends a real request and may incur charges. [Model setup](docs/USER_GUIDE.en.md#deepseek)
 4. **Use Doubao for transcription (optional).** In Speech Engine, choose Doubao Streaming 2.0 ("火山引擎 · 豆包流式大模型 2.0"). Enter your `AppID` and `Access Token`. Set `Resource ID` to the hourly plan ("2.0 小时版", `volc.seedasr.sauc.duration`). Click Test Connection ("测试语音连接"), then Save Settings ("保存配置") once connected. [Volcengine setup](docs/USER_GUIDE.en.md#doubao)
 5. **Compare Qwen engines.** Under Speech Engine, download [Qwen3-ASR for offline use on Apple silicon](docs/USER_GUIDE.en.md#qwen) or enter a regional API key for [Alibaba Cloud streaming](docs/USER_GUIDE.en.md#dashscope). The [local voice gate](docs/USER_GUIDE.en.md#vad) filters brief taps and skips transcription if it detects no speech.
 
@@ -149,9 +149,18 @@ OpenScepter/
 ## Release Highlights & Architecture Details
 
 <details>
-<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.6.3)</strong></summary>
+<summary><strong>📜 Expand release history & technical architecture (v0.3 – v1.6.4)</strong></summary>
 
-These notes describe controls as they worked in each release. For current instructions, see the [v1.6.3 user guide](docs/USER_GUIDE.en.md).
+These notes describe controls as they worked in each release. For current instructions, see the [v1.6.4 user guide](docs/USER_GUIDE.en.md).
+
+- **v1.6.4 · Dual-cloud standby, remote sessions and Smart Mouthpiece skills** · [Full release notes](docs/RELEASE-1.6.4.md)
+  - **Automatic failover.** If the primary times out or the service fails, the backup (Bailian `qwen4-max` by default) takes over in the same turn. After two failures, OpenScepter waits five minutes before probing the primary again. If both fail, dictation keeps the original transcript. Keys persist by Base URL across switches and restarts.
+  - **Routing details.** Expand a history entry to see the route, model, latency and reason for switching. Persistent routing logs omit keys and user text.
+  - **Completion alerts.** Antigravity checks live session state. Polling requires a clear transition to completion. Alerts wait for 2.5 seconds of stable completion. Approvals and input requests appear immediately.
+  - **Remote sessions.** Antigravity sorts by sidebar times and reuses the last good list during brief gaps. Codex combines database records with sidebar history to reopen remote chats directly.
+  - **Smart Mouthpiece.** Tap A to start, C to cycle skills or freeform, then A to confirm. A skill can rewrite text silently or follow spoken instructions. B or Esc cancels. The HUD and history show your skill.
+  - **Portable profiles.** Merge or replace hotwords, pending vocabulary, skills, prompts and settings. Exports exclude API keys and dictation history.
+  - **History scrolling.** The list renders rows on demand in batches of 40. Each row handles its own interactions to keep scrolling smooth with 500 records.
 
 - **v1.6.3 · Passive approval companion, wheel step debounce, and precise Antigravity switching**
   - OpenScepter follows each agent’s approval policy and leaves native prompts visible. A pinned card at the bottom right mirrors pending approvals and questions. Click to return to the original session. The card disappears once you respond in the agent’s own interface.

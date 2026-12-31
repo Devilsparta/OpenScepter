@@ -50,7 +50,7 @@ v1.6.3 及后续官方 DMG 和应用均已通过 Developer ID Application（`AK9
 
 1. **授权。** 点菜单栏 OpenScepter 图标 →「打开主控制台…」→「首页」，允许「麦克风」和「辅助功能」。连接 WhisPrompt 时再开「输入监控」。[查看权限步骤](docs/USER_GUIDE.md#permissions)
 2. **先试说。** 在「语音引擎」选「macOS 原生离线语音」。点进「首页」底部的演练沙盒，按住 [右 Option ⌥](docs/USER_GUIDE.md#keyboard) 或 [手持按键 A](docs/USER_GUIDE.md#hardware) 说话，松手看文字。首次使用按提示允许「语音识别」。
-3. **想去口癖、顺语序或改稿？** 在「智能嘴替」填入 DeepSeek 的 `API Key`，保留 `https://api.deepseek.com` 和 `deepseek-flash`，也可换用其他兼容 OpenAI 的接口。点「测试嘴替响应」，看到「连接正常」后点「保存配置」。测试会发出真实请求，可能计费。[查看模型设置](docs/USER_GUIDE.md#deepseek)
+3. **想去口癖、顺语序或改稿？** 在「智能嘴替」填入 DeepSeek 的 `API Key`，保留 `https://api.deepseek.com` 和 `deepseek-flash`，也可换用其他兼容 OpenAI 的接口。点「测试主云端连接」，成功后点「保存配置」。测试会发出真实请求，可能计费。[查看模型设置](docs/USER_GUIDE.md#deepseek)
 4. **想用豆包识别？** 在「语音引擎」选「火山引擎 · 豆包流式大模型 2.0」，填入 `AppID` 和 `Access Token`，`Resource ID` 选「2.0 小时版」（`volc.seedasr.sauc.duration`）。点「测试语音连接」，成功后点「保存配置」。[查看开通步骤](docs/USER_GUIDE.md#doubao)
 5. **想比较两种 Qwen 识别效果？** 在「语音引擎」选[本地 Qwen3-ASR](docs/USER_GUIDE.md#qwen) 下载模型，用 Apple Silicon 离线识别，也可以选[阿里百炼实时流式](docs/USER_GUIDE.md#dashscope)，填入对应地域的密钥。默认开启的[智能人声探测](docs/USER_GUIDE.md#vad)会过滤短促敲击，没检测到说话就不提交识别。
 
@@ -145,9 +145,18 @@ OpenScepter/
 ## 版本演进与底层架构细节
 
 <details>
-<summary><strong>📜 点击展开完整版本演进与底层技术实现（v0.3 – v1.6.3）</strong></summary>
+<summary><strong>📜 点击展开完整版本演进与底层技术实现（v0.3 – v1.6.4）</strong></summary>
 
-以下记录保留各版本当时的操作方式。当前操作见 [v1.6.3 使用说明](docs/USER_GUIDE.md)。
+以下记录保留各版本当时的操作方式。当前操作见 [v1.6.4 使用说明](docs/USER_GUIDE.md)。
+
+- **v1.6.4 · 双云热备、远程会话与智能嘴替技能** · [完整发布说明](docs/RELEASE-1.6.4.md#中文说明)
+  - **双云热备。** 主云端超时或服务异常时，同一轮自动切到备用云端（默认百炼 `qwen4-max`）。连续失败两次后暂停主云端 5 分钟，再试探恢复。两端都失败时保留听写原文。密钥按 Base URL 保存，切换或重启后仍可用。
+  - **请求详情。** 展开历史记录可查主备路径、模型、耗时与切换原因。持久化路由日志不含密钥或用户文本。
+  - **完成提醒。** Antigravity 实时核对会话状态，轮询只认明确的完成转换。状态稳定 2.5 秒后才提醒，审批和待输入请求仍即时显示。
+  - **远程会话。** Antigravity 按侧边栏时间排序，短暂读不到时沿用最近的列表。Codex 结合本地数据库和侧边栏历史，可直接跳回远程对话。
+  - **智能嘴替。** 单击 A 开始，按 C 切换技能或自由模式，再按 A 确认。选好技能后可静默改写原文，也可补充口述指令。按 B 或 Esc 取消。悬浮条和历史记录均显示技能。
+  - **配置迁移。** 热词、待确认词条、技能、提示词和设置可智能合并或完整覆盖，排除 API 密钥与听写历史。
+  - **历史滚动。** 列表按需渲染，每次加载 40 条。行内交互独立处理，500 条记录也能流畅浏览。
 
 - **v1.6.3 原生审批伴随遥控、权杖滚轮防抖与 Antigravity 精准跳转**
   - 遵循「顺流而下」原则，不改写各 Agent 的审批策略，也不遮挡原生弹窗。Agent 发出请求后，右下角置顶的伴随卡片会同步显示待处理的审批与提问。点击即可跳回原会话，在原生界面处理后卡片自动消失。

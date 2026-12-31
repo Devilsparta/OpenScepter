@@ -24,7 +24,7 @@ brew install --cask devilsparta/tap/open-scepter
 
 **手动安装（DMG）**
 
-1. 打开 [GitHub Releases 最新版页面](https://github.com/Devilsparta/OpenScepter/releases/latest)，在页面下方展开 **Assets**，下载 `OpenScepter-v*-macos-arm64.dmg`。星号代表版本号，例如 `OpenScepter-v1.6.2-macos-arm64.dmg`。
+1. 打开 [GitHub Releases 最新版页面](https://github.com/Devilsparta/OpenScepter/releases/latest)，在页面下方展开 **Assets**，下载 `OpenScepter-v*-macos-arm64.dmg`。星号代表版本号，例如 `OpenScepter-v1.6.4-macos-arm64.dmg`。
 2. 双击下载好的 `.dmg`，把 `OpenScepter.app` 拖进 `Applications`（应用程序）文件夹。再从「应用程序」里双击打开它。
 3. 如果「首页」已经打开，就直接[设置权限](#permissions)。以后点屏幕右上角菜单栏的波形麦克风图标，选 **「打开主控制台…」**。权限没开齐时，图标可能是橙色三角形。
 
@@ -32,9 +32,9 @@ brew install --cask devilsparta/tap/open-scepter
 
 **首次打开提示“无法验证开发者”或“已损坏”怎么办？**
 
-v1.6.2 官方 DMG 和应用均已使用 Developer ID Application（`AK9547694P`）签名，尚未通过 Apple 公证。请从 [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest) 下载同一版本的 DMG 和 `SHA256SUMS.txt`。在「终端」输入 `shasum -a 256`，留一个空格，把 DMG 拖进终端窗口并按回车。对照校验文件里同名 DMG 那一行，检查两串字符是否完全相同。
+v1.6.4 官方 DMG 和应用均已使用 Developer ID Application（`AK9547694P`）签名，已通过 Apple 公证并装订票据。请从 [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest) 下载同一版本的 DMG 和 `SHA256SUMS.txt`。在「终端」输入 `shasum -a 256`，留一个空格，把 DMG 拖进终端窗口并按回车。对照校验文件里同名 DMG 那一行，检查两串字符是否完全相同。
 
-如果 Gatekeeper 提示 Apple 无法检查此应用，先确认来源可信、校验一致，再按 [Apple 官方中文说明](https://support.apple.com/zh-cn/102445) 操作。打开「系统设置」→「隐私与安全性」，点 **「仍要打开」** 并确认。**校验不符或系统提示文件损坏、含恶意软件时，请停止安装。**
+如果验证失败，请从官方发布页重新下载并再次核对校验值。**校验不符或系统提示文件损坏、含恶意软件时，请停止安装。**
 
 <a id="permissions"></a>
 
@@ -75,11 +75,13 @@ v1.6.2 官方 DMG 和应用均已使用 Developer ID Application（`AK9547694P`�
 2. 点 **「创建 API key」**，按提示完成创建。
 3. 立即复制以 `sk-` 开头的完整密钥，关掉窗口后就看不到全文了。**把它当密码保管，不要截图发给别人。**
 
-回到 OpenScepter，点 **「智能嘴替」**，把密钥粘进 `API Key`。`Base URL` 保留 `https://api.deepseek.com`，「模型名称」保留 `deepseek-flash`。点 **「测试嘴替响应」**，看到绿色的「连接正常」和毫秒数（`ms`），再点 **「保存配置」**。
+回到 OpenScepter，在 **「智能嘴替」→「主云端」** 选择 DeepSeek，把密钥粘进 `API Key`。`Base URL` 保留 `https://api.deepseek.com`，「模型名称」保留 `deepseek-flash`。点 **「测试主云端连接」**，成功后点 **「保存配置」**。
+
+**可选备用云端。** 在「备用云端」选择平台（默认百炼 `qwen4-max`），填入对应密钥，点「测试备用连接」并保存。密钥按 Base URL 记忆，可随时「停用备用」或「恢复已存 Key」。
 
 DeepSeek 按处理的文字量等因素[收费](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)，测试也可能扣费。如果提示余额不足，请检查 DeepSeek 开放平台的余额。
 
-**换用其他模型。** 如果用 OpenAI、OpenRouter 或本地模型，填入该服务的 `Base URL`、模型名称和密钥。接口需兼容 OpenAI Chat Completions。也可直接填以 `/chat/completions` 结尾的完整地址。密钥栏不能为空。如果服务拒绝 `thinking` 参数，关闭「极速非思考直出」再测试。
+**换用其他模型。** 如果用 OpenAI、OpenRouter 等兼容服务，填入该服务的 `Base URL`、模型名称和密钥。接口需兼容 OpenAI Chat Completions。也可直接填以 `/chat/completions` 结尾的完整地址。密钥栏不能为空。如果服务拒绝 `thinking` 参数，关闭「极速非思考直出」再测试。
 
 <a id="doubao"></a>
 
@@ -153,11 +155,11 @@ DeepSeek 按处理的文字量等因素[收费](https://api-docs.deepseek.com/zh
 
 <a id="agent-alerts"></a>
 
-**v1.6.2 会话状态与提醒**
+**v1.6.4 会话状态与提醒**
 
 按 `⌥ + S` 查看会话。OpenScepter 只读本机会话记录。Antigravity 可显示「运行中」「已完成」，Codex 和 Claude Code 还可显示「待输入」「已中断」。即使最新变更还在 SQLite 预写日志（WAL）中，也能读取 Antigravity 会话。没有标题时，列表会显示预览文字。
 
-Agent 完成任务或等待输入时，右下角会出现瓷白色卡片，不抢键盘焦点。悬停可暂停倒计时，点击可返回会话。对应应用在前台时默认静默。在 **「按键绑定」→「Agent 完成提醒弹窗」** 点 **「测试『已完成』弹窗」** 或 **「测试『待输入』弹窗」** 可预览两种卡片。点击测试卡片只会关闭预览。
+完成状态持续稳定 2.5 秒后才提醒，审批和待输入请求仍即时显示。收到提醒时，右下角会出现瓷白色卡片，不抢键盘焦点。悬停可暂停倒计时，点击可返回会话。对应应用在前台时默认静默。在 **「按键绑定」→「Agent 完成提醒弹窗」** 点 **「测试『已完成』弹窗」** 或 **「测试『待输入』弹窗」** 可预览两种卡片。点击测试卡片只会关闭预览。
 
 <a id="hardware"></a>
 
@@ -168,9 +170,11 @@ Agent 完成任务或等待输入时，右下角会出现瓷白色卡片，不�
 | 机身位置 | 平时怎么按 | 还有哪些用法 |
 | --- | --- | --- |
 | **A · 右上主按键** | 长按说话，松手出字。单击开始智能嘴替，再单击完成。 | 双击全选 `⌘ + A`。 |
-| **C · 左侧下键** | 单击退格删除 `Delete`，双击撤销 `⌘ + Z`。 | 长按约 0.25 秒，看到技能浮条后松手。单击 C 循环选技能，再按住 A 说话。**嘴替录音中单击 C 只取消本次录音，不会删字。** |
+| **C · 左侧下键** | 单击退格删除 `Delete`，双击撤销 `⌘ + Z`。 | 长按约 0.25 秒，看到技能浮条后松手。单击 C 循环选技能，再按住 A 说话。**嘴替录音中按 C 切换技能和自由模式，按 A 确认，按 B 或 Esc 取消。** |
 | **B · 左上肩键** | 单击相当于回车 `Enter`，聊天软件里通常会发送。 | 双击相当于 `⌥ + Enter`，常用于换行，具体看聊天软件的设置。 |
 | **侧边滚轮** | 短按打开「应用窗口切换」轮盘，长按打开「大模型会话切换」轮盘。 | 松开后上下拨动选择，单击滚轮确认，按 C 关闭。长按时边按边拨，松手就跳转。 |
+
+**试试静默改写。** 选中原文，单击 A，按 C 选技能，不说话再按 A 就能改写。也可以开口补充指令。开始前选好的技能会保留。自由模式下静默确认会直接收起。
 
 **调滚动方向。** 这个设置只影响 WhisPrompt，其他鼠标和触控板沿用系统设置。在「按键绑定」点「滚轮」→「滚轮步进与方向」，可单独开关「反转 WhisPrompt 日常滚轮方向」。轮盘里的方向由「反转切换面板滚轮方向」控制。
 
@@ -228,7 +232,7 @@ Agent 完成任务或等待输入时，右下角会出现瓷白色卡片，不�
 - **百炼和自定义端点**分别接收实时音频和整段 WAV。
 - **用豆包**时，录音和识别用的热词直接发给火山引擎，用你的账号识别。
 - **选择「macOS 原生离线语音」时**，调用的是苹果 macOS 自带的系统听写识别服务（系统会根据语种与本地语音包情况在电脑本机处理或借助苹果服务器完成识别，详见 [Apple 官方中文说明：在 Mac 上听写信息和文稿](https://support.apple.com/zh-cn/guide/mac-help/mh40584/mac)）。
-- **按本指南配好语言模型后**，整理语句、嘴替改稿和总结改词记录时，会把所需文字直接发给 DeepSeek，可能包括选中的文字、整段草稿或相关热词。
+- **按本指南配好语言模型后**，整理语句、嘴替改稿和总结改词记录时，会把所需文字发给所选服务，可能包括选中的文字、整段草稿或相关热词。启用热备后，备用服务也可能收到同一段文字。
 - **连接预热**默认开启。填入模型密钥后，即使只听写，按键时也可能向模型接口发送不带密钥、音频或提示词的 `HEAD` 请求。可在「智能嘴替」关闭「按键时零成本预热连接」。
 - **密钥**用于向对应服务验证你的账号。OpenScepter 把密钥保存在本机的 `~/Library/Application Support/OpenScepter/credentials.json`，并设为仅当前登录的 Mac 账号可读写（权限 0600）。请勿分享这个文件。
 

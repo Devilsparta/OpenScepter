@@ -24,7 +24,7 @@ Open OpenScepter from Applications, then [grant permissions](#permissions).
 
 **Manual installation (DMG)**
 
-1. Open the [latest GitHub release](https://github.com/Devilsparta/OpenScepter/releases/latest). Expand **Assets** and download `OpenScepter-v*-macos-arm64.dmg`. The asterisk stands for the version number, as in `OpenScepter-v1.6.2-macos-arm64.dmg`.
+1. Open the [latest GitHub release](https://github.com/Devilsparta/OpenScepter/releases/latest). Expand **Assets** and download `OpenScepter-v*-macos-arm64.dmg`. The asterisk stands for the version number, as in `OpenScepter-v1.6.4-macos-arm64.dmg`.
 2. Double-click the disk image, drag `OpenScepter.app` into **Applications**, then open it from there.
 3. If Home ("首页") appears, [set up permissions](#permissions). To reopen the window later, click the microphone icon in the menu bar and choose **Open Main Console ("打开主控制台…")**. You may see an orange warning triangle until you grant permissions.
 
@@ -32,9 +32,9 @@ The sidebar lists Home ("首页"), Key Bindings ("按键绑定"), Speech Engine 
 
 **What if Gatekeeper can't verify the developer or says the app is damaged?**
 
-The official v1.6.2 DMG and app are signed with Developer ID Application (`AK9547694P`). Apple has not yet notarized this release. Download the DMG and `SHA256SUMS.txt` from the same [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest) entry. In Terminal, type `shasum -a 256` followed by a space, drag in the DMG and press Return. Compare the result with the line for that exact filename.
+The official v1.6.4 DMG and app are signed with Developer ID Application (`AK9547694P`). Both are notarized by Apple with stapled tickets. Download the DMG and `SHA256SUMS.txt` from the same [GitHub Releases](https://github.com/Devilsparta/OpenScepter/releases/latest) entry. In Terminal, type `shasum -a 256` followed by a space, drag in the DMG and press Return. Compare the result with the line for that exact filename.
 
-If Gatekeeper says Apple cannot check the app, first verify the source and checksum. If you trust the download, follow [Apple's instructions for opening apps safely](https://support.apple.com/en-us/102445) and choose **System Settings → Privacy & Security → Open Anyway**. **Stop if the checksum differs or macOS reports damage or malware.**
+If verification fails, download a fresh copy from the official release and check the checksum again. **Stop if the checksum differs or macOS reports damage or malware.**
 
 <a id="permissions"></a>
 
@@ -75,12 +75,14 @@ With a model connected, holding the talk key can clean up filler words, misheard
 
 1. Sign in to the [DeepSeek API Keys page](https://platform.deepseek.com/api_keys) and choose **Create API key**. See the [DeepSeek Docs](https://api-docs.deepseek.com/) for help.
 2. Copy the full `sk-` key before closing the dialog. Treat it like a password. Keep it out of screenshots.
-3. Open **AI Mouthpiece ("智能嘴替")** and paste the key into `API Key`. Leave `Base URL` at `https://api.deepseek.com` and Model Name ("模型名称") at `deepseek-flash`.
-4. Click **Test Response ("测试嘴替响应")**. Look for a green Connected ("连接正常") message and a response time in milliseconds, then click **Save Settings ("保存配置")**.
+3. In **AI Mouthpiece ("智能嘴替")**, select DeepSeek under **Primary ("主云端")** and paste the key into `API Key`. Leave `Base URL` at `https://api.deepseek.com` and Model Name ("模型名称") at `deepseek-flash`.
+4. Click **Test Primary Connection ("测试主云端连接")**. Once connected, click **Save Settings ("保存配置")**.
+
+**Optional backup.** Select **备用云端**, choose a provider (Bailian `qwen4-max` by default), enter its key, click **测试备用连接** and save. OpenScepter remembers keys by Base URL. Choose **停用备用** to pause failover or **恢复已存 Key** to reuse a key.
 
 The test sends a real request and may incur charges. Check [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/) and your account balance if you see a credit error.
 
-**Using OpenAI, OpenRouter, or a local model?** Replace `Base URL`, the model name, and the API key with the values for your service. It must support OpenAI-compatible Chat Completions. You can enter a base ending in `/v1` or the full URL ending in `/chat/completions`. The app requires a nonempty key field even for a local server. If the server rejects the `thinking` parameter, turn off Fast Non-Thinking Mode ("极速非思考直出") and test again.
+**Using another compatible provider?** Replace `Base URL`, the model name, and the API key with the values for your service. It must support OpenAI-compatible Chat Completions. You can enter a base ending in `/v1` or the full URL ending in `/chat/completions`. The app requires a nonempty key field. If the server rejects the `thinking` parameter, turn off Fast Non-Thinking Mode ("极速非思考直出") and test again.
 
 <a id="doubao"></a>
 
@@ -151,11 +153,11 @@ On Home or in Key Bindings, click Record Any Key ("录制任意键…") to chang
 
 <a id="agent-alerts"></a>
 
-**Session status and alerts in v1.6.2**
+**Session status and alerts in v1.6.4**
 
 Press `⌥ + S` to see read-only status badges inferred from local Antigravity, Codex and Claude Code records. Antigravity shows Running (运行中) and Completed (已完成). Codex and Claude Code can also show Waiting for input (待输入) and Interrupted (已中断). Antigravity discovery includes changes still in SQLite’s write-ahead log (WAL) and uses a preview for untitled sessions.
 
-When an Agent finishes or needs input, a porcelain-style card appears at the bottom right without taking focus. Hover to pause the timer or click to return to the session. By default, alerts stay quiet when the host app is frontmost. In **Key Bindings → Agent 完成提醒弹窗**, use the **已完成** and **待输入** test buttons to preview both cards. Clicking a test card dismisses it.
+Completion must stay stable for 2.5 seconds. Approval and input requests appear immediately. When an agent finishes or needs input, a porcelain-style card appears at the bottom right without taking focus. Hover to pause the timer or click to return to the session. By default, alerts stay quiet when the host app is frontmost. In **Key Bindings → Agent 完成提醒弹窗**, use the **已完成** and **待输入** test buttons to preview both cards. Clicking a test card dismisses it.
 
 <a id="hardware"></a>
 
@@ -166,9 +168,11 @@ Plug in the receiver to use these defaults. Unplug it to return to the keyboard.
 | Control | Everyday use | Other actions |
 | --- | --- | --- |
 | **A · Upper right** | Hold to dictate and release to insert. Tap once to start AI Mouthpiece and again to finish. | Double-tap to select all (`⌘ + A`). |
-| **C · Lower left** | Tap for Backspace (`Delete`). Double-tap to undo (`⌘ + Z`). | Hold for about 0.25 seconds, then release when the skill picker appears. Tap C to cycle, then hold A to speak. **During an AI Mouthpiece recording, tapping C cancels without deleting text.** |
+| **C · Lower left** | Tap for Backspace (`Delete`). Double-tap to undo (`⌘ + Z`). | Hold for about 0.25 seconds, then release when the skill picker appears. Tap C to cycle, then hold A to speak. **During AI Mouthpiece, tap C to cycle skills and freeform. Tap A to confirm or B or Esc to cancel.** |
 | **B · Upper left** | Tap for Return. In many chat apps this sends the message. | Double-tap for `⌥ + Return`. This often inserts a line break, depending on the app. |
 | **Side wheel** | Press briefly for windows or hold for AI sessions. | Release and scroll, then click to confirm or press C to dismiss. You can also hold and scroll, then release to switch immediately. |
+
+**Try a silent rewrite.** Select text, tap A, choose a skill with C and tap A without speaking. You can also speak to add an instruction. A skill selected before tapping A carries over. In freeform, silent confirmation dismisses the recording.
 
 **Adjust direction** in Key Bindings → Wheel ("滚轮") → Wheel Steps & Direction ("滚轮步进与方向"). Reverse WhisPrompt wheel ("反转 WhisPrompt 日常滚轮方向") applies only to WhisPrompt. Other mice and trackpads keep their system settings. Reverse Switcher Direction ("反转切换面板滚轮方向") controls the carousel independently.
 
@@ -226,7 +230,7 @@ OpenScepter runs no relay server. The services you choose receive the data they 
 - **Managed Qwen** processes audio locally. Cloud skills can still send the transcript to your language model.
 - **Alibaba Cloud** receives streaming audio. A **custom endpoint** receives the entire WAV file.
 - **macOS Native Speech** uses Apple's speech recognition. Processing may happen on your Mac or on Apple's servers depending on the language and installed speech resources. See [Apple's Mac user guide](https://support.apple.com/guide/mac-help/use-dictation-mh40584/mac).
-- **The language model you configure** receives text for cleanup, editing, and correction summaries. This can include a selection, a full draft, or relevant vocabulary.
+- **The language model you configure** receives text for cleanup, editing, and correction summaries. This can include a selection, a full draft, or relevant vocabulary. If failover is enabled, the backup provider may receive the same text.
 - **Connection prewarming** is on by default. With a model key configured, pressing the talk key can send a `HEAD` request to the model endpoint even during dictation. It carries no API key, audio, or prompt. To disable it, turn off "按键时零成本预热连接" under AI Mouthpiece.
 - **API keys** authenticate requests to the corresponding services. They're stored locally in `~/Library/Application Support/OpenScepter/credentials.json`. File permissions (`0600`) limit read and write access to your account. Keep this file private.
 

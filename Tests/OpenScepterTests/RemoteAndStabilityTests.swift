@@ -100,14 +100,14 @@ struct RemoteAndStabilityTests {
                 #expect(Discovery.parseSidebarRelativeDate(token, now: now) == minute.addingTimeInterval(-age))
             }
         }
-        for token in ["AgentCurtain", "v1.6.4", "5h meeting notes", "fix now", "10001m", "-1d", "1.5h", "m", ""] {
+        for token in ["ExampleApp", "v1.6.4", "5h meeting notes", "fix now", "10001m", "-1d", "1.5h", "m", ""] {
             #expect(Discovery.parseSidebarRelativeDate(token, now: now) == nil)
         }
     }
 
     @Test func sidebarCollectsLinkAndChildLabels() {
-        let title = "AgentCurtain & OpenScepter ..."
-        let host = "whitefish-zhanghao-macbook-pro..."
+        let title = "ExampleApp & OpenScepter ..."
+        let host = "example-remote-macbook-pro..."
         let tokens = [title, "5h", host]
         let expected = Discovery.SidebarRow(urlString: "/c/demo", label: title, timeText: "5h", hostHint: host)
         for labels in [tokens, [tokens.joined(separator: "\r\n")]] {
@@ -190,7 +190,7 @@ struct RemoteAndStabilityTests {
         var idle = Discovery.SidebarRow(urlString: "/c/idle")
         DesktopSidebar.collectRowContent(role: "AXLink", labels: ["Running\n5h"], into: &idle)
         DesktopSidebar.collectRowContent(role: "AXStaticText", labels: ["Running"], into: &idle)
-        let host = "whitefish-zhanghao-macbook-pro..."
+        let host = "example-remote-macbook-pro..."
         DesktopSidebar.collectRowContent(role: "AXStaticText", labels: [host], into: &idle)
         #expect(idle == .init(urlString: "/c/idle", label: "Running", timeText: "5h", hostHint: host))
         var busy = Discovery.SidebarRow(urlString: "/c/busy", label: "Busy")

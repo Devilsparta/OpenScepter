@@ -5,14 +5,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="OpenScepter"
 APP_VERSION="${APP_VERSION:-$(cat "$ROOT_DIR/VERSION")}"
-APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-35}"
+APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-36}"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 SIGNER_NAME="OpenScepter Local Signer"
 SIGNING_KEYCHAIN="${HOME}/Library/Keychains/openscepter-signing.keychain-db"
-KEYCHAIN_PASSWORD="openscepter-local-signing-keychain"
 
 cd "${ROOT_DIR}"
 source scripts/release-signing.sh
@@ -20,6 +19,10 @@ identity=${CODESIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-}}
 unset CODESIGN_IDENTITY APPLE_SIGNING_IDENTITY
 if [[ "${RELEASE_REQUIRE_DEVELOPER_ID:-0}" == 1 ]]; then
     require_identity "$identity"
+    # SwiftPM embeds the resource bundle lookup path in the executable.
+    RELEASE_SCRATCH="$(mktemp -d /private/tmp/openscepter-build.XXXXXXXX)"
+    export SWIFTPM_BUILD_DIR="$RELEASE_SCRATCH"
+    trap 'rm -rf "$RELEASE_SCRATCH"' EXIT
 fi
 
 build_via_swiftc_fallback() {
@@ -118,6 +121,17 @@ cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 HOOK="$MACOS_DIR/openscepter-hook"
 install -m 755 "$(dirname "$BIN_PATH")/openscepter-hook" "$HOOK"
 chmod +x "$MACOS_DIR/$APP_NAME"
+if [[ "${RELEASE_REQUIRE_DEVELOPER_ID:-0}" == 1 ]]; then
+    for executable in "$MACOS_DIR/$APP_NAME" "$HOOK"; do
+        xcrun strip -S "$executable"
+        if LC_ALL=C grep -aFq "$HOME/" "$executable"; then
+            echo "Release executable contains a private build path." >&2
+            exit 1
+        fi
+    done
+    rm -rf "$RELEASE_SCRATCH"
+    trap - EXIT
+fi
 
 # Generate AppIcon.icns via CoreGraphics script + iconutil
 echo "==> Generating AppIcon.icns..."
@@ -173,9 +187,15 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 EOF
 
 ensure_persistent_local_signer() {
-    local CERT_SHA1=""
+    local CERT_SHA1="" KEYCHAIN_PASSWORD=""
+    local service="OpenScepter Local Signer"
+    # Keep local development credentials in the user's default keychain.
+    KEYCHAIN_PASSWORD="$(security find-generic-password -s "$service" -a "$USER" -w 2>/dev/null || true)"
     if [[ -f "${SIGNING_KEYCHAIN}" ]]; then
-        security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN}" >/dev/null 2>&1 || true
+        # Legacy keychains can still be unlocked manually.
+        if [[ -n "$KEYCHAIN_PASSWORD" ]]; then
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$SIGNING_KEYCHAIN" >/dev/null 2>&1 || return 1
+        fi
         CERT_SHA1="$(security find-identity -p codesigning "${SIGNING_KEYCHAIN}" 2>/dev/null \
             | awk -v name="${SIGNER_NAME}" '$0 ~ name { print $2; exit }')"
         if [[ -z "${CERT_SHA1}" ]]; then
@@ -187,6 +207,12 @@ ensure_persistent_local_signer() {
     if [[ -n "${CERT_SHA1}" ]]; then
         echo "${CERT_SHA1}"
         return 0
+    fi
+
+    if [[ -z "$KEYCHAIN_PASSWORD" ]]; then
+        [[ ! -f "$SIGNING_KEYCHAIN" ]] || return 1
+        KEYCHAIN_PASSWORD="$(openssl rand -hex 32)" || return 1
+        security add-generic-password -s "$service" -a "$USER" -w "$KEYCHAIN_PASSWORD" >/dev/null 2>&1 || return 1
     fi
 
     echo "==> Provisioning persistent 10-year local signing certificate (${SIGNER_NAME})..." >&2
